@@ -2224,6 +2224,18 @@ async fn collision_notices_and_device_exclusions() {
     // 取り消し
     assert!(r.delete_device_exclusion(t, id).await.unwrap());
     assert!(r.list_device_exclusions(t).await.unwrap().is_empty());
+
+    // 端末で外している人の一覧 (古い順)
+    for who in [yamada, suzuki] {
+        r.upsert_device_exclusion(t, who, "kiosk-5", admin_id(), None)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert_eq!(
+        r.excluded_on_device(t, "kiosk-5").await.unwrap(),
+        vec![yamada, suzuki]
+    );
     repo.close().await;
 
     // 24 時間が過ぎたら、同じ組と端末にもまた送る
@@ -2244,5 +2256,16 @@ async fn collision_notices_and_device_exclusions() {
             .unwrap(),
         CollisionNotice::Send { .. }
     ));
+    repo.close().await;
+
+    // 印の後に削除された人は、外している人の一覧に出さない
+    let mut prep = db.client(APP_ROLE).await;
+    soft_delete_employee(&mut prep.inner, t, yamada).await;
+    prep.close().await;
+    let repo = db.repo(APP_ROLE).await;
+    assert_eq!(
+        repo.inner.excluded_on_device(t, "kiosk-5").await.unwrap(),
+        vec![suzuki]
+    );
     repo.close().await;
 }

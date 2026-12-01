@@ -851,7 +851,9 @@ struct ModuleTemplatesQuery {
 /// 全員分)。無ければ (管理者のログイン) 元の行のまま。`?employee_id=` はその 1 人に絞る (居なければ空の一覧)。
 ///
 /// `X-Device-Id` があるとき、その端末で一時的に外している乗務員 (`POST /vein/device-exclusions`) の記録は返さない。
-/// `?employee_id=` も付いていれば、応答に `excluded` (その人をこの端末で外しているか) を足す (Refs ippoan/alc-app#745)。
+/// `?employee_id=` も付いていれば応答に `excluded` (その人をこの端末で外しているか) を、付いていなければ
+/// `excluded_employee_ids` (この端末で外している生きている社員の一覧。端末の同期がモジュールの枠を消す元。承認待ちで
+/// 一覧に出ない人と区別するため) を足す (Refs ippoan/alc-app#745)。
 async fn list_module_templates(
     State(state): State<VeinState>,
     Extension(TenantId(tenant_id)): Extension<TenantId>,
@@ -894,8 +896,9 @@ async fn list_module_templates(
         })
         .collect();
     let mut out = json!({ "templates": templates });
-    if let Some(employee_id) = query.employee_id {
-        out["excluded"] = json!(excluded.contains(&employee_id));
+    match query.employee_id {
+        Some(employee_id) => out["excluded"] = json!(excluded.contains(&employee_id)),
+        None => out["excluded_employee_ids"] = json!(excluded),
     }
     Ok(Json(out))
 }

@@ -423,9 +423,11 @@ pub mod sql {
     pub const DELETE_DEVICE_EXCLUSION: &str =
         "DELETE FROM vein_device_exclusions WHERE tenant_id = $1 AND id = $2";
 
-    /// 端末 $2 で外している乗務員。$1 tenant_id / $2 device_id → employee_id。
-    pub const EXCLUDED_ON_DEVICE: &str =
-        "SELECT employee_id FROM vein_device_exclusions WHERE tenant_id = $1 AND device_id = $2";
+    /// 端末 $2 で外している乗務員 (生きている社員だけ。古い順)。$1 tenant_id / $2 device_id → employee_id。
+    pub const EXCLUDED_ON_DEVICE: &str = r#"SELECT x.employee_id FROM vein_device_exclusions x
+    JOIN employees e ON e.id = x.employee_id AND e.tenant_id = x.tenant_id
+    WHERE x.tenant_id = $1 AND x.device_id = $2 AND e.deleted_at IS NULL
+    ORDER BY x.excluded_at, x.id"#;
 
     /// その端末で登録し直した乗務員の印を消す。$1 tenant_id / $2 employee_id / $3 device_id。
     pub const CLEAR_DEVICE_EXCLUSION: &str =
@@ -601,7 +603,7 @@ pub trait VeinTemplatesRepository: Send + Sync {
     /// 印を 1 つ取り消す。`Ok(false)` = 無い。
     async fn delete_device_exclusion(&self, tenant_id: Uuid, id: Uuid) -> Result<bool, DbError>;
 
-    /// 端末 `device_id` で外している乗務員。
+    /// 端末 `device_id` で外している乗務員 (生きている社員だけ。古い順)。
     async fn excluded_on_device(
         &self,
         tenant_id: Uuid,

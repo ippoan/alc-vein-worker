@@ -4247,17 +4247,26 @@ async fn an_excluded_employee_is_not_served_to_that_device_and_is_flagged() {
             .collect()
     };
     // その端末へは配らない (混ぜる組み方も、pick=own も)
+    // 一括の同期には、外している人の一覧を返す (枠を消す元)
     let (status, v) = get_modules_as(&repo, b"kiosk-1").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(ids(&v), vec![json!(a)]);
-    assert_eq!(v.get("excluded"), None);
+    assert_eq!(
+        (v.get("excluded"), &v["excluded_employee_ids"]),
+        (None, &json!([b]))
+    );
     let (_, v) = get_modules_query(&repo, b"kiosk-1", "pick=own").await;
     assert_eq!(ids(&v), vec![json!(a)]);
+    assert_eq!(v["excluded_employee_ids"], json!([b]));
     // 他の端末と、端末でない呼び出し (管理者) には今までどおり
     let (_, v) = get_modules_as(&repo, b"kiosk-2").await;
-    assert_eq!(ids(&v).len(), 2);
+    assert_eq!(
+        (ids(&v).len(), &v["excluded_employee_ids"]),
+        (2, &json!([]))
+    );
     let (_, v) = call(&repo, "GET", "/vein/module-templates", Value::Null).await;
     assert_eq!(ids(&v).len(), 2);
+    assert_eq!(v.get("excluded_employee_ids"), None);
     let (_, v) = call(
         &repo,
         "GET",
@@ -4269,6 +4278,7 @@ async fn an_excluded_employee_is_not_served_to_that_device_and_is_flagged() {
     // 1 人に絞ったときは、外しているかを返す
     let (_, v) = get_modules_query(&repo, b"kiosk-1", &format!("employee_id={b}")).await;
     assert_eq!((ids(&v).len(), &v["excluded"]), (0, &json!(true)));
+    assert_eq!(v.get("excluded_employee_ids"), None);
     let (_, v) = get_modules_query(&repo, b"kiosk-1", &format!("employee_id={a}")).await;
     assert_eq!((ids(&v).len(), &v["excluded"]), (1, &json!(false)));
     // 引きの DB エラー 500
