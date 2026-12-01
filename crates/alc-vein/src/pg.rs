@@ -4,7 +4,7 @@
 //! SQL は [`crate::repo::sql`] の定数だけを、共通 crate `alc-worker-db` の [`TenantTx`] が出す
 //! **型付きの名前なしの文** (`query_typed` 系・`execute_typed`) で流す。名前付き prepared statement は
 //! Hyperdrive 経由で接続が切れるので使わない (`TenantTx` に口が無い)。引数の型の並びが書かれるのは、
-//! 下の自由関数 11 の 1 か所だけ (`$n` の意味は `repo::sql` の各定数の doc)。
+//! 下の自由関数の 1 か所だけ (`$n` の意味は `repo::sql` の各定数の doc)。
 //!
 //! ## RLS (trait のメソッド 1 回 = 1 トランザクション)
 //!
@@ -26,8 +26,9 @@ use crate::auth_shots::{
     AuthShotStatus, Candidate, Judgment, NewAuthShot, StoredJudgment, StoredShot,
 };
 use crate::repo::{
-    sql, ApprovalItem, ApproveByEmployee, DeviceApproval, DeviceRecordRow, DeviceRecordStateRow,
-    PendingModuleItem, VeinTemplateRow, VeinTemplatesRepository, FORMAT_MODULE,
+    sql, ApprovalItem, ApproveByEmployee, CollisionNotice, DeviceApproval, DeviceExclusionItem,
+    DeviceRecordRow, DeviceRecordStateRow, PendingModuleItem, VeinTemplateRow,
+    VeinTemplatesRepository, FORMAT_MODULE,
 };
 use crate::report::{self, Enrolled, Facts, Mismatch, Other, REPORT_GROUP};
 
@@ -39,6 +40,8 @@ impl TxOutput for DeviceRecordRow {}
 impl TxOutput for DeviceRecordStateRow {}
 impl TxOutput for StoredShot {}
 impl TxOutput for AuthShotStatus {}
+impl TxOutput for CollisionNotice {}
+impl TxOutput for DeviceExclusionItem {}
 
 /// [`sql::UPSERT`] → (行を返したときだけ) [`sql::INSERT_ENROLL_EVENT`] を、渡された 1 つの transaction の中で
 /// 続けて流す (テンプレートと登録の履歴がずれない)。`Ok(None)` = そのテナントに生きている乗務員が居ない (履歴も書かない)。
@@ -556,14 +559,12 @@ pub async fn report_tenants(tx: &TenantTx<'_>) -> Result<Vec<Uuid>, tokio_postgr
     Ok(rows.iter().map(|r| r.get(0)).collect())
 }
 
-/// 日報の材料 ([`Facts`])。宛先 ([`report::sql::RECIPIENTS`]) が無ければ、記録は引かずに空の材料を返す。
-/// 見比べる相手は承認済みの module の記録 ([`list`])。記録を引くのは、見比べる記録が在るときだけ。
-pub async fn report_facts(
+/// [`report::sql::RECIPIENTS`]: グループ [`REPORT_GROUP`] の使える宛先 (空白だけの email は落とし、同じ email は 1 つ。並びは辞書順)。
+/// 日報 ([`report_facts`]) と重複の通知 ([`claim_collision_notice`]) が使う。
+pub async fn recipients(
     tx: &TenantTx<'_>,
     tenant_id: Uuid,
-    from: DateTime<Utc>,
-    to: DateTime<Utc>,
-) -> Result<Facts, tokio_postgres::Error> {
+) -> Result<Vec<String>, tokio_postgres::Error> {
     let rows = tx
         .query_typed(
             report::sql::RECIPIENTS,
@@ -578,6 +579,164 @@ pub async fn report_facts(
     // 同じ email の宛先が 2 つ在っても 1 通
     emails.sort();
     emails.dedup();
+    Ok(emails)
+}
+
+/// 重複の通知を送ってよいか: [`sql::EMPLOYEE_NAMES`] で 2 人の氏名 → [`recipients`] → [`sql::CLAIM_COLLISION_NOTICE`] の印。
+/// 宛先が無ければ印を付けない (グループを作った後の初回を止めない)。
+pub async fn claim_collision_notice(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    enrolling_employee_id: Uuid,
+    colliding_employee_id: Uuid,
+    device_id: &str,
+) -> Result<CollisionNotice, tokio_postgres::Error> {
+    let ids = vec![enrolling_employee_id, colliding_employee_id];
+    let names: Vec<(Uuid, String)> = tx
+        .query_typed(
+            sql::EMPLOYEE_NAMES,
+            &[(&tenant_id, Type::UUID), (&ids, Type::UUID_ARRAY)],
+        )
+        .await?
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+    let name_of = |id: Uuid| names.iter().find(|(e, _)| *e == id).map(|(_, n)| n.clone());
+    let (Some(enrolling_name), Some(colliding_name)) = (
+        name_of(enrolling_employee_id),
+        name_of(colliding_employee_id),
+    ) else {
+        return Ok(CollisionNotice::UnknownEmployee);
+    };
+    let emails = recipients(tx, tenant_id).await?;
+    if emails.is_empty() {
+        return Ok(CollisionNotice::NoRecipients);
+    }
+    let claimed = tx
+        .query_typed_opt(
+            sql::CLAIM_COLLISION_NOTICE,
+            &[
+                (&tenant_id, Type::UUID),
+                (&enrolling_employee_id, Type::UUID),
+                (&colliding_employee_id, Type::UUID),
+                (&device_id, Type::TEXT),
+            ],
+        )
+        .await?;
+    Ok(match claimed {
+        Some(_) => CollisionNotice::Send {
+            enrolling_name,
+            colliding_name,
+            emails,
+        },
+        None => CollisionNotice::Throttled,
+    })
+}
+
+/// [`sql::UPSERT_DEVICE_EXCLUSION`]。`Ok(None)` = 生きている社員が居ない。
+pub async fn upsert_device_exclusion(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    employee_id: Uuid,
+    device_id: &str,
+    excluded_by_user_id: Uuid,
+    reason: Option<&str>,
+) -> Result<Option<(Uuid, DateTime<Utc>)>, tokio_postgres::Error> {
+    let row = tx
+        .query_typed_opt(
+            sql::UPSERT_DEVICE_EXCLUSION,
+            &[
+                (&tenant_id, Type::UUID),
+                (&employee_id, Type::UUID),
+                (&device_id, Type::TEXT),
+                (&excluded_by_user_id, Type::UUID),
+                (&reason, Type::TEXT),
+            ],
+        )
+        .await?;
+    Ok(row.map(|r| (r.get(0), r.get(1))))
+}
+
+/// [`sql::LIST_DEVICE_EXCLUSIONS`]。
+pub async fn list_device_exclusions(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+) -> Result<Vec<DeviceExclusionItem>, tokio_postgres::Error> {
+    let rows = tx
+        .query_typed(sql::LIST_DEVICE_EXCLUSIONS, &[(&tenant_id, Type::UUID)])
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| DeviceExclusionItem {
+            id: r.get(0),
+            employee_id: r.get(1),
+            name: r.get(2),
+            device_id: r.get(3),
+            excluded_at: r.get(4),
+            excluded_by_user_id: r.get(5),
+            reason: r.get(6),
+        })
+        .collect())
+}
+
+/// [`sql::DELETE_DEVICE_EXCLUSION`]。`Ok(true)` = 1 行消した。
+pub async fn delete_device_exclusion(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    id: Uuid,
+) -> Result<bool, tokio_postgres::Error> {
+    let n = tx
+        .execute_typed(
+            sql::DELETE_DEVICE_EXCLUSION,
+            &[(&tenant_id, Type::UUID), (&id, Type::UUID)],
+        )
+        .await?;
+    Ok(n == 1)
+}
+
+/// [`sql::EXCLUDED_ON_DEVICE`]。
+pub async fn excluded_on_device(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    device_id: &str,
+) -> Result<Vec<Uuid>, tokio_postgres::Error> {
+    let rows = tx
+        .query_typed(
+            sql::EXCLUDED_ON_DEVICE,
+            &[(&tenant_id, Type::UUID), (&device_id, Type::TEXT)],
+        )
+        .await?;
+    Ok(rows.iter().map(|r| r.get(0)).collect())
+}
+
+/// [`sql::CLEAR_DEVICE_EXCLUSION`]。
+pub async fn clear_device_exclusion(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    employee_id: Uuid,
+    device_id: &str,
+) -> Result<(), tokio_postgres::Error> {
+    tx.execute_typed(
+        sql::CLEAR_DEVICE_EXCLUSION,
+        &[
+            (&tenant_id, Type::UUID),
+            (&employee_id, Type::UUID),
+            (&device_id, Type::TEXT),
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+/// 日報の材料 ([`Facts`])。宛先 ([`report::sql::RECIPIENTS`]) が無ければ、記録は引かずに空の材料を返す。
+/// 見比べる相手は承認済みの module の記録 ([`list`])。記録を引くのは、見比べる記録が在るときだけ。
+pub async fn report_facts(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+) -> Result<Facts, tokio_postgres::Error> {
+    let emails = recipients(tx, tenant_id).await?;
     if emails.is_empty() {
         return Ok(Facts::default());
     }
@@ -980,6 +1139,117 @@ impl VeinTemplatesRepository for PgVeinTemplates {
         client
             .tenant_tx(tenant_id, move |tx| {
                 Box::pin(async move { report_facts(tx, tenant_id, from, to).await })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn claim_collision_notice(
+        &self,
+        tenant_id: Uuid,
+        enrolling_employee_id: Uuid,
+        colliding_employee_id: Uuid,
+        device_id: &str,
+    ) -> Result<CollisionNotice, DbError> {
+        let device_id = device_id.to_owned();
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move {
+                    claim_collision_notice(
+                        tx,
+                        tenant_id,
+                        enrolling_employee_id,
+                        colliding_employee_id,
+                        &device_id,
+                    )
+                    .await
+                })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn upsert_device_exclusion(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+        device_id: &str,
+        excluded_by_user_id: Uuid,
+        reason: Option<&str>,
+    ) -> Result<Option<(Uuid, DateTime<Utc>)>, DbError> {
+        let device_id = device_id.to_owned();
+        let reason = reason.map(str::to_owned);
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move {
+                    upsert_device_exclusion(
+                        tx,
+                        tenant_id,
+                        employee_id,
+                        &device_id,
+                        excluded_by_user_id,
+                        reason.as_deref(),
+                    )
+                    .await
+                })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn list_device_exclusions(
+        &self,
+        tenant_id: Uuid,
+    ) -> Result<Vec<DeviceExclusionItem>, DbError> {
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move { list_device_exclusions(tx, tenant_id).await })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn delete_device_exclusion(&self, tenant_id: Uuid, id: Uuid) -> Result<bool, DbError> {
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move { delete_device_exclusion(tx, tenant_id, id).await })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn excluded_on_device(
+        &self,
+        tenant_id: Uuid,
+        device_id: &str,
+    ) -> Result<Vec<Uuid>, DbError> {
+        let device_id = device_id.to_owned();
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move { excluded_on_device(tx, tenant_id, &device_id).await })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn clear_device_exclusion(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+        device_id: &str,
+    ) -> Result<(), DbError> {
+        let device_id = device_id.to_owned();
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move {
+                    clear_device_exclusion(tx, tenant_id, employee_id, &device_id).await
+                })
             })
             .await
             .map_err(db_err)

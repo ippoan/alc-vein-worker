@@ -33,8 +33,9 @@ use alc_core_wasm::DbError;
 use alc_vein::auth_shots::{AuthShotStatus, Judgment, NewAuthShot, StoredShot};
 use alc_vein::pg::PgVeinTemplates;
 use alc_vein::repo::{
-    ApprovalItem, ApproveByEmployee, DeviceApproval, DeviceRecordRow, DeviceRecordStateRow,
-    PendingModuleItem, VeinTemplateRow, VeinTemplatesRepository,
+    ApprovalItem, ApproveByEmployee, CollisionNotice, DeviceApproval, DeviceExclusionItem,
+    DeviceRecordRow, DeviceRecordStateRow, PendingModuleItem, VeinTemplateRow,
+    VeinTemplatesRepository,
 };
 use alc_vein::report::Facts;
 use alc_worker_db::PgClient;
@@ -285,5 +286,74 @@ impl VeinTemplatesRepository for WorkerVeinTemplatesRepository {
     ) -> Result<Facts, DbError> {
         self.timed(self.inner.report_facts(tenant_id, from, to))
             .await
+    }
+
+    async fn claim_collision_notice(
+        &self,
+        tenant_id: Uuid,
+        enrolling_employee_id: Uuid,
+        colliding_employee_id: Uuid,
+        device_id: &str,
+    ) -> Result<CollisionNotice, DbError> {
+        self.timed(self.inner.claim_collision_notice(
+            tenant_id,
+            enrolling_employee_id,
+            colliding_employee_id,
+            device_id,
+        ))
+        .await
+    }
+
+    async fn upsert_device_exclusion(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+        device_id: &str,
+        excluded_by_user_id: Uuid,
+        reason: Option<&str>,
+    ) -> Result<Option<(Uuid, DateTime<Utc>)>, DbError> {
+        self.timed(self.inner.upsert_device_exclusion(
+            tenant_id,
+            employee_id,
+            device_id,
+            excluded_by_user_id,
+            reason,
+        ))
+        .await
+    }
+
+    async fn list_device_exclusions(
+        &self,
+        tenant_id: Uuid,
+    ) -> Result<Vec<DeviceExclusionItem>, DbError> {
+        self.timed(self.inner.list_device_exclusions(tenant_id))
+            .await
+    }
+
+    async fn delete_device_exclusion(&self, tenant_id: Uuid, id: Uuid) -> Result<bool, DbError> {
+        self.timed(self.inner.delete_device_exclusion(tenant_id, id))
+            .await
+    }
+
+    async fn excluded_on_device(
+        &self,
+        tenant_id: Uuid,
+        device_id: &str,
+    ) -> Result<Vec<Uuid>, DbError> {
+        self.timed(self.inner.excluded_on_device(tenant_id, device_id))
+            .await
+    }
+
+    async fn clear_device_exclusion(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+        device_id: &str,
+    ) -> Result<(), DbError> {
+        self.timed(
+            self.inner
+                .clear_device_exclusion(tenant_id, employee_id, device_id),
+        )
+        .await
     }
 }
