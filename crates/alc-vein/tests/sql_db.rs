@@ -2061,3 +2061,211 @@ async fn report_facts_read_recipients_enrollments_and_layer_mismatches() {
     assert_eq!(facts.shots, 0);
     repo.close().await;
 }
+
+/// 重複の通知の印 (`vein_enroll_collision_notices`) と、端末ごとに一時的に外す印 (`vein_device_exclusions`、
+/// alc-migrations 223。Refs ippoan/alc-app#745): 通知は 2 人が生きている社員で宛先があるときだけ印を付け、同じ組と端末は
+/// 24 時間に 1 回。外す印は生きている社員にだけ付き、同じ (乗務員, 端末) は上書き、テナントを越えない。
+#[tokio::test(flavor = "multi_thread")]
+async fn collision_notices_and_device_exclusions() {
+    use alc_vein::repo::CollisionNotice;
+    use alc_vein::report::REPORT_GROUP;
+    let db = Embedded::start().await;
+    let mut prep = db.client(APP_ROLE).await;
+    let t = tenant(&mut prep.inner, "Exclusion A").await;
+    let other = tenant(&mut prep.inner, "Exclusion B").await;
+    let yamada = employee(&mut prep.inner, t, "山田").await;
+    let suzuki = employee(&mut prep.inner, t, "鈴木").await;
+    let gone = employee(&mut prep.inner, t, "退職").await;
+    soft_delete_employee(&mut prep.inner, t, gone).await;
+    let stranger = employee(&mut prep.inner, other, "別テナント").await;
+    prep.close().await;
+
+    let repo = db.repo(APP_ROLE).await;
+    let r = &repo.inner;
+    // 社員でない (削除済み・別のテナント) は印を付けない
+    for (a, b) in [(yamada, gone), (stranger, suzuki)] {
+        assert_eq!(
+            r.claim_collision_notice(t, a, b, "kiosk-1").await.unwrap(),
+            CollisionNotice::UnknownEmployee
+        );
+    }
+    // 宛先が無い: 印を付けない
+    assert_eq!(
+        r.claim_collision_notice(t, yamada, suzuki, "kiosk-1")
+            .await
+            .unwrap(),
+        CollisionNotice::NoRecipients
+    );
+    repo.close().await;
+
+    let su = db.superuser().await;
+    let c = &su.inner;
+    let rid: Uuid = c
+        .query_one(
+            "INSERT INTO alc_api.notify_recipients (tenant_id, name, provider, lineworks_user_id, email) \
+             VALUES ($1, 'm', 'lineworks', 'lw', 'a@example.com') RETURNING id",
+            &[&t],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let gid: Uuid = c
+        .query_one(
+            "INSERT INTO alc_api.notify_groups (tenant_id, name) VALUES ($1, $2) RETURNING id",
+            &[&t, &REPORT_GROUP],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    c.execute(
+        "INSERT INTO alc_api.notify_recipient_groups (group_id, recipient_id) VALUES ($1, $2)",
+        &[&gid, &rid],
+    )
+    .await
+    .unwrap();
+    let notices: i64 = c
+        .query_one(
+            "SELECT count(*) FROM alc_api.vein_enroll_collision_notices",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(notices, 0);
+    su.close().await;
+
+    let repo = db.repo(APP_ROLE).await;
+    let r = &repo.inner;
+    let send = CollisionNotice::Send {
+        enrolling_name: "山田".into(),
+        colliding_name: "鈴木".into(),
+        emails: vec!["a@example.com".into()],
+    };
+    assert_eq!(
+        r.claim_collision_notice(t, yamada, suzuki, "kiosk-1")
+            .await
+            .unwrap(),
+        send
+    );
+    // 24 時間以内の同じ組と端末は送らない。端末か向きが違えば送る
+    assert_eq!(
+        r.claim_collision_notice(t, yamada, suzuki, "kiosk-1")
+            .await
+            .unwrap(),
+        CollisionNotice::Throttled
+    );
+    assert!(matches!(
+        r.claim_collision_notice(t, yamada, suzuki, "kiosk-2")
+            .await
+            .unwrap(),
+        CollisionNotice::Send { .. }
+    ));
+    assert!(matches!(
+        r.claim_collision_notice(t, suzuki, yamada, "kiosk-1")
+            .await
+            .unwrap(),
+        CollisionNotice::Send { .. }
+    ));
+
+    // 外す印: 生きている社員だけ
+    for missing in [gone, stranger] {
+        assert_eq!(
+            r.upsert_device_exclusion(t, missing, "kiosk-1", admin_id(), None)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+    let (id, first_at) = r
+        .upsert_device_exclusion(t, suzuki, "kiosk-1", admin_id(), Some("一致"))
+        .await
+        .unwrap()
+        .unwrap();
+    // 同じ (乗務員, 端末) は上書き (id は同じ)
+    let (again, _) = r
+        .upsert_device_exclusion(t, suzuki, "kiosk-1", admin_id(), None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(again, id);
+    let (other_device, _) = r
+        .upsert_device_exclusion(t, suzuki, "kiosk-2", admin_id(), None)
+        .await
+        .unwrap()
+        .unwrap();
+    let list = r.list_device_exclusions(t).await.unwrap();
+    assert_eq!(list.len(), 2, "{list:?}");
+    let row = list.iter().find(|x| x.id == id).unwrap();
+    assert_eq!(
+        (
+            row.employee_id,
+            row.name.as_str(),
+            row.device_id.as_str(),
+            row.excluded_by_user_id,
+            row.reason.as_deref()
+        ),
+        (suzuki, "鈴木", "kiosk-1", Some(admin_id()), None)
+    );
+    assert!(row.excluded_at >= first_at);
+    assert_eq!(
+        r.excluded_on_device(t, "kiosk-1").await.unwrap(),
+        vec![suzuki]
+    );
+    assert!(r.excluded_on_device(t, "kiosk-9").await.unwrap().is_empty());
+    // 別のテナントからは見えず、消せない
+    assert!(r.list_device_exclusions(other).await.unwrap().is_empty());
+    assert!(!r.delete_device_exclusion(other, id).await.unwrap());
+    // 登録し直しで消す (その端末の分だけ)
+    r.clear_device_exclusion(t, suzuki, "kiosk-2")
+        .await
+        .unwrap();
+    assert!(r.excluded_on_device(t, "kiosk-2").await.unwrap().is_empty());
+    assert!(!r.delete_device_exclusion(t, other_device).await.unwrap());
+    // 取り消し
+    assert!(r.delete_device_exclusion(t, id).await.unwrap());
+    assert!(r.list_device_exclusions(t).await.unwrap().is_empty());
+
+    // 端末で外している人の一覧 (古い順)
+    for who in [yamada, suzuki] {
+        r.upsert_device_exclusion(t, who, "kiosk-5", admin_id(), None)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert_eq!(
+        r.excluded_on_device(t, "kiosk-5").await.unwrap(),
+        vec![yamada, suzuki]
+    );
+    repo.close().await;
+
+    // 24 時間が過ぎたら、同じ組と端末にもまた送る
+    let su = db.superuser().await;
+    su.inner
+        .execute(
+            "UPDATE alc_api.vein_enroll_collision_notices SET notified_at = now() - interval '25 hours'",
+            &[],
+        )
+        .await
+        .unwrap();
+    su.close().await;
+    let repo = db.repo(APP_ROLE).await;
+    assert!(matches!(
+        repo.inner
+            .claim_collision_notice(t, yamada, suzuki, "kiosk-1")
+            .await
+            .unwrap(),
+        CollisionNotice::Send { .. }
+    ));
+    repo.close().await;
+
+    // 印の後に削除された人は、外している人の一覧に出さない
+    let mut prep = db.client(APP_ROLE).await;
+    soft_delete_employee(&mut prep.inner, t, yamada).await;
+    prep.close().await;
+    let repo = db.repo(APP_ROLE).await;
+    assert_eq!(
+        repo.inner.excluded_on_device(t, "kiosk-5").await.unwrap(),
+        vec![suzuki]
+    );
+    repo.close().await;
+}

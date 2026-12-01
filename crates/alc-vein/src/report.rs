@@ -328,6 +328,31 @@ pub fn compose(day: NaiveDate, facts: &Facts, analysis: &Analysis) -> (String, S
     (subject, body)
 }
 
+/// 重複の通知 (`POST /vein/enroll-collisions`) の管理画面 (alc-app の画面。Refs ippoan/alc-app#745)
+pub const EXCLUSIONS_PAGE: &str = "https://alc.ippoan.org/admin/vein-exclusions";
+
+/// 重複の通知の件名
+pub const COLLISION_SUBJECT: &str = "指静脈の登録が他の人の登録と一致しました";
+
+/// 重複の通知の件名と本文 (text)。`enrolling` = 登録しようとした人、`colliding` = 一致した相手の (id, 氏名)。
+/// 端末の id は `[A-Za-z0-9:_-]` だけ (routes の検査済み) なので、リンクにそのまま載せる
+pub fn compose_collision(
+    enrolling: (Uuid, &str),
+    colliding: (Uuid, &str),
+    device_id: &str,
+) -> (String, String) {
+    let (a_id, a) = (enrolling.0, single_line(enrolling.1));
+    let (b_id, b) = (colliding.0, single_line(colliding.1));
+    let body = format!(
+        "{a} さんの指静脈を登録しようとしたところ、{b} さんの登録と一致して登録できませんでした (端末 {device_id})。\
+         {b} さんの記録が合っていない可能性があります。\
+         この端末で {b} さんを一時除外すると、{a} さんを登録できます。\
+         {b} さんには次にこの端末で本人確認したときに再登録を案内します。\n\n\
+         {EXCLUSIONS_PAGE}?employee_id={b_id}&device_id={device_id}&from={a_id}\n"
+    );
+    (COLLISION_SUBJECT.to_owned(), body)
+}
+
 /// 送信の段の失敗。持つのは段の名前だけ (宛先・本文・ランタイムのエラー文を持たない)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MailError(pub &'static str);

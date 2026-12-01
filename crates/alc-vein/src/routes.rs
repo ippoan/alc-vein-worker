@@ -19,6 +19,12 @@
 //! - `GET /vein/templates/pending` → 承認待ちの一覧 (管理者だけ)
 //! - `GET /vein/templates/approved` → 承認済みの一覧 (管理者だけ。テンプレートは返さない)
 //! - `POST /vein/templates/{employee_id}/approve` `{"updated_at": ...}` → 承認 (管理者だけ)
+//! - `POST /vein/enroll-collisions` `{"enrolling_employee_id", "colliding_employee_id"}` → 登録がモジュールの重複検査で
+//!   止まったことを「指静脈の日報」の宛先へメールで知らせる (端末の口。`X-Device-Id` 必須。同じ組と端末は 24 時間に 1 通。
+//!   Refs ippoan/alc-app#745)
+//! - `POST /vein/device-exclusions` `{"employee_id", "device_id", "reason"?}` / `GET /vein/device-exclusions` /
+//!   `DELETE /vein/device-exclusions/{id}` → 乗務員を端末ごとに一時的に外す印の作成・一覧・取り消し (管理者だけ)。
+//!   外した乗務員はその端末へ記録を配らない (`GET /vein/module-templates`)。その端末で登録し直すと印は消える
 //!
 //! モジュールの記録 (`template_format = 'module'`) はサーバーで作り直さず・照合もしない: 検査は base64 と長さだけで、
 //! 中身は解釈しない (生体データなのでログにも出さない)。`chara` の行 (identify・`GET /vein/templates`) とは
@@ -32,7 +38,7 @@
 use axum::{
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
     Extension, Json, Router,
 };
 use chrono::{DateTime, Utc};
@@ -48,8 +54,8 @@ use vein_match_search::MAXREG;
 
 use crate::matcher::{self, CharaError, MAX_TEMPLATES};
 use crate::repo::{
-    ApproveByEmployee, DeviceApproval, DeviceRecordRow, ModuleRecordItem, VeinTemplateItem,
-    VeinTemplateRow, FORMAT_CHARA, FORMAT_MODULE,
+    ApproveByEmployee, CollisionNotice, DeviceApproval, DeviceRecordRow, ModuleRecordItem,
+    VeinTemplateItem, VeinTemplateRow, FORMAT_CHARA, FORMAT_MODULE,
 };
 use crate::VeinState;
 
@@ -101,6 +107,15 @@ pub fn tenant_router() -> Router<VeinState> {
         )
         .route("/vein/identify", post(identify))
         .route("/vein/devices/approval-check", get(approval_check))
+        .route("/vein/enroll-collisions", post(notify_enroll_collision))
+        .route(
+            "/vein/device-exclusions",
+            get(list_device_exclusions).post(create_device_exclusion),
+        )
+        .route(
+            "/vein/device-exclusions/{id}",
+            delete(delete_device_exclusion),
+        )
         .merge(crate::auth_shots::router())
         .merge(crate::report::router())
 }
@@ -204,22 +219,39 @@ async fn upsert_template(
 const DEVICE_ID_HEADER: &str = "x-device-id";
 const MAX_DEVICE_ID_LEN: usize = 64;
 
+/// 端末の id として受ける形か (1〜64 文字の `[A-Za-z0-9:_-]`)。
+fn valid_device_id(s: &str) -> bool {
+    (1..=MAX_DEVICE_ID_LEN).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-'))
+}
+
 /// `X-Device-Id` を読む。無ければ `None`。1〜64 文字の `[A-Za-z0-9:_-]` 以外は 422 `invalid_device_id`。
 pub(crate) fn registered_device_id(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
     let Some(value) = headers.get(DEVICE_ID_HEADER) else {
         return Ok(None);
     };
-    let valid = value.to_str().ok().filter(|s| {
-        (1..=MAX_DEVICE_ID_LEN).contains(&s.len())
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-'))
-    });
+    let valid = value.to_str().ok().filter(|s| valid_device_id(s));
     valid.map(|s| Some(s.to_owned())).ok_or_else(|| {
         unprocessable(
             "invalid_device_id",
             "X-Device-Id は 1〜64 文字の英数字と : _ - だけで送ってください",
         )
     })
+}
+
+/// その端末で登録し直した乗務員の、一時的に外す印を消す (Refs ippoan/alc-app#745)。
+async fn clear_exclusion(
+    state: &VeinState,
+    tenant_id: Uuid,
+    employee_id: Uuid,
+    device_id: &str,
+) -> Result<(), ApiError> {
+    state
+        .templates
+        .clear_device_exclusion(tenant_id, employee_id, device_id)
+        .await
+        .map_err(|e| internal_error("vein clear_device_exclusion", e))
 }
 
 /// 記録の検査: base64 として読めて、長さが 1〜[`MAX_MODULE_RECORD_BYTES`] バイト。
@@ -267,6 +299,7 @@ async fn upsert_module_record(
         if let Some(outcome) =
             register_on_device(&state, tenant_id, employee_id, device_id, &body.record).await?
         {
+            clear_exclusion(&state, tenant_id, employee_id, device_id).await?;
             let mut outcome = outcome;
             outcome["near"] = near_of(&state, tenant_id, employee_id, &body.record).await;
             return Ok(Json(outcome));
@@ -296,6 +329,9 @@ async fn upsert_module_record(
         .await
         .map_err(|e| internal_error("vein upsert_module_record", e))?
         .ok_or_else(|| not_found("employee_not_found"))?;
+    if let Some(device_id) = device_id.as_deref() {
+        clear_exclusion(&state, tenant_id, employee_id, device_id).await?;
+    }
     let near = near_of(&state, tenant_id, employee_id, &body.record).await;
     Ok(Json(
         json!({ "employee_id": employee_id, "updated_at": updated_at, "near": near }),
@@ -610,6 +646,7 @@ async fn upsert_device_record(
                 })),
             )
         })?;
+    clear_exclusion(&state, tenant_id, employee_id, &device_id).await?;
     let near = near_of(&state, tenant_id, employee_id, &body.record).await;
     Ok(Json(
         json!({ "employee_id": employee_id, "updated_at": updated_at, "near": near }),
@@ -812,6 +849,11 @@ struct ModuleTemplatesQuery {
 /// 承認済みのモジュールの記録の一覧 (端末のモジュールへ書き戻す元)。`X-Device-Id` があれば、その端末向けに
 /// [`compose_for_device`] で組む (`?pick=own` なら [`pick_for_device`] で選ぶ。端末ごとの記録は 1 回の問い合わせで
 /// 全員分)。無ければ (管理者のログイン) 元の行のまま。`?employee_id=` はその 1 人に絞る (居なければ空の一覧)。
+///
+/// `X-Device-Id` があるとき、その端末で一時的に外している乗務員 (`POST /vein/device-exclusions`) の記録は返さない。
+/// `?employee_id=` も付いていれば応答に `excluded` (その人をこの端末で外しているか) を、付いていなければ
+/// `excluded_employee_ids` (この端末で外している生きている社員の一覧。端末の同期がモジュールの枠を消す元。承認待ちで
+/// 一覧に出ない人と区別するため) を足す (Refs ippoan/alc-app#745)。
 async fn list_module_templates(
     State(state): State<VeinState>,
     Extension(TenantId(tenant_id)): Extension<TenantId>,
@@ -832,6 +874,12 @@ async fn list_module_templates(
         let templates: Vec<ModuleRecordItem> = rows.into_iter().map(Into::into).collect();
         return Ok(Json(json!({ "templates": templates })));
     };
+    let excluded = state
+        .templates
+        .excluded_on_device(tenant_id, &requester)
+        .await
+        .map_err(|e| internal_error("vein excluded_on_device", e))?;
+    rows.retain(|r| !excluded.contains(&r.employee_id));
     let devices = state
         .templates
         .list_device_records(tenant_id)
@@ -847,7 +895,12 @@ async fn list_module_templates(
             serve_for_device(base, &own, &requester, pick_own)
         })
         .collect();
-    Ok(Json(json!({ "templates": templates })))
+    let mut out = json!({ "templates": templates });
+    match query.employee_id {
+        Some(employee_id) => out["excluded"] = json!(excluded.contains(&employee_id)),
+        None => out["excluded_employee_ids"] = json!(excluded),
+    }
+    Ok(Json(out))
 }
 
 /// `pick` の値: 無し = 混ぜる、`own` = 混ぜずに選ぶ。他は 422 `invalid_pick`
@@ -1082,6 +1135,162 @@ async fn approve_by_employee(
                 "message": "承認待ちの登録が変わっています。一覧を読み直してください",
             })),
         )),
+    }
+}
+
+#[derive(Deserialize)]
+struct CollisionBody {
+    /// 登録しようとした乗務員 (A)
+    enrolling_employee_id: Uuid,
+    /// 端末の照合で特定した、一致した相手 (B)。`module_id` など他のフィールドは読まない
+    colliding_employee_id: Uuid,
+}
+
+fn bad_request(code: &str, message: &str) -> ApiError {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({ "error": code, "message": message })),
+    )
+}
+
+/// 指静脈の登録がモジュールの重複検査で止まったことを、「指静脈の日報」のグループ ([`crate::report::REPORT_GROUP`]) の
+/// 使える宛先へメールで知らせる (Refs ippoan/alc-app#745)。端末の口で、端末は `X-Device-Id` から取る (無ければ 400
+/// `device_id_required`)。A == B は 400 `same_employee`、A か B がテナントの生きている社員でなければ 404 `employee_not_found`、
+/// 送り手が無ければ 503 `mail_unavailable`。同じ (A, B, 端末) は 24 時間に 1 通で、超えたら送らずに
+/// 200 `{"sent": false, "reason": "throttled"}`。宛先が無ければ 200 `{"sent": false, "reason": "no_recipients"}`。
+/// 送ったら 200 `{"sent": 送れたか, "delivered": 送れた通数, "failed": 失敗した通数}` (宛先は返さない)
+async fn notify_enroll_collision(
+    State(state): State<VeinState>,
+    Extension(TenantId(tenant_id)): Extension<TenantId>,
+    headers: HeaderMap,
+    Json(body): Json<CollisionBody>,
+) -> Result<Json<Value>, ApiError> {
+    let Some(device_id) = registered_device_id(&headers)? else {
+        return Err(bad_request(
+            "device_id_required",
+            "X-Device-Id (端末の token) が要ります",
+        ));
+    };
+    let (a, b) = (body.enrolling_employee_id, body.colliding_employee_id);
+    if a == b {
+        return Err(bad_request(
+            "same_employee",
+            "登録しようとした人と一致した相手が同じです",
+        ));
+    }
+    let Some(mailer) = state.mailer.clone() else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": "mail_unavailable" })),
+        ));
+    };
+    let notice = state
+        .templates
+        .claim_collision_notice(tenant_id, a, b, &device_id)
+        .await
+        .map_err(|e| internal_error("vein claim_collision_notice", e))?;
+    let (a_name, b_name, emails) = match notice {
+        CollisionNotice::UnknownEmployee => return Err(not_found("employee_not_found")),
+        CollisionNotice::NoRecipients => {
+            return Ok(Json(json!({ "sent": false, "reason": "no_recipients" })))
+        }
+        CollisionNotice::Throttled => {
+            return Ok(Json(json!({ "sent": false, "reason": "throttled" })))
+        }
+        CollisionNotice::Send {
+            enrolling_name,
+            colliding_name,
+            emails,
+        } => (enrolling_name, colliding_name, emails),
+    };
+    let (subject, text) = crate::report::compose_collision((a, &a_name), (b, &b_name), &device_id);
+    let log = |m: &str| tracing::error!("{m}");
+    let (delivered, failed) = crate::report::deliver(&mailer, emails, &subject, &text, &log).await;
+    Ok(Json(json!({
+        "sent": delivered > 0,
+        "delivered": delivered,
+        "failed": failed,
+    })))
+}
+
+#[derive(Deserialize)]
+struct ExclusionBody {
+    employee_id: Uuid,
+    device_id: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+/// 乗務員を端末で一時的に外す (管理者だけ。既にあれば外した時刻・管理者・理由を上書き)。`device_id` は `X-Device-Id` と
+/// 同じ形 (違えば 422 `invalid_device_id`)。生きている社員でなければ 404 `employee_not_found`。
+/// 200 `{"id", "employee_id", "device_id", "excluded_at", "excluded_by_user_id", "reason"}`
+async fn create_device_exclusion(
+    State(state): State<VeinState>,
+    Extension(TenantId(tenant_id)): Extension<TenantId>,
+    user: Option<Extension<AuthUser>>,
+    Json(body): Json<ExclusionBody>,
+) -> Result<Json<Value>, ApiError> {
+    let excluded_by = require_admin(user)?;
+    if !valid_device_id(&body.device_id) {
+        return Err(unprocessable(
+            "invalid_device_id",
+            "device_id は 1〜64 文字の英数字と : _ - だけで送ってください",
+        ));
+    }
+    let (id, excluded_at) = state
+        .templates
+        .upsert_device_exclusion(
+            tenant_id,
+            body.employee_id,
+            &body.device_id,
+            excluded_by,
+            body.reason.as_deref(),
+        )
+        .await
+        .map_err(|e| internal_error("vein upsert_device_exclusion", e))?
+        .ok_or_else(|| not_found("employee_not_found"))?;
+    Ok(Json(json!({
+        "id": id,
+        "employee_id": body.employee_id,
+        "device_id": body.device_id,
+        "excluded_at": excluded_at,
+        "excluded_by_user_id": excluded_by,
+        "reason": body.reason,
+    })))
+}
+
+/// テナントの一時的に外している印の一覧 (管理者だけ。新しい順。乗務員の氏名つき)。200 `{"exclusions": [...]}`
+async fn list_device_exclusions(
+    State(state): State<VeinState>,
+    Extension(TenantId(tenant_id)): Extension<TenantId>,
+    user: Option<Extension<AuthUser>>,
+) -> Result<Json<Value>, ApiError> {
+    require_admin(user)?;
+    let exclusions = state
+        .templates
+        .list_device_exclusions(tenant_id)
+        .await
+        .map_err(|e| internal_error("vein list_device_exclusions", e))?;
+    Ok(Json(json!({ "exclusions": exclusions })))
+}
+
+/// 印の取り消し (管理者だけ)。204、無ければ 404 `device_exclusion_not_found`
+async fn delete_device_exclusion(
+    State(state): State<VeinState>,
+    Extension(TenantId(tenant_id)): Extension<TenantId>,
+    user: Option<Extension<AuthUser>>,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    require_admin(user)?;
+    let deleted = state
+        .templates
+        .delete_device_exclusion(tenant_id, id)
+        .await
+        .map_err(|e| internal_error("vein delete_device_exclusion", e))?;
+    if deleted {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(not_found("device_exclusion_not_found"))
     }
 }
 

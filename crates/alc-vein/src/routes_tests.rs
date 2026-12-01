@@ -23,8 +23,9 @@ use crate::auth_shots::{
 };
 use crate::matcher::{self, synth, MAX_TEMPLATES};
 use crate::repo::{
-    ApprovalItem, ApproveByEmployee, DeviceApproval, DeviceRecordRow, DeviceRecordStateRow,
-    PendingModuleItem, VeinTemplateRow, VeinTemplatesRepository, FORMAT_MODULE,
+    ApprovalItem, ApproveByEmployee, CollisionNotice, DeviceApproval, DeviceExclusionItem,
+    DeviceRecordRow, DeviceRecordStateRow, PendingModuleItem, VeinTemplateRow,
+    VeinTemplatesRepository, FORMAT_MODULE,
 };
 use crate::VeinState;
 
@@ -74,6 +75,14 @@ struct FakeRepo {
     report_facts: Mutex<Vec<(Uuid, crate::report::Facts)>>,
     /// 日報の引きを DB エラーにする (`tenants` / `facts`)
     fail_report: Mutex<Vec<&'static str>>,
+    /// 「指静脈の日報」のグループの使える宛先 (重複の通知の宛先)
+    recipients: Mutex<Vec<String>>,
+    /// 重複の通知の印 (登録しようとした人, 一致した相手, 端末)。fake では 24 時間が過ぎない
+    collision_notices: Mutex<Vec<(Uuid, Uuid, String)>>,
+    /// 端末ごとに一時的に外す印
+    exclusions: Mutex<Vec<DeviceExclusionItem>>,
+    /// 重複の通知・外す印のメソッドのうち、DB エラーにするもの (メソッド名)
+    fail_exclusion_methods: Mutex<Vec<&'static str>>,
 }
 
 impl FakeRepo {
@@ -113,6 +122,18 @@ impl FakeRepo {
     fn check_report(&self, what: &'static str) -> Result<(), DbError> {
         self.check()?;
         if self.fail_report.lock().unwrap().contains(&what) {
+            return Err(DbError::Other("pool timed out".into()));
+        }
+        Ok(())
+    }
+
+    fn check_exclusion(&self, method: &'static str) -> Result<(), DbError> {
+        if self
+            .fail_exclusion_methods
+            .lock()
+            .unwrap()
+            .contains(&method)
+        {
             return Err(DbError::Other("pool timed out".into()));
         }
         Ok(())
@@ -579,6 +600,120 @@ impl VeinTemplatesRepository for FakeRepo {
             .find(|(t, _)| *t == tenant_id)
             .map(|(_, f)| f.clone())
             .unwrap_or_default())
+    }
+
+    async fn claim_collision_notice(
+        &self,
+        _tenant_id: Uuid,
+        enrolling_employee_id: Uuid,
+        colliding_employee_id: Uuid,
+        device_id: &str,
+    ) -> Result<CollisionNotice, DbError> {
+        self.check_exclusion("claim_collision_notice")?;
+        let (a, b) = (
+            self.name_of(enrolling_employee_id),
+            self.name_of(colliding_employee_id),
+        );
+        if a.is_empty() || b.is_empty() {
+            return Ok(CollisionNotice::UnknownEmployee);
+        }
+        let emails = self.recipients.lock().unwrap().clone();
+        if emails.is_empty() {
+            return Ok(CollisionNotice::NoRecipients);
+        }
+        let key = (
+            enrolling_employee_id,
+            colliding_employee_id,
+            device_id.to_owned(),
+        );
+        let mut notices = self.collision_notices.lock().unwrap();
+        if notices.contains(&key) {
+            return Ok(CollisionNotice::Throttled);
+        }
+        notices.push(key);
+        Ok(CollisionNotice::Send {
+            enrolling_name: a,
+            colliding_name: b,
+            emails,
+        })
+    }
+
+    async fn upsert_device_exclusion(
+        &self,
+        _tenant_id: Uuid,
+        employee_id: Uuid,
+        device_id: &str,
+        excluded_by_user_id: Uuid,
+        reason: Option<&str>,
+    ) -> Result<Option<(Uuid, DateTime<Utc>)>, DbError> {
+        self.check_exclusion("upsert_device_exclusion")?;
+        let name = self.name_of(employee_id);
+        if name.is_empty() {
+            return Ok(None);
+        }
+        let mut exclusions = self.exclusions.lock().unwrap();
+        let id = exclusions
+            .iter()
+            .find(|x| x.employee_id == employee_id && x.device_id == device_id)
+            .map_or_else(Uuid::new_v4, |x| x.id);
+        exclusions.retain(|x| x.id != id);
+        let excluded_at = Utc::now();
+        exclusions.push(DeviceExclusionItem {
+            id,
+            employee_id,
+            name,
+            device_id: device_id.to_owned(),
+            excluded_at,
+            excluded_by_user_id: Some(excluded_by_user_id),
+            reason: reason.map(str::to_owned),
+        });
+        Ok(Some((id, excluded_at)))
+    }
+
+    async fn list_device_exclusions(
+        &self,
+        _tenant_id: Uuid,
+    ) -> Result<Vec<DeviceExclusionItem>, DbError> {
+        self.check_exclusion("list_device_exclusions")?;
+        Ok(self.exclusions.lock().unwrap().clone())
+    }
+
+    async fn delete_device_exclusion(&self, _tenant_id: Uuid, id: Uuid) -> Result<bool, DbError> {
+        self.check_exclusion("delete_device_exclusion")?;
+        let mut exclusions = self.exclusions.lock().unwrap();
+        let before = exclusions.len();
+        exclusions.retain(|x| x.id != id);
+        Ok(exclusions.len() < before)
+    }
+
+    async fn excluded_on_device(
+        &self,
+        _tenant_id: Uuid,
+        device_id: &str,
+    ) -> Result<Vec<Uuid>, DbError> {
+        self.check_exclusion("excluded_on_device")?;
+        Ok(self
+            .exclusions
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|x| x.device_id == device_id)
+            .map(|x| x.employee_id)
+            .collect())
+    }
+
+    async fn clear_device_exclusion(
+        &self,
+        _tenant_id: Uuid,
+        employee_id: Uuid,
+        device_id: &str,
+    ) -> Result<(), DbError> {
+        self.check_exclusion("clear_device_exclusion")?;
+        self.exclusions
+            .lock()
+            .unwrap()
+            .retain(|x| !(x.employee_id == employee_id && x.device_id == device_id));
+        Ok(())
     }
 
     async fn delete(&self, _tenant_id: Uuid, employee_id: Uuid) -> Result<bool, DbError> {
@@ -1668,8 +1803,11 @@ async fn module_list_without_device_id_or_device_records_is_unchanged() {
     // ヘッダ無し (管理者のログイン) はそのまま。端末ごとの記録が無い乗務員もそのまま
     let (_, v) = call(&repo, "GET", "/vein/module-templates", Value::Null).await;
     assert_eq!(v, before);
-    assert_eq!(get_modules_as(&repo, b"kiosk-1").await.1, before);
-    assert_eq!(get_modules_as(&repo, b"kiosk-2").await.1, before);
+    // 端末の一括同期には、外している人の一覧 (ここでは空) が足される
+    let mut for_device = before.clone();
+    for_device["excluded_employee_ids"] = json!([]);
+    assert_eq!(get_modules_as(&repo, b"kiosk-1").await.1, for_device);
+    assert_eq!(get_modules_as(&repo, b"kiosk-2").await.1, for_device);
     // ヘッダ無しは端末ごとの記録が在っても混ぜない
     add_device_record(&repo, id, "kiosk-2", &template_of_seed(2, 3), 200);
     let (_, v) = call(&repo, "GET", "/vein/module-templates", Value::Null).await;
@@ -3850,4 +3988,372 @@ fn counting_entries_needs_readable_records() {
         auth_shots::passing_others(&template_of_seeds(&[7, 7, 8]), &others),
         Ok(vec![(b, 2), (a, 1)])
     );
+}
+
+// ---- 重複の通知と、端末ごとに一時的に外す印 (Refs ippoan/alc-app#745) ----
+
+/// `POST /vein/enroll-collisions` を端末の鍵で (`device` があれば `X-Device-Id` つきで) 叩く。
+async fn post_collision(
+    repo: &Arc<FakeRepo>,
+    device: Option<&[u8]>,
+    body: Value,
+) -> (StatusCode, Value) {
+    let headers: Vec<(&str, &[u8])> = device.map(|d| ("x-device-id", d)).into_iter().collect();
+    call_full(
+        repo,
+        None,
+        &headers,
+        "POST",
+        "/vein/enroll-collisions",
+        body,
+    )
+    .await
+}
+
+fn collision(a: Uuid, b: Uuid) -> Value {
+    json!({ "enrolling_employee_id": a, "colliding_employee_id": b, "module_id": 12 })
+}
+
+#[tokio::test]
+async fn enroll_collision_checks_the_input_and_mails_the_report_group_once_a_day() {
+    let repo = Arc::new(FakeRepo::default());
+    let a = repo.add_employee("山田 太郎");
+    let b = repo.add_employee("鈴木\n花子");
+    // 端末が無い 400、端末の形が違う 422
+    let (status, v) = post_collision(&repo, None, collision(a, b)).await;
+    assert_eq!(
+        (status, &v["error"]),
+        (StatusCode::BAD_REQUEST, &json!("device_id_required"))
+    );
+    let (status, v) = post_collision(&repo, Some(b"a b"), collision(a, b)).await;
+    assert_eq!(
+        (status, &v["error"]),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            &json!("invalid_device_id")
+        )
+    );
+    // 同じ人 400
+    let (status, v) = post_collision(&repo, Some(b"kiosk-1"), collision(a, a)).await;
+    assert_eq!(
+        (status, &v["error"]),
+        (StatusCode::BAD_REQUEST, &json!("same_employee"))
+    );
+    // 送り手が無い 503
+    let (status, v) = post_collision(&repo, Some(b"kiosk-1"), collision(a, b)).await;
+    assert_eq!(
+        (status, &v["error"]),
+        (StatusCode::SERVICE_UNAVAILABLE, &json!("mail_unavailable"))
+    );
+    let mailer = Arc::new(FakeMailer::default());
+    let shared: SharedMailer = mailer.clone();
+    *repo.mailer.lock().unwrap() = Some(shared);
+    // どちらかが社員でない 404
+    for (x, y) in [(a, Uuid::new_v4()), (Uuid::new_v4(), b)] {
+        let (status, v) = post_collision(&repo, Some(b"kiosk-1"), collision(x, y)).await;
+        assert_eq!(
+            (status, &v["error"]),
+            (StatusCode::NOT_FOUND, &json!("employee_not_found"))
+        );
+    }
+    // 宛先が無い: 送らず、印も付けない
+    let (status, v) = post_collision(&repo, Some(b"kiosk-1"), collision(a, b)).await;
+    assert_eq!(
+        (status, v),
+        (
+            StatusCode::OK,
+            json!({ "sent": false, "reason": "no_recipients" })
+        )
+    );
+    assert!(repo.collision_notices.lock().unwrap().is_empty());
+    // 送る (宛先ごとに 1 通)
+    *repo.recipients.lock().unwrap() = vec!["a@example.com".into(), "b@example.com".into()];
+    let (status, v) = post_collision(&repo, Some(b"kiosk-1"), collision(a, b)).await;
+    assert_eq!(
+        (status, v),
+        (
+            StatusCode::OK,
+            json!({ "sent": true, "delivered": 2, "failed": 0 })
+        )
+    );
+    {
+        let sent = mailer.sent.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].subject, "指静脈の登録が他の人の登録と一致しました");
+        let expected = format!(
+            "山田 太郎 さんの指静脈を登録しようとしたところ、鈴木 花子 さんの登録と一致して登録できませんでした (端末 kiosk-1)。\
+             鈴木 花子 さんの記録が合っていない可能性があります。\
+             この端末で 鈴木 花子 さんを一時除外すると、山田 太郎 さんを登録できます。\
+             鈴木 花子 さんには次にこの端末で本人確認したときに再登録を案内します。\n\n\
+             https://alc.ippoan.org/admin/vein-exclusions?employee_id={b}&device_id=kiosk-1&from={a}\n"
+        );
+        assert_eq!(sent[0].body, expected);
+        assert!(!sent[0].body.contains("試験") && !sent[0].body.contains("開発"));
+    }
+    // 同じ組と端末は 24 時間に 1 通
+    let (status, v) = post_collision(&repo, Some(b"kiosk-1"), collision(a, b)).await;
+    assert_eq!(
+        (status, v),
+        (
+            StatusCode::OK,
+            json!({ "sent": false, "reason": "throttled" })
+        )
+    );
+    assert_eq!(mailer.sent.lock().unwrap().len(), 2);
+    // 端末が違えば送る
+    let (_, v) = post_collision(&repo, Some(b"kiosk-2"), collision(a, b)).await;
+    assert_eq!(v["sent"], true);
+    // DB エラー 500
+    repo.fail_exclusion_methods
+        .lock()
+        .unwrap()
+        .push("claim_collision_notice");
+    let (status, _) = post_collision(&repo, Some(b"kiosk-3"), collision(a, b)).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+#[tokio::test]
+async fn enroll_collision_reports_sends_that_failed() {
+    let repo = Arc::new(FakeRepo::default());
+    let a = repo.add_employee("山田");
+    let b = repo.add_employee("鈴木");
+    let shared: SharedMailer = Arc::new(FakeMailer {
+        fail_to: Some("a@example.com"),
+        ..Default::default()
+    });
+    *repo.mailer.lock().unwrap() = Some(shared);
+    *repo.recipients.lock().unwrap() = vec!["a@example.com".into()];
+    let (status, v) = post_collision(&repo, Some(b"kiosk-1"), collision(a, b)).await;
+    assert_eq!(
+        (status, v),
+        (
+            StatusCode::OK,
+            json!({ "sent": false, "delivered": 0, "failed": 1 })
+        )
+    );
+}
+
+/// 管理者として `POST /vein/device-exclusions`。
+async fn exclude(repo: &Arc<FakeRepo>, employee_id: Uuid, device: &str) -> (StatusCode, Value) {
+    let body = json!({ "employee_id": employee_id, "device_id": device });
+    call_as(repo, Some("admin"), "POST", "/vein/device-exclusions", body).await
+}
+
+#[tokio::test]
+async fn device_exclusions_are_admin_only_and_upsert_list_and_delete() {
+    let repo = Arc::new(FakeRepo::default());
+    let id = repo.add_employee("鈴木");
+    let uri = "/vein/device-exclusions";
+    let body =
+        json!({ "employee_id": id, "device_id": "kiosk-1", "reason": "山田さんの登録と一致" });
+    // 管理者以外 403 (端末の鍵も)
+    let one = format!("{uri}/{}", Uuid::new_v4());
+    for role in [None, Some("user")] {
+        for (method, u, b) in [
+            ("POST", uri, body.clone()),
+            ("GET", uri, Value::Null),
+            ("DELETE", one.as_str(), Value::Null),
+        ] {
+            let (status, _) = call_as(&repo, role, method, u, b).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {role:?}");
+        }
+    }
+    // 端末の形が違う 422、社員でない 404
+    let (status, v) = exclude(&repo, id, "a b").await;
+    assert_eq!(
+        (status, &v["error"]),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            &json!("invalid_device_id")
+        )
+    );
+    let (status, v) = exclude(&repo, Uuid::new_v4(), "kiosk-1").await;
+    assert_eq!(
+        (status, &v["error"]),
+        (StatusCode::NOT_FOUND, &json!("employee_not_found"))
+    );
+    // 作る
+    let (status, v) = call_as(&repo, Some("admin"), "POST", uri, body).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(
+        (
+            &v["employee_id"],
+            &v["device_id"],
+            &v["excluded_by_user_id"],
+            &v["reason"]
+        ),
+        (
+            &json!(id),
+            &json!("kiosk-1"),
+            &json!(ADMIN_ID),
+            &json!("山田さんの登録と一致")
+        )
+    );
+    assert!(v["excluded_at"].is_string());
+    let first = v["id"].clone();
+    // 同じ (乗務員, 端末) は上書き (理由を省けば null)
+    let (status, v) = exclude(&repo, id, "kiosk-1").await;
+    assert_eq!(
+        (status, &v["id"], &v["reason"]),
+        (StatusCode::OK, &first, &Value::Null)
+    );
+    // 一覧 (氏名つき)
+    let (status, v) = call_as(&repo, Some("admin"), "GET", uri, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    let list = v["exclusions"].as_array().unwrap();
+    assert_eq!(list.len(), 1, "{v}");
+    assert_eq!(
+        (&list[0]["id"], &list[0]["name"], &list[0]["device_id"]),
+        (&first, &json!("鈴木"), &json!("kiosk-1"))
+    );
+    // 取り消し 204、もう一度は 404
+    let del = format!("{uri}/{}", first.as_str().unwrap());
+    let (status, _) = call_as(&repo, Some("admin"), "DELETE", &del, Value::Null).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, v) = call_as(&repo, Some("admin"), "DELETE", &del, Value::Null).await;
+    assert_eq!(
+        (status, &v["error"]),
+        (StatusCode::NOT_FOUND, &json!("device_exclusion_not_found"))
+    );
+}
+
+#[tokio::test]
+async fn device_exclusion_db_errors_are_500() {
+    let repo = Arc::new(FakeRepo::default());
+    let id = repo.add_employee("鈴木");
+    let uri = "/vein/device-exclusions";
+    let del = format!("{uri}/{}", Uuid::new_v4());
+    for (method, u, failing) in [
+        ("POST", uri, "upsert_device_exclusion"),
+        ("GET", uri, "list_device_exclusions"),
+        ("DELETE", del.as_str(), "delete_device_exclusion"),
+    ] {
+        repo.fail_exclusion_methods.lock().unwrap().push(failing);
+        let body = json!({ "employee_id": id, "device_id": "kiosk-1" });
+        let (status, _) = call_as(&repo, Some("admin"), method, u, body).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{method}");
+    }
+}
+
+#[tokio::test]
+async fn an_excluded_employee_is_not_served_to_that_device_and_is_flagged() {
+    let repo = Arc::new(FakeRepo::default());
+    let a = approved_module(&repo, "山田", &record(4), Some("kiosk-1"));
+    let b = approved_module(&repo, "鈴木", &record(5), Some("kiosk-1"));
+    assert_eq!(exclude(&repo, b, "kiosk-1").await.0, StatusCode::OK);
+    let ids = |v: &Value| -> Vec<Value> {
+        v["templates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["employee_id"].clone())
+            .collect()
+    };
+    // その端末へは配らない (混ぜる組み方も、pick=own も)
+    // 一括の同期には、外している人の一覧を返す (枠を消す元)
+    let (status, v) = get_modules_as(&repo, b"kiosk-1").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ids(&v), vec![json!(a)]);
+    assert_eq!(
+        (v.get("excluded"), &v["excluded_employee_ids"]),
+        (None, &json!([b]))
+    );
+    let (_, v) = get_modules_query(&repo, b"kiosk-1", "pick=own").await;
+    assert_eq!(ids(&v), vec![json!(a)]);
+    assert_eq!(v["excluded_employee_ids"], json!([b]));
+    // 他の端末と、端末でない呼び出し (管理者) には今までどおり
+    let (_, v) = get_modules_as(&repo, b"kiosk-2").await;
+    assert_eq!(
+        (ids(&v).len(), &v["excluded_employee_ids"]),
+        (2, &json!([]))
+    );
+    let (_, v) = call(&repo, "GET", "/vein/module-templates", Value::Null).await;
+    assert_eq!(ids(&v).len(), 2);
+    assert_eq!(v.get("excluded_employee_ids"), None);
+    let (_, v) = call(
+        &repo,
+        "GET",
+        &format!("/vein/module-templates?employee_id={b}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!((ids(&v).len(), v.get("excluded")), (1, None));
+    // 1 人に絞ったときは、外しているかを返す
+    let (_, v) = get_modules_query(&repo, b"kiosk-1", &format!("employee_id={b}")).await;
+    assert_eq!((ids(&v).len(), &v["excluded"]), (0, &json!(true)));
+    assert_eq!(v.get("excluded_employee_ids"), None);
+    let (_, v) = get_modules_query(&repo, b"kiosk-1", &format!("employee_id={a}")).await;
+    assert_eq!((ids(&v).len(), &v["excluded"]), (1, &json!(false)));
+    // 引きの DB エラー 500
+    repo.fail_exclusion_methods
+        .lock()
+        .unwrap()
+        .push("excluded_on_device");
+    let (status, _) = get_modules_as(&repo, b"kiosk-1").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+fn excluded_devices(repo: &FakeRepo, employee_id: Uuid) -> Vec<String> {
+    let mut devices: Vec<String> = repo
+        .exclusions
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|x| x.employee_id == employee_id)
+        .map(|x| x.device_id.clone())
+        .collect();
+    devices.sort();
+    devices
+}
+
+#[tokio::test]
+async fn re_registering_on_that_device_lifts_the_exclusion() {
+    let repo = Arc::new(FakeRepo::default());
+    // 乗務員の記録として登録 (承認済みの記録が無い): 登録した端末の印だけ消える
+    let a = repo.add_employee("山田");
+    for device in ["kiosk-1", "kiosk-2"] {
+        assert_eq!(exclude(&repo, a, device).await.0, StatusCode::OK);
+    }
+    let (status, v) = register_from(&repo, a, b"kiosk-1", &record(4)).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(excluded_devices(&repo, a), vec!["kiosk-2"]);
+    // 端末の無い登録は印に触らない
+    let (status, _) = put_module(&repo, a, &record(4)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(excluded_devices(&repo, a), vec!["kiosk-2"]);
+
+    // 承認済みの記録が在る乗務員の、端末での登録 (端末ごとの記録として預かる)
+    let b = approved_module(&repo, "鈴木", &record(4), Some("kiosk-1"));
+    assert_eq!(exclude(&repo, b, "kiosk-3").await.0, StatusCode::OK);
+    let (status, v) = register_from(&repo, b, b"kiosk-3", &record(4)).await;
+    assert_eq!(
+        (status, &v["device_record"]),
+        (StatusCode::OK, &json!(true))
+    );
+    assert!(excluded_devices(&repo, b).is_empty());
+    // 端末の指を足す (PUT …/module/devices)
+    assert_eq!(exclude(&repo, b, "kiosk-4").await.0, StatusCode::OK);
+    let (status, _) = put_device(&repo, b, Some(b"kiosk-4"), &record(4)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(excluded_devices(&repo, b).is_empty());
+
+    // 印を消せなければ 500
+    repo.fail_exclusion_methods
+        .lock()
+        .unwrap()
+        .push("clear_device_exclusion");
+    let (status, _) = register_from(&repo, a, b"kiosk-2", &record(4)).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+#[test]
+fn collision_mail_keeps_the_body_on_its_lines() {
+    let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+    let (subject, body) = report::compose_collision((a, "山田\r\n太郎"), (b, "鈴木"), "kiosk:1");
+    assert_eq!(subject, report::COLLISION_SUBJECT);
+    assert!(body.starts_with("山田  太郎 さんの指静脈を"), "{body}");
+    assert!(body.ends_with(&format!(
+        "{}?employee_id={b}&device_id=kiosk:1&from={a}\n",
+        report::EXCLUSIONS_PAGE
+    )));
 }

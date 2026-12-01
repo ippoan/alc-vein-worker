@@ -145,6 +145,37 @@ pub struct ModuleRecordItem {
     pub source: Option<&'static str>,
 }
 
+/// 乗務員を端末ごとに一時的に外す印 1 行 (`vein_device_exclusions`、alc-migrations 223。Refs ippoan/alc-app#745)。
+/// `GET /vein/device-exclusions` の 1 件 (乗務員の氏名つき)。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DeviceExclusionItem {
+    pub id: Uuid,
+    pub employee_id: Uuid,
+    pub name: String,
+    pub device_id: String,
+    pub excluded_at: DateTime<Utc>,
+    /// 外した管理者のログインの user_id (社員 ID ではない)
+    pub excluded_by_user_id: Option<Uuid>,
+    pub reason: Option<String>,
+}
+
+/// 重複の通知 (`POST /vein/enroll-collisions`) を送ってよいかの判定 ([`VeinTemplatesRepository::claim_collision_notice`])。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CollisionNotice {
+    /// 登録しようとした人か衝突した相手が、そのテナントの生きている社員でない (404 に写す)
+    UnknownEmployee,
+    /// 「指静脈の日報」のグループに使える宛先が無い (送らない。印も付けない)
+    NoRecipients,
+    /// 同じ (登録しようとした人, 衝突した相手, 端末) に 24 時間以内に送った (送らない)
+    Throttled,
+    /// 送る (印は付けた)。宛先と 2 人の氏名
+    Send {
+        enrolling_name: String,
+        colliding_name: String,
+        emails: Vec<String>,
+    },
+}
+
 impl From<VeinTemplateRow> for ModuleRecordItem {
     fn from(r: VeinTemplateRow) -> Self {
         Self {
@@ -354,6 +385,53 @@ pub mod sql {
 
     /// 乗務員のテンプレートを消す。$1 tenant_id / $2 employee_id。
     pub const DELETE: &str = "DELETE FROM vein_templates WHERE tenant_id = $1 AND employee_id = $2";
+
+    /// 生きている社員の氏名 ($2 の id のうち、そのテナントに居る人だけ)。$1 tenant_id / $2 UUID[] → id, name。
+    pub const EMPLOYEE_NAMES: &str = "SELECT e.id, e.name FROM employees e \
+         WHERE e.tenant_id = $1 AND e.id = ANY($2) AND e.deleted_at IS NULL";
+
+    /// 重複の通知の印を付ける (同じ組に 24 時間以内に付けていたら付けない)。行が返れば送ってよい。
+    /// $1 tenant_id / $2 enrolling_employee_id / $3 colliding_employee_id / $4 device_id → id。
+    /// 判定と印を 1 文にする (同時に 2 本来ても送るのは 1 通)。表は alc-migrations 223
+    pub const CLAIM_COLLISION_NOTICE: &str = r#"INSERT INTO vein_enroll_collision_notices
+        (tenant_id, enrolling_employee_id, colliding_employee_id, device_id)
+    VALUES ($1, $2, $3, $4)
+    ON CONFLICT (tenant_id, enrolling_employee_id, colliding_employee_id, device_id)
+    DO UPDATE SET notified_at = NOW()
+        WHERE vein_enroll_collision_notices.notified_at < NOW() - INTERVAL '24 hours'
+    RETURNING id"#;
+
+    /// 乗務員を端末で一時的に外す (既にあれば外した時刻・管理者・理由を上書きする)。生きている社員だけ (居なければ 0 行)。
+    /// $1 tenant_id / $2 employee_id / $3 device_id / $4 excluded_by_user_id / $5 reason → id, excluded_at。
+    pub const UPSERT_DEVICE_EXCLUSION: &str = r#"INSERT INTO vein_device_exclusions
+        (tenant_id, employee_id, device_id, excluded_by_user_id, reason)
+    SELECT e.tenant_id, e.id, $3, $4, $5 FROM employees e
+    WHERE e.tenant_id = $1 AND e.id = $2 AND e.deleted_at IS NULL
+    ON CONFLICT (tenant_id, employee_id, device_id)
+    DO UPDATE SET excluded_at = NOW(), excluded_by_user_id = EXCLUDED.excluded_by_user_id, reason = EXCLUDED.reason
+    RETURNING id, excluded_at"#;
+
+    /// テナントの一時的に外している印 (生きている社員の分。新しい順)。
+    /// $1 tenant_id → id, employee_id, name, device_id, excluded_at, excluded_by_user_id, reason。
+    pub const LIST_DEVICE_EXCLUSIONS: &str = r#"SELECT x.id, x.employee_id, e.name, x.device_id, x.excluded_at, x.excluded_by_user_id, x.reason
+    FROM vein_device_exclusions x
+    JOIN employees e ON e.id = x.employee_id AND e.tenant_id = x.tenant_id
+    WHERE x.tenant_id = $1 AND e.deleted_at IS NULL
+    ORDER BY x.excluded_at DESC, x.id"#;
+
+    /// 印を 1 つ取り消す。$1 tenant_id / $2 id。
+    pub const DELETE_DEVICE_EXCLUSION: &str =
+        "DELETE FROM vein_device_exclusions WHERE tenant_id = $1 AND id = $2";
+
+    /// 端末 $2 で外している乗務員 (生きている社員だけ。古い順)。$1 tenant_id / $2 device_id → employee_id。
+    pub const EXCLUDED_ON_DEVICE: &str = r#"SELECT x.employee_id FROM vein_device_exclusions x
+    JOIN employees e ON e.id = x.employee_id AND e.tenant_id = x.tenant_id
+    WHERE x.tenant_id = $1 AND x.device_id = $2 AND e.deleted_at IS NULL
+    ORDER BY x.excluded_at, x.id"#;
+
+    /// その端末で登録し直した乗務員の印を消す。$1 tenant_id / $2 employee_id / $3 device_id。
+    pub const CLEAR_DEVICE_EXCLUSION: &str =
+        "DELETE FROM vein_device_exclusions WHERE tenant_id = $1 AND employee_id = $2 AND device_id = $3";
 }
 
 /// wasm32 (Workers) でも `Send + Sync` を外さない: routes の axum handler と
@@ -495,4 +573,48 @@ pub trait VeinTemplatesRepository: Send + Sync {
         from: DateTime<Utc>,
         to: DateTime<Utc>,
     ) -> Result<Facts, DbError>;
+
+    /// 重複の通知を送ってよいか (2 人が生きている社員か → 日報のグループの宛先 → 24 時間に 1 回の印) を 1 transaction で決める。
+    /// 印を付けるのは `Send` を返すときだけ。
+    async fn claim_collision_notice(
+        &self,
+        tenant_id: Uuid,
+        enrolling_employee_id: Uuid,
+        colliding_employee_id: Uuid,
+        device_id: &str,
+    ) -> Result<CollisionNotice, DbError>;
+
+    /// 乗務員を端末で一時的に外す (既にあれば上書き)。`Ok(None)` = 生きている社員が居ない (404 に写す)。返すのは (id, excluded_at)
+    async fn upsert_device_exclusion(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+        device_id: &str,
+        excluded_by_user_id: Uuid,
+        reason: Option<&str>,
+    ) -> Result<Option<(Uuid, DateTime<Utc>)>, DbError>;
+
+    /// テナントの一時的に外している印 (新しい順)。
+    async fn list_device_exclusions(
+        &self,
+        tenant_id: Uuid,
+    ) -> Result<Vec<DeviceExclusionItem>, DbError>;
+
+    /// 印を 1 つ取り消す。`Ok(false)` = 無い。
+    async fn delete_device_exclusion(&self, tenant_id: Uuid, id: Uuid) -> Result<bool, DbError>;
+
+    /// 端末 `device_id` で外している乗務員 (生きている社員だけ。古い順)。
+    async fn excluded_on_device(
+        &self,
+        tenant_id: Uuid,
+        device_id: &str,
+    ) -> Result<Vec<Uuid>, DbError>;
+
+    /// その端末で登録し直した乗務員の印を消す (無ければ何もしない)。
+    async fn clear_device_exclusion(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+        device_id: &str,
+    ) -> Result<(), DbError>;
 }
