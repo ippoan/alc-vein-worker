@@ -1803,8 +1803,11 @@ async fn module_list_without_device_id_or_device_records_is_unchanged() {
     // ヘッダ無し (管理者のログイン) はそのまま。端末ごとの記録が無い乗務員もそのまま
     let (_, v) = call(&repo, "GET", "/vein/module-templates", Value::Null).await;
     assert_eq!(v, before);
-    assert_eq!(get_modules_as(&repo, b"kiosk-1").await.1, before);
-    assert_eq!(get_modules_as(&repo, b"kiosk-2").await.1, before);
+    // 端末の一括同期には、外している人の一覧 (ここでは空) が足される
+    let mut for_device = before.clone();
+    for_device["excluded_employee_ids"] = json!([]);
+    assert_eq!(get_modules_as(&repo, b"kiosk-1").await.1, for_device);
+    assert_eq!(get_modules_as(&repo, b"kiosk-2").await.1, for_device);
     // ヘッダ無しは端末ごとの記録が在っても混ぜない
     add_device_record(&repo, id, "kiosk-2", &template_of_seed(2, 3), 200);
     let (_, v) = call(&repo, "GET", "/vein/module-templates", Value::Null).await;
