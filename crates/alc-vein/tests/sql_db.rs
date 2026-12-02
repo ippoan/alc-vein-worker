@@ -1202,7 +1202,7 @@ async fn db_error_becomes_other_with_sqlstate() {
         .await
         .unwrap()
         .unwrap();
-    assert!(r.approve(t, yamada, admin_id(), at).await.unwrap());
+    assert!(r.approve(t, yamada, admin_id(), at, None).await.unwrap());
     let row = r.list(t, FORMAT_CHARA).await.unwrap().remove(0);
     let err = r
         .update_learned(t, row.id, "a\0b", row.updated_at)
@@ -1238,7 +1238,9 @@ async fn db_error_becomes_other_with_sqlstate() {
     ));
     assert!(denied(r.delete(t, yamada).await.unwrap_err()));
     assert!(denied(r.list_by_approval(t, false).await.unwrap_err()));
-    let denied_approve = r.approve(t, yamada, admin_id(), chrono::Utc::now()).await;
+    let denied_approve = r
+        .approve(t, yamada, admin_id(), chrono::Utc::now(), None)
+        .await;
     assert!(denied(denied_approve.unwrap_err()));
     repo.close().await;
     db.shutdown();
@@ -1272,7 +1274,7 @@ async fn closed_connection_becomes_other() {
     assert!(matches!(repo.delete(t, t).await, Err(DbError::Other(_))));
     let by_approval = repo.list_by_approval(t, true).await;
     assert!(matches!(by_approval, Err(DbError::Other(_))));
-    let approved = repo.approve(t, t, t, chrono::Utc::now()).await;
+    let approved = repo.approve(t, t, t, chrono::Utc::now(), None).await;
     assert!(matches!(approved, Err(DbError::Other(_))));
     assert_eq!(repo.current_user().await, None);
     drop(repo);
@@ -1828,6 +1830,29 @@ async fn device_registration_auto_approves_or_waits_per_device() {
         ("seat-1", "manual", seat_registered_at)
     );
     assert!(listed[1].approved_at.is_some());
+
+    // 管理者のログインでも端末を指して承認できる (席の運行管理者が承認できない人の分)。承認済みの端末は 409
+    let third = matcher::enroll_template(&[7, 7, 7, 11, 12, 13].map(synth::chara)).unwrap();
+    let (status, v) = send_with_device(r, a, "seat-2", &uri, json!({ "record": third })).await;
+    assert_eq!(
+        (status, v["approved"].clone()),
+        (StatusCode::OK, json!(false)),
+        "{v}"
+    );
+    let at2 = pending_modules(r, a).await[0]["updated_at"].clone();
+    let admin_approve = |device: &'static str| {
+        let at2 = at2.clone();
+        async move {
+            let uri = format!("/vein/templates/{yamada}/approve");
+            let body = json!({ "updated_at": at2, "device_id": device });
+            send_as(r, a, Some("admin"), "POST", &uri, Some(body))
+                .await
+                .0
+        }
+    };
+    assert_eq!(admin_approve("seat-1").await, StatusCode::CONFLICT);
+    assert_eq!(admin_approve("seat-2").await, StatusCode::NO_CONTENT);
+    assert!(pending_modules(r, a).await.is_empty());
     repo.close().await;
 
     let mut prep = db.client(APP_ROLE).await;
@@ -1839,7 +1864,12 @@ async fn device_registration_auto_approves_or_waits_per_device() {
         device_approval_columns(&mut prep.inner, a, yamada, "seat-1").await,
         (true, false, Some(manager))
     );
-    // 端末での登録も履歴に端末つきで残る (乗務員の記録の登録 2 件 + 端末の登録 2 件)
+    // 管理者が承認した行は承認者を残さない (manual)
+    assert_eq!(
+        device_approval_columns(&mut prep.inner, a, yamada, "seat-2").await,
+        (true, false, None)
+    );
+    // 端末での登録も履歴に端末つきで残る (乗務員の記録の登録 2 件 + 端末の登録 3 件)
     let events = enroll_events(&mut prep.inner, a).await;
     let devices: Vec<_> = events
         .iter()
@@ -1848,7 +1878,12 @@ async fn device_registration_auto_approves_or_waits_per_device() {
         .collect();
     assert_eq!(
         devices,
-        vec![None, Some("bp-1".to_owned()), Some("seat-1".to_owned())]
+        vec![
+            None,
+            Some("bp-1".to_owned()),
+            Some("seat-1".to_owned()),
+            Some("seat-2".to_owned())
+        ]
     );
     prep.close().await;
     db.shutdown();

@@ -133,10 +133,11 @@ impl VeinTemplatesRepository for WorkerVeinTemplatesRepository {
         employee_id: Uuid,
         approved_by: Uuid,
         updated_at: DateTime<Utc>,
+        device_id: Option<&str>,
     ) -> Result<bool, DbError> {
         self.timed(
             self.inner
-                .approve(tenant_id, employee_id, approved_by, updated_at),
+                .approve(tenant_id, employee_id, approved_by, updated_at, device_id),
         )
         .await
     }

@@ -280,6 +280,13 @@ pub mod sql {
     pub const APPROVE: &str = r#"UPDATE vein_templates SET approved_at = NOW(), approved_by = $3
     WHERE tenant_id = $1 AND employee_id = $2 AND updated_at = $4 AND approved_at IS NULL"#;
 
+    /// 管理者のログインで端末ごとの記録を承認する (migration 210 の行)。`vein_device_records` には利用者の承認者の列が無いので
+    /// 承認者は残さない (`approved_by_employee_id` は NULL、`auto_approved` = FALSE → 一覧では `manual`)。
+    /// 版の固定は [`APPROVE`] と同じ。$1 tenant_id / $2 employee_id / $3 updated_at / $4 device_id。0 行 = 409。
+    pub const APPROVE_DEVICE: &str = r#"UPDATE vein_device_records
+    SET approved_at = NOW(), approved_by_employee_id = NULL, auto_approved = FALSE
+    WHERE tenant_id = $1 AND employee_id = $2 AND updated_at = $3 AND device_id = $4 AND approved_at IS NULL"#;
+
     /// テナントの承認待ちの module の記録の一覧 (削除済みの乗務員を除く、古い順)。記録の中身は返さない。
     /// $1 tenant_id → employee_id, name, updated_at, registered_device_id。
     /// 端末ごとの記録の承認待ち (migration 210) も同じ一覧に並べる (5 列目 = その端末。乗務員の記録は NULL)。
@@ -546,12 +553,14 @@ pub trait VeinTemplatesRepository: Send + Sync {
     ) -> Result<Vec<ApprovalItem>, DbError>;
 
     /// 承認する。`updated_at` が一致し承認待ちのときだけ承認して `Ok(true)`、そうでなければ `Ok(false)` (409 に写す)。
+    /// `device_id` があればその端末の記録 (`vein_device_records`) を承認する (`approved_by` は残らない)。
     async fn approve(
         &self,
         tenant_id: Uuid,
         employee_id: Uuid,
         approved_by: Uuid,
         updated_at: DateTime<Utc>,
+        device_id: Option<&str>,
     ) -> Result<bool, DbError>;
 
     /// テナントの承認待ちの module の記録の一覧 (古い順。記録の中身は含めない)。
