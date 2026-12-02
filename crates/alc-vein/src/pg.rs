@@ -128,25 +128,41 @@ pub async fn list_by_approval(
         .collect())
 }
 
-/// [`sql::APPROVE`]。`Ok(true)` = 1 行承認した。
+/// [`sql::APPROVE`] (`device_id` があれば [`sql::APPROVE_DEVICE`])。`Ok(true)` = 1 行承認した。
 pub async fn approve(
     tx: &TenantTx<'_>,
     tenant_id: Uuid,
     employee_id: Uuid,
     approved_by: Uuid,
     updated_at: DateTime<Utc>,
+    device_id: Option<&str>,
 ) -> Result<bool, tokio_postgres::Error> {
-    let n = tx
-        .execute_typed(
-            sql::APPROVE,
-            &[
-                (&tenant_id, Type::UUID),
-                (&employee_id, Type::UUID),
-                (&approved_by, Type::UUID),
-                (&updated_at, Type::TIMESTAMPTZ),
-            ],
-        )
-        .await?;
+    let n = match device_id {
+        None => {
+            tx.execute_typed(
+                sql::APPROVE,
+                &[
+                    (&tenant_id, Type::UUID),
+                    (&employee_id, Type::UUID),
+                    (&approved_by, Type::UUID),
+                    (&updated_at, Type::TIMESTAMPTZ),
+                ],
+            )
+            .await?
+        }
+        Some(device_id) => {
+            tx.execute_typed(
+                sql::APPROVE_DEVICE,
+                &[
+                    (&tenant_id, Type::UUID),
+                    (&employee_id, Type::UUID),
+                    (&updated_at, Type::TIMESTAMPTZ),
+                    (&device_id, Type::TEXT),
+                ],
+            )
+            .await?
+        }
+    };
     Ok(n == 1)
 }
 
@@ -1045,12 +1061,22 @@ impl VeinTemplatesRepository for PgVeinTemplates {
         employee_id: Uuid,
         approved_by: Uuid,
         updated_at: DateTime<Utc>,
+        device_id: Option<&str>,
     ) -> Result<bool, DbError> {
+        let device_id = device_id.map(str::to_owned);
         let mut client = self.client.lock().await;
         client
             .tenant_tx(tenant_id, move |tx| {
                 Box::pin(async move {
-                    approve(tx, tenant_id, employee_id, approved_by, updated_at).await
+                    approve(
+                        tx,
+                        tenant_id,
+                        employee_id,
+                        approved_by,
+                        updated_at,
+                        device_id.as_deref(),
+                    )
+                    .await
                 })
             })
             .await

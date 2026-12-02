@@ -18,7 +18,7 @@
 //! - `DELETE /vein/templates/{employee_id}` → 登録の削除 (承認待ちの却下・承認済みの削除もこれ。管理者だけ)
 //! - `GET /vein/templates/pending` → 承認待ちの一覧 (管理者だけ)
 //! - `GET /vein/templates/approved` → 承認済みの一覧 (管理者だけ。テンプレートは返さない)
-//! - `POST /vein/templates/{employee_id}/approve` `{"updated_at": ...}` → 承認 (管理者だけ)
+//! - `POST /vein/templates/{employee_id}/approve` `{"updated_at": ..., "device_id"?}` → 承認 (管理者だけ。`device_id` があればその端末の記録)
 //! - `POST /vein/enroll-collisions` `{"enrolling_employee_id", "colliding_employee_id"}` → 登録がモジュールの重複検査で
 //!   止まったことを「指静脈の日報」の宛先へメールで知らせる (端末の口。`X-Device-Id` 必須。同じ組と端末は 24 時間に 1 通。
 //!   Refs ippoan/alc-app#745)
@@ -152,6 +152,10 @@ struct RotateBody {
 #[derive(Deserialize)]
 struct ApproveBody {
     updated_at: DateTime<Utc>,
+    /// 端末ごとの記録の承認待ちを承認するときの、その端末 (`/vein/module-templates/pending` の `device_id`)。
+    /// 無ければ乗務員の記録。管理者の画面から、運行管理者が席で承認できない人 (本人が唯一の運行管理者など) の分を承認する
+    #[serde(default)]
+    device_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1122,7 +1126,13 @@ async fn approve_template(
     let approved_by = require_admin(user)?;
     let approved = state
         .templates
-        .approve(tenant_id, employee_id, approved_by, body.updated_at)
+        .approve(
+            tenant_id,
+            employee_id,
+            approved_by,
+            body.updated_at,
+            body.device_id.as_deref(),
+        )
         .await
         .map_err(|e| internal_error("vein approve_template", e))?;
     if approved {

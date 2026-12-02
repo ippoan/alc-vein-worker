@@ -251,8 +251,23 @@ impl VeinTemplatesRepository for FakeRepo {
         employee_id: Uuid,
         approved_by: Uuid,
         updated_at: DateTime<Utc>,
+        device_id: Option<&str>,
     ) -> Result<bool, DbError> {
         self.check()?;
+        if let Some(device_id) = device_id {
+            let waiting = self.device_records.lock().unwrap().iter().any(|d| {
+                d.employee_id == employee_id
+                    && d.device_id == device_id
+                    && d.updated_at == updated_at
+                    && self.device_approval(d) == DeviceApproval::Pending
+            });
+            if !waiting {
+                return Ok(false);
+            }
+            self.set_device_approval(employee_id, device_id, DeviceApproval::Approved);
+            self.approved_by.lock().unwrap().push(approved_by);
+            return Ok(true);
+        }
         let mut pending = self.pending.lock().unwrap();
         let rows = self.rows.lock().unwrap();
         let version_matches = rows
@@ -3348,6 +3363,51 @@ async fn register_on_another_device_that_does_not_match_waits_for_that_device_on
     assert_eq!(pending["templates"].as_array().unwrap().len(), 0);
     let (_, served) = get_modules_query(&repo, b"bp-1", "pick=own").await;
     assert_eq!(served["templates"][0]["record"], fresh);
+}
+
+/// 端末ごとの記録の承認待ちを、管理者のログインで承認する (`device_id` つき)。運行管理者が席で承認できない人
+/// (本人が唯一の運行管理者など) の分を管理画面から承認するため。管理者でなければ 403、端末・版が違えば 409
+#[tokio::test]
+async fn admin_approves_the_pending_record_of_one_device() {
+    let repo = Arc::new(FakeRepo::default());
+    let id = enrolled_7(&repo);
+    let fresh = template_of_seeds(&[7, 7, 7, 8, 9, 10]);
+    let (status, v) = register_from(&repo, id, b"bp-1", &fresh).await;
+    assert_eq!(
+        (status, &v["approved"]),
+        (StatusCode::OK, &json!(false)),
+        "{v}"
+    );
+    let (_, pending) = call(&repo, "GET", "/vein/module-templates/pending", Value::Null).await;
+    let at = pending["templates"][0]["updated_at"].clone();
+
+    let uri = format!("/vein/templates/{id}/approve");
+    let body = |device: &str| json!({ "updated_at": at, "device_id": device });
+    // 管理者でなければ承認できない
+    let (status, _) = call_as(&repo, None, "POST", &uri, body("bp-1")).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // 別の端末では承認できない (乗務員の記録は承認済みなので、device_id 無しも 409)
+    let (status, _) = call_as(&repo, Some("admin"), "POST", &uri, body("kiosk-9")).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = call_as(
+        &repo,
+        Some("admin"),
+        "POST",
+        &uri,
+        json!({ "updated_at": at }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    // その端末を指すと承認され、その端末の記録を配る
+    let (status, v) = call_as(&repo, Some("admin"), "POST", &uri, body("bp-1")).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{v}");
+    let (_, pending) = call(&repo, "GET", "/vein/module-templates/pending", Value::Null).await;
+    assert_eq!(pending["templates"].as_array().unwrap().len(), 0);
+    let (_, served) = get_modules_query(&repo, b"bp-1", "pick=own").await;
+    assert_eq!(served["templates"][0]["record"], fresh);
+    // 2 回目は承認待ちでないので 409
+    let (status, _) = call_as(&repo, Some("admin"), "POST", &uri, body("bp-1")).await;
+    assert_eq!(status, StatusCode::CONFLICT);
 }
 
 #[tokio::test]
