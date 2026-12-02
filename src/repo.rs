@@ -34,8 +34,8 @@ use alc_vein::auth_shots::{AuthShotStatus, Judgment, NewAuthShot, StoredShot};
 use alc_vein::pg::PgVeinTemplates;
 use alc_vein::repo::{
     ApprovalItem, ApproveByEmployee, CollisionNotice, DeviceApproval, DeviceExclusionItem,
-    DeviceRecordRow, DeviceRecordStateRow, PendingModuleItem, VeinTemplateRow,
-    VeinTemplatesRepository,
+    DeviceRecordRow, DeviceRecordStateRow, PendingModuleItem, RecordTrimItem, RecordTrimRow,
+    VeinTemplateRow, VeinTemplatesRepository,
 };
 use alc_vein::report::Facts;
 use alc_worker_db::PgClient;
@@ -294,12 +294,14 @@ impl VeinTemplatesRepository for WorkerVeinTemplatesRepository {
         enrolling_employee_id: Uuid,
         colliding_employee_id: Uuid,
         device_id: &str,
+        enrolling_capture: Option<&str>,
     ) -> Result<CollisionNotice, DbError> {
         self.timed(self.inner.claim_collision_notice(
             tenant_id,
             enrolling_employee_id,
             colliding_employee_id,
             device_id,
+            enrolling_capture,
         ))
         .await
     }
@@ -355,5 +357,72 @@ impl VeinTemplatesRepository for WorkerVeinTemplatesRepository {
                 .clear_device_exclusion(tenant_id, employee_id, device_id),
         )
         .await
+    }
+
+    async fn enrolling_capture(
+        &self,
+        tenant_id: Uuid,
+        enrolling_employee_id: Uuid,
+        colliding_employee_id: Uuid,
+        device_id: &str,
+    ) -> Result<Option<String>, DbError> {
+        self.timed(self.inner.enrolling_capture(
+            tenant_id,
+            enrolling_employee_id,
+            colliding_employee_id,
+            device_id,
+        ))
+        .await
+    }
+
+    async fn create_record_trim(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+        device_id: &str,
+        removed_indexes: &[i32],
+        trimmed_record: &str,
+        created_by_user_id: Uuid,
+    ) -> Result<Option<RecordTrimRow>, DbError> {
+        self.timed(self.inner.create_record_trim(
+            tenant_id,
+            employee_id,
+            device_id,
+            removed_indexes,
+            trimmed_record,
+            created_by_user_id,
+        ))
+        .await
+    }
+
+    async fn revert_record_trim(&self, tenant_id: Uuid, id: Uuid) -> Result<bool, DbError> {
+        self.timed(self.inner.revert_record_trim(tenant_id, id))
+            .await
+    }
+
+    async fn revert_active_record_trim(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+        device_id: &str,
+    ) -> Result<(), DbError> {
+        self.timed(
+            self.inner
+                .revert_active_record_trim(tenant_id, employee_id, device_id),
+        )
+        .await
+    }
+
+    async fn record_trims_on_device(
+        &self,
+        tenant_id: Uuid,
+        device_id: &str,
+    ) -> Result<Vec<RecordTrimRow>, DbError> {
+        self.timed(self.inner.record_trims_on_device(tenant_id, device_id))
+            .await
+    }
+
+    async fn list_record_trims(&self, tenant_id: Uuid) -> Result<Vec<RecordTrimItem>, DbError> {
+        self.timed(self.inner.list_record_trims(tenant_id)).await
     }
 }

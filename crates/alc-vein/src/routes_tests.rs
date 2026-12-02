@@ -24,8 +24,8 @@ use crate::auth_shots::{
 use crate::matcher::{self, synth, MAX_TEMPLATES};
 use crate::repo::{
     ApprovalItem, ApproveByEmployee, CollisionNotice, DeviceApproval, DeviceExclusionItem,
-    DeviceRecordRow, DeviceRecordStateRow, PendingModuleItem, VeinTemplateRow,
-    VeinTemplatesRepository, FORMAT_MODULE,
+    DeviceRecordRow, DeviceRecordStateRow, PendingModuleItem, RecordTrimItem, RecordTrimRow,
+    VeinTemplateRow, VeinTemplatesRepository, FORMAT_MODULE,
 };
 use crate::VeinState;
 
@@ -81,9 +81,16 @@ struct FakeRepo {
     collision_notices: Mutex<Vec<(Uuid, Uuid, String)>>,
     /// 端末ごとに一時的に外す印
     exclusions: Mutex<Vec<DeviceExclusionItem>>,
-    /// 重複の通知・外す印のメソッドのうち、DB エラーにするもの (メソッド名)
+    /// 重複の通知・外す印・本を抜いた記録のメソッドのうち、DB エラーにするもの (メソッド名)
     fail_exclusion_methods: Mutex<Vec<&'static str>>,
+    /// 本を抜いた記録 (効いている行だけ。元に戻したら消す)
+    trims: Mutex<Vec<RecordTrimRow>>,
+    /// 重複の通知の行に残した A の 1 本 ((A, B, 端末), 記録)
+    captures: Mutex<Vec<(CaptureKey, String)>>,
 }
+
+/// 重複の通知の行の鍵 (登録しようとした人, 一致した相手, 端末)
+type CaptureKey = (Uuid, Uuid, String);
 
 impl FakeRepo {
     fn device_approval(&self, d: &DeviceRecordRow) -> DeviceApproval {
@@ -608,6 +615,7 @@ impl VeinTemplatesRepository for FakeRepo {
         enrolling_employee_id: Uuid,
         colliding_employee_id: Uuid,
         device_id: &str,
+        enrolling_capture: Option<&str>,
     ) -> Result<CollisionNotice, DbError> {
         self.check_exclusion("claim_collision_notice")?;
         let (a, b) = (
@@ -627,10 +635,19 @@ impl VeinTemplatesRepository for FakeRepo {
             device_id.to_owned(),
         );
         let mut notices = self.collision_notices.lock().unwrap();
-        if notices.contains(&key) {
+        let throttled = notices.contains(&key);
+        if !throttled {
+            notices.push(key.clone());
+        }
+        // 通知の行がある (送る・間引き) ときは、撮った 1 本を最新に差し替える
+        if let Some(capture) = enrolling_capture {
+            let mut captures = self.captures.lock().unwrap();
+            captures.retain(|(k, _)| *k != key);
+            captures.push((key, capture.to_owned()));
+        }
+        if throttled {
             return Ok(CollisionNotice::Throttled);
         }
-        notices.push(key);
         Ok(CollisionNotice::Send {
             enrolling_name: a,
             colliding_name: b,
@@ -714,6 +731,110 @@ impl VeinTemplatesRepository for FakeRepo {
             .unwrap()
             .retain(|x| !(x.employee_id == employee_id && x.device_id == device_id));
         Ok(())
+    }
+
+    async fn enrolling_capture(
+        &self,
+        _tenant_id: Uuid,
+        enrolling_employee_id: Uuid,
+        colliding_employee_id: Uuid,
+        device_id: &str,
+    ) -> Result<Option<String>, DbError> {
+        self.check_exclusion("enrolling_capture")?;
+        let captures = self.captures.lock().unwrap();
+        let mut found: Vec<&(CaptureKey, String)> = captures
+            .iter()
+            .filter(|((a, b, _), _)| *a == enrolling_employee_id && *b == colliding_employee_id)
+            .collect();
+        // その端末の行を先に
+        found.sort_by_key(|((_, _, d), _)| d != device_id);
+        Ok(found.first().map(|(_, c)| c.clone()))
+    }
+
+    async fn create_record_trim(
+        &self,
+        _tenant_id: Uuid,
+        employee_id: Uuid,
+        device_id: &str,
+        removed_indexes: &[i32],
+        trimmed_record: &str,
+        created_by_user_id: Uuid,
+    ) -> Result<Option<RecordTrimRow>, DbError> {
+        self.check_exclusion("create_record_trim")?;
+        if self.name_of(employee_id).is_empty() {
+            return Ok(None);
+        }
+        let row = RecordTrimRow {
+            id: Uuid::new_v4(),
+            employee_id,
+            device_id: device_id.to_owned(),
+            removed_indexes: removed_indexes.to_vec(),
+            trimmed_record: trimmed_record.to_owned(),
+            created_at: Utc::now(),
+            created_by_user_id: Some(created_by_user_id),
+        };
+        let mut trims = self.trims.lock().unwrap();
+        trims.retain(|t| !(t.employee_id == employee_id && t.device_id == device_id));
+        trims.push(row.clone());
+        Ok(Some(row))
+    }
+
+    async fn revert_record_trim(&self, _tenant_id: Uuid, id: Uuid) -> Result<bool, DbError> {
+        self.check_exclusion("revert_record_trim")?;
+        let mut trims = self.trims.lock().unwrap();
+        let before = trims.len();
+        trims.retain(|t| t.id != id);
+        Ok(trims.len() < before)
+    }
+
+    async fn revert_active_record_trim(
+        &self,
+        _tenant_id: Uuid,
+        employee_id: Uuid,
+        device_id: &str,
+    ) -> Result<(), DbError> {
+        self.check_exclusion("revert_active_record_trim")?;
+        self.trims
+            .lock()
+            .unwrap()
+            .retain(|t| !(t.employee_id == employee_id && t.device_id == device_id));
+        Ok(())
+    }
+
+    async fn record_trims_on_device(
+        &self,
+        _tenant_id: Uuid,
+        device_id: &str,
+    ) -> Result<Vec<RecordTrimRow>, DbError> {
+        self.check_exclusion("record_trims_on_device")?;
+        Ok(self
+            .trims
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|t| t.device_id == device_id)
+            .cloned()
+            .collect())
+    }
+
+    async fn list_record_trims(&self, _tenant_id: Uuid) -> Result<Vec<RecordTrimItem>, DbError> {
+        self.check_exclusion("list_record_trims")?;
+        Ok(self
+            .trims
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .map(|t| RecordTrimItem {
+                id: t.id,
+                employee_id: t.employee_id,
+                name: self.name_of(t.employee_id),
+                device_id: t.device_id.clone(),
+                removed_indexes: t.removed_indexes.clone(),
+                created_at: t.created_at,
+                created_by_user_id: t.created_by_user_id,
+            })
+            .collect())
     }
 
     async fn delete(&self, _tenant_id: Uuid, employee_id: Uuid) -> Result<bool, DbError> {
@@ -1806,6 +1927,7 @@ async fn module_list_without_device_id_or_device_records_is_unchanged() {
     // 端末の一括同期には、外している人の一覧 (ここでは空) が足される
     let mut for_device = before.clone();
     for_device["excluded_employee_ids"] = json!([]);
+    for_device["trimmed_employee_ids"] = json!([]);
     assert_eq!(get_modules_as(&repo, b"kiosk-1").await.1, for_device);
     assert_eq!(get_modules_as(&repo, b"kiosk-2").await.1, for_device);
     // ヘッダ無しは端末ごとの記録が在っても混ぜない
@@ -4356,4 +4478,608 @@ fn collision_mail_keeps_the_body_on_its_lines() {
         "{}?employee_id={b}&device_id=kiosk:1&from={a}\n",
         report::EXCLUSIONS_PAGE
     )));
+}
+
+// ---- 重複の相手の記録から紛れた本を抜く (Refs ippoan/alc-app#745) ----
+
+/// B の記録 (99 の指 2 本 + 紛れた A = 7 の指 1 本。並びはこの順) と、A の 7 の指の記録。
+fn mixed_b_and_a() -> (String, String) {
+    (
+        template_of_seeds(&[99, 99, 7]),
+        template_of_seeds(&[7, 7, 7]),
+    )
+}
+
+/// 管理者として `GET /vein/record-trims/candidates`。
+async fn candidates(repo: &Arc<FakeRepo>, query: &str) -> (StatusCode, Value) {
+    let uri = format!("/vein/record-trims/candidates?{query}");
+    call_as(repo, Some("admin"), "GET", &uri, Value::Null).await
+}
+
+/// 管理者として `POST /vein/record-trims`。
+async fn trim(
+    repo: &Arc<FakeRepo>,
+    employee_id: Uuid,
+    device: &str,
+    remove: Value,
+) -> (StatusCode, Value) {
+    let body = json!({ "employee_id": employee_id, "device_id": device, "remove_indexes": remove });
+    call_as(repo, Some("admin"), "POST", "/vein/record-trims", body).await
+}
+
+fn error_of(r: (StatusCode, Value)) -> (StatusCode, Value) {
+    (r.0, r.1["error"].clone())
+}
+
+#[tokio::test]
+async fn record_trim_paths_are_admin_only() {
+    let repo = Arc::new(FakeRepo::default());
+    let id = Uuid::new_v4();
+    let revert = format!("/vein/record-trims/{id}/revert");
+    let query =
+        format!("/vein/record-trims/candidates?employee_id={id}&device_id=k&partner_id={id}");
+    let body = json!({ "employee_id": id, "device_id": "k", "remove_indexes": [0] });
+    for role in [None, Some("user")] {
+        for (method, uri, b) in [
+            ("GET", query.as_str(), Value::Null),
+            ("POST", "/vein/record-trims", body.clone()),
+            ("GET", "/vein/record-trims", Value::Null),
+            ("POST", revert.as_str(), Value::Null),
+        ] {
+            let (status, _) = call_as(&repo, role, method, uri, b).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri} {role:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn candidates_score_each_entry_against_the_others_and_the_partner() {
+    let repo = Arc::new(FakeRepo::default());
+    let (b_record, a_record) = mixed_b_and_a();
+    let b = approved_module(&repo, "鈴木", &b_record, Some("kiosk-1"));
+    let a = repo.add_employee("山田");
+    let q = format!("employee_id={b}&device_id=kiosk-1&partner_id={a}");
+
+    // A の材料が無い: 相手の点数は無く、候補も無い。B の他の本との点数はある
+    let (status, v) = candidates(&repo, &q).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(
+        (
+            &v["employee_id"],
+            &v["device_id"],
+            &v["record_kind"],
+            &v["partner_source"],
+            &v["active_trim"]
+        ),
+        (
+            &json!(b),
+            &json!("kiosk-1"),
+            &json!("stored"),
+            &Value::Null,
+            &Value::Null
+        )
+    );
+    let entries = v["templates"].as_array().unwrap();
+    assert_eq!(entries.len(), 3, "{v}");
+    for (i, e) in entries.iter().enumerate() {
+        assert_eq!(
+            (&e["index"], &e["partner"], &e["suggested"]),
+            (&json!(i), &Value::Null, &json!(false))
+        );
+        assert_eq!(e["self"]["scores"].as_array().unwrap().len(), 3);
+    }
+    // 99 の 2 本は互いに合格し、紛れた 7 の本は B のどの本にも合格しない
+    let self_pass: Vec<&Value> = entries.iter().map(|e| &e["self"]["pass"]).collect();
+    assert_eq!(self_pass, vec![&json!(true), &json!(true), &json!(false)]);
+
+    // 重複の通知で撮った A の 1 本 (別の端末の行でも使う)
+    *repo.mailer.lock().unwrap() = Some(Arc::new(FakeMailer::default()));
+    *repo.recipients.lock().unwrap() = vec!["a@example.com".into()];
+    let mut body = collision(a, b);
+    body["enrolling_capture"] = json!(template_of_seeds(&[7]));
+    assert_eq!(
+        post_collision(&repo, Some(b"kiosk-2"), body).await.0,
+        StatusCode::OK
+    );
+    let (status, v) = candidates(&repo, &q).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["partner_source"], "capture");
+    let partner_pass: Vec<&Value> = v["templates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| &e["partner"]["pass"])
+        .collect();
+    assert_eq!(
+        partner_pass,
+        vec![&json!(false), &json!(false), &json!(true)]
+    );
+    let suggested: Vec<&Value> = v["templates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| &e["suggested"])
+        .collect();
+    assert_eq!(suggested, vec![&json!(false), &json!(false), &json!(true)]);
+
+    // A の承認済みの記録があれば、そちらを使う
+    repo.rows.lock().unwrap().push(VeinTemplateRow {
+        id: Uuid::new_v4(),
+        employee_id: a,
+        name: "山田".into(),
+        template: a_record,
+        updated_at: ts(100),
+        registered_device_id: None,
+    });
+    repo.modules.lock().unwrap().push(a);
+    let (_, v) = candidates(&repo, &q).await;
+    assert_eq!(v["partner_source"], "record");
+    assert_eq!(v["templates"][2]["suggested"], true, "{v}");
+    assert_eq!(v["templates"][0]["suggested"], false, "{v}");
+
+    // 1 本だけの記録: 比べる他の本が無い
+    let single = approved_module(&repo, "佐藤", &template_of_seeds(&[99]), None);
+    let (_, v) = candidates(
+        &repo,
+        &format!("employee_id={single}&device_id=kiosk-1&partner_id={a}"),
+    )
+    .await;
+    assert_eq!(v["templates"][0]["self"], Value::Null, "{v}");
+}
+
+#[tokio::test]
+async fn candidates_follow_the_way_the_device_is_served() {
+    let repo = Arc::new(FakeRepo::default());
+    let base = template_of_seeds(&[99, 99, 99]);
+    let b = approved_module(&repo, "鈴木", &base, Some("kiosk-1"));
+    add_device_record(&repo, b, "kiosk-2", &template_of_seeds(&[99, 7, 99]), 200);
+    let a = repo.add_employee("山田");
+    let q = |device: &str, pick: &str| {
+        format!("employee_id={b}&device_id={device}&partner_id={a}{pick}")
+    };
+    // 混ぜて組んだ記録 (kiosk-1 の自分 3 本 + kiosk-2 の 3 本)
+    let (_, v) = candidates(&repo, &q("kiosk-1", "")).await;
+    assert_eq!(
+        (&v["record_kind"], v["templates"].as_array().unwrap().len()),
+        (&json!("composed"), 6)
+    );
+    // pick=own: その端末で撮った記録
+    let (_, v) = candidates(&repo, &q("kiosk-2", "&pick=own")).await;
+    assert_eq!(
+        (&v["record_kind"], v["templates"].as_array().unwrap().len()),
+        (&json!("own"), 3)
+    );
+    let (status, v) = candidates(&repo, &q("kiosk-2", "&pick=mixed")).await;
+    assert_eq!(
+        (status, &v["error"]),
+        (StatusCode::UNPROCESSABLE_ENTITY, &json!("invalid_pick"))
+    );
+}
+
+#[tokio::test]
+async fn candidates_reject_bad_input_and_report_db_errors() {
+    let repo = Arc::new(FakeRepo::default());
+    let b = approved_module(&repo, "鈴木", &template_of_seeds(&[99, 7]), Some("kiosk-1"));
+    let junk = approved_module(&repo, "読めない", &record(4), Some("kiosk-1"));
+    let a = repo.add_employee("山田");
+    let q = |e: Uuid, device: &str, p: Uuid| {
+        format!("employee_id={e}&device_id={device}&partner_id={p}")
+    };
+    assert_eq!(
+        error_of(candidates(&repo, &q(b, "a%20b", a)).await),
+        (StatusCode::UNPROCESSABLE_ENTITY, json!("invalid_device_id"))
+    );
+    assert_eq!(
+        error_of(candidates(&repo, &q(b, "kiosk-1", b)).await),
+        (StatusCode::BAD_REQUEST, json!("same_employee"))
+    );
+    assert_eq!(
+        error_of(candidates(&repo, &q(a, "kiosk-1", b)).await),
+        (StatusCode::NOT_FOUND, json!("no_approved_module_record"))
+    );
+    assert_eq!(
+        error_of(candidates(&repo, &q(junk, "kiosk-1", a)).await),
+        (StatusCode::UNPROCESSABLE_ENTITY, json!("unreadable_record"))
+    );
+    // DB エラー 500 (記録の一覧・端末ごとの記録・本を抜いた記録・撮った 1 本)
+    for method in ["record_trims_on_device", "enrolling_capture"] {
+        repo.fail_exclusion_methods.lock().unwrap().push(method);
+        assert_eq!(
+            candidates(&repo, &q(b, "kiosk-1", a)).await.0,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{method}"
+        );
+        repo.fail_exclusion_methods.lock().unwrap().clear();
+    }
+    repo.fail_device_list.store(true, Ordering::SeqCst);
+    assert_eq!(
+        candidates(&repo, &q(b, "kiosk-1", a)).await.0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    repo.fail.store(true, Ordering::SeqCst);
+    assert_eq!(
+        candidates(&repo, &q(b, "kiosk-1", a)).await.0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+}
+
+#[tokio::test]
+async fn trimming_serves_the_rest_to_that_device_only_and_can_be_reverted() {
+    let repo = Arc::new(FakeRepo::default());
+    let (b_record, a_record) = mixed_b_and_a();
+    let b = approved_module(&repo, "鈴木", &b_record, Some("kiosk-1"));
+    let a = approved_module(&repo, "山田", &a_record, Some("kiosk-1"));
+
+    // 紛れた本 (位置 2) を抜く (同じ位置を 2 回送っても 1 つ)
+    let (status, v) = trim(&repo, b, "kiosk-1", json!([2, 2])).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(
+        (
+            &v["employee_id"],
+            &v["device_id"],
+            &v["removed_indexes"],
+            &v["created_by_user_id"]
+        ),
+        (&json!(b), &json!("kiosk-1"), &json!([2]), &json!(ADMIN_ID))
+    );
+    assert!(v["created_at"].is_string() && v.get("trimmed_record").is_none());
+    let trim_id = v["id"].clone();
+    let trimmed = repo.trims.lock().unwrap()[0].trimmed_record.clone();
+    // 残りは B の 2 本: A の指は合わず、B の指は合う
+    assert_eq!(count_of(&trimmed), 2);
+    assert_eq!(
+        auth_shots::count_passing_entries(&a_record, &trimmed),
+        Some((0, 3))
+    );
+    assert_eq!(
+        auth_shots::count_passing_entries(&template_of_seeds(&[99]), &trimmed),
+        Some((1, 1))
+    );
+
+    // その端末へは混ぜ直さずに返し、再登録の警告の印を付ける
+    let (status, v) = get_modules_as(&repo, b"kiosk-1").await;
+    assert_eq!(status, StatusCode::OK);
+    let served = |v: &Value, id: Uuid| -> Value {
+        v["templates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["employee_id"] == json!(id))
+            .cloned()
+            .unwrap()
+    };
+    let item = served(&v, b);
+    assert_eq!(
+        (&item["record"], &item["record_kind"], &item["composed"]),
+        (&json!(trimmed), &json!("trimmed"), &json!(false))
+    );
+    assert_eq!(served(&v, a).get("record_kind"), None);
+    assert_eq!(v["trimmed_employee_ids"], json!([b]));
+    let (_, v) = get_modules_query(&repo, b"kiosk-1", "pick=own").await;
+    assert_eq!(served(&v, b)["record"], json!(trimmed));
+    for (who, flag) in [(b, true), (a, false)] {
+        let (_, v) = get_modules_query(&repo, b"kiosk-1", &format!("employee_id={who}")).await;
+        assert_eq!(
+            (&v["trimmed"], v.get("trimmed_employee_ids")),
+            (&json!(flag), None)
+        );
+    }
+    // 他の端末と、端末でない呼び出しは元のまま
+    let (_, v) = get_modules_as(&repo, b"kiosk-2").await;
+    assert_eq!(served(&v, b)["record"], json!(b_record));
+    assert_eq!(v["trimmed_employee_ids"], json!([]));
+    let (_, v) = call(&repo, "GET", "/vein/module-templates", Value::Null).await;
+    assert_eq!(served(&v, b)["record"], json!(b_record));
+    assert_eq!(v.get("trimmed_employee_ids"), None);
+
+    // 候補は抜く前の記録で出し、効いている行を返す
+    let (_, v) = candidates(
+        &repo,
+        &format!("employee_id={b}&device_id=kiosk-1&partner_id={a}"),
+    )
+    .await;
+    assert_eq!(v["templates"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        (
+            &v["active_trim"]["id"],
+            &v["active_trim"]["removed_indexes"]
+        ),
+        (&trim_id, &json!([2]))
+    );
+    assert!(v["active_trim"]["created_at"].is_string());
+
+    // 一覧 (氏名つき。記録は返さない)
+    let (status, v) = call_as(
+        &repo,
+        Some("admin"),
+        "GET",
+        "/vein/record-trims",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let list = v["trims"].as_array().unwrap();
+    assert_eq!(list.len(), 1, "{v}");
+    assert_eq!(
+        (
+            &list[0]["id"],
+            &list[0]["name"],
+            &list[0]["device_id"],
+            &list[0]["removed_indexes"]
+        ),
+        (&trim_id, &json!("鈴木"), &json!("kiosk-1"), &json!([2]))
+    );
+    assert_eq!(list[0].get("trimmed_record"), None);
+
+    // 抜き直すと前の行は外れ、効いているのは新しい 1 つ
+    let (status, v) = trim(&repo, b, "kiosk-1", json!([0])).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_ne!(v["id"], trim_id);
+    assert_eq!(repo.trims.lock().unwrap().len(), 1);
+    let trim_id = v["id"].as_str().unwrap().to_string();
+
+    // 元に戻す 204、もう一度は 404。戻したら元の記録を配る
+    let uri = format!("/vein/record-trims/{trim_id}/revert");
+    let (status, _) = call_as(&repo, Some("admin"), "POST", &uri, Value::Null).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    assert_eq!(
+        error_of(call_as(&repo, Some("admin"), "POST", &uri, Value::Null).await),
+        (StatusCode::NOT_FOUND, json!("record_trim_not_found"))
+    );
+    let (_, v) = get_modules_as(&repo, b"kiosk-1").await;
+    assert_eq!(served(&v, b)["record"], json!(b_record));
+    assert_eq!(served(&v, b).get("record_kind"), None);
+    assert_eq!(v["trimmed_employee_ids"], json!([]));
+}
+
+#[tokio::test]
+async fn trimming_rejects_bad_input_and_reports_db_errors() {
+    let repo = Arc::new(FakeRepo::default());
+    let (b_record, _) = mixed_b_and_a();
+    let b = approved_module(&repo, "鈴木", &b_record, Some("kiosk-1"));
+    let junk = approved_module(&repo, "読めない", &record(4), Some("kiosk-1"));
+    let nobody = Uuid::new_v4();
+    let cases = [
+        (
+            b,
+            "a b",
+            json!([0]),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_device_id",
+        ),
+        (
+            nobody,
+            "kiosk-1",
+            json!([0]),
+            StatusCode::NOT_FOUND,
+            "no_approved_module_record",
+        ),
+        (
+            junk,
+            "kiosk-1",
+            json!([0]),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unreadable_record",
+        ),
+        (
+            b,
+            "kiosk-1",
+            json!([]),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_remove_indexes",
+        ),
+        (
+            b,
+            "kiosk-1",
+            json!([3]),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_remove_indexes",
+        ),
+        (
+            b,
+            "kiosk-1",
+            json!([0, 1, 2]),
+            StatusCode::BAD_REQUEST,
+            "cannot_remove_all",
+        ),
+    ];
+    for (who, device, remove, status, code) in cases {
+        assert_eq!(
+            error_of(trim(&repo, who, device, remove.clone()).await),
+            (status, json!(code)),
+            "{device} {remove}"
+        );
+    }
+    let body =
+        json!({ "employee_id": b, "device_id": "kiosk-1", "remove_indexes": [2], "pick": "mixed" });
+    assert_eq!(
+        error_of(call_as(&repo, Some("admin"), "POST", "/vein/record-trims", body).await),
+        (StatusCode::UNPROCESSABLE_ENTITY, json!("invalid_pick"))
+    );
+    // pick=own (その端末の組み方) でも抜ける
+    let body =
+        json!({ "employee_id": b, "device_id": "kiosk-1", "remove_indexes": [2], "pick": "own" });
+    assert_eq!(
+        call_as(&repo, Some("admin"), "POST", "/vein/record-trims", body)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    // 記録の後に社員でなくなった 404
+    repo.employees.lock().unwrap().retain(|(id, _)| *id != b);
+    assert_eq!(
+        error_of(trim(&repo, b, "kiosk-1", json!([2])).await),
+        (StatusCode::NOT_FOUND, json!("employee_not_found"))
+    );
+    // DB エラー 500
+    let revert = format!("/vein/record-trims/{}/revert", Uuid::new_v4());
+    for (method, uri, failing) in [
+        ("POST", "/vein/record-trims", "create_record_trim"),
+        ("GET", "/vein/record-trims", "list_record_trims"),
+        ("POST", revert.as_str(), "revert_record_trim"),
+    ] {
+        repo.fail_exclusion_methods.lock().unwrap().push(failing);
+        let body = json!({ "employee_id": b, "device_id": "kiosk-1", "remove_indexes": [2] });
+        let (status, _) = call_as(&repo, Some("admin"), method, uri, body).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{failing}");
+    }
+}
+
+#[tokio::test]
+async fn collision_capture_is_checked_and_kept_newest() {
+    let repo = Arc::new(FakeRepo::default());
+    let a = repo.add_employee("山田");
+    let b = repo.add_employee("鈴木");
+    *repo.mailer.lock().unwrap() = Some(Arc::new(FakeMailer::default()));
+    *repo.recipients.lock().unwrap() = vec!["a@example.com".into()];
+    let with = |capture: &str| {
+        let mut body = collision(a, b);
+        body["enrolling_capture"] = json!(capture);
+        body
+    };
+    for (bad, code) in [
+        ("!!!".to_string(), "invalid_module_record"),
+        (
+            record(MAX_MODULE_RECORD_BYTES + 1),
+            "module_record_too_long",
+        ),
+    ] {
+        assert_eq!(
+            error_of(post_collision(&repo, Some(b"kiosk-1"), with(&bad)).await),
+            (StatusCode::UNPROCESSABLE_ENTITY, json!(code))
+        );
+    }
+    assert!(repo.collision_notices.lock().unwrap().is_empty());
+    // 送る回に残し、間引きの回も差し替える
+    let (_, v) = post_collision(&repo, Some(b"kiosk-1"), with("AAEC")).await;
+    assert_eq!(v["sent"], true);
+    let (_, v) = post_collision(&repo, Some(b"kiosk-1"), with("AAED")).await;
+    assert_eq!(v["reason"], "throttled");
+    let captures = repo.captures.lock().unwrap().clone();
+    assert_eq!(
+        captures,
+        vec![((a, b, "kiosk-1".to_string()), "AAED".to_string())]
+    );
+}
+
+#[tokio::test]
+async fn re_registering_on_that_device_reverts_the_trim() {
+    let repo = Arc::new(FakeRepo::default());
+    let (b_record, _) = mixed_b_and_a();
+    let b = approved_module(&repo, "鈴木", &b_record, Some("kiosk-1"));
+    for device in ["kiosk-1", "kiosk-2"] {
+        assert_eq!(trim(&repo, b, device, json!([2])).await.0, StatusCode::OK);
+    }
+    let trimmed_devices = |repo: &FakeRepo| -> Vec<String> {
+        repo.trims
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|t| t.device_id.clone())
+            .collect()
+    };
+    // 端末での登録 (端末ごとの記録) はその端末の分だけ戻す
+    let (status, v) = register_from(&repo, b, b"kiosk-1", &template_of_seeds(&[99, 99, 99])).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(trimmed_devices(&repo), vec!["kiosk-2"]);
+    // 端末の指を足す口も
+    let (status, _) = put_device(&repo, b, Some(b"kiosk-2"), &template_of_seeds(&[99])).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(trimmed_devices(&repo).is_empty());
+    // 戻せなければ 500
+    assert_eq!(
+        trim(&repo, b, "kiosk-3", json!([0])).await.0,
+        StatusCode::OK
+    );
+    repo.fail_exclusion_methods
+        .lock()
+        .unwrap()
+        .push("revert_active_record_trim");
+    let (status, _) = put_device(&repo, b, Some(b"kiosk-3"), &template_of_seeds(&[99])).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+#[tokio::test]
+async fn rotate_keeps_the_trimmed_record_while_it_is_in_effect() {
+    let repo = Arc::new(FakeRepo::default());
+    let (b_record, _) = mixed_b_and_a();
+    let b = approved_module(&repo, "鈴木", &b_record, Some("kiosk-1"));
+    assert_eq!(
+        trim(&repo, b, "kiosk-1", json!([2])).await.0,
+        StatusCode::OK
+    );
+    let trimmed = repo.trims.lock().unwrap()[0].clone();
+    let (status, v) = rotate(
+        &repo,
+        b,
+        Some(b"kiosk-1"),
+        json!({ "record": template_of_seeds(&[99]) }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(
+        (&v["employee_id"], &v["record"], &v["record_kind"]),
+        (&json!(b), &json!(trimmed.trimmed_record), &json!("trimmed"))
+    );
+    assert_eq!(v["updated_at"], json!(trimmed.created_at));
+    // 入れ替えも預かりもしない
+    assert!(repo.device_records.lock().unwrap().is_empty());
+    // 他の端末は今までどおり入れ替える
+    let (status, v) = rotate(
+        &repo,
+        b,
+        Some(b"kiosk-2"),
+        json!({ "record": template_of_seeds(&[99]) }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v.get("record_kind"), None);
+    assert_eq!(repo.device_records.lock().unwrap().len(), 1);
+    // 引けなければ 500
+    repo.fail_exclusion_methods
+        .lock()
+        .unwrap()
+        .push("record_trims_on_device");
+    let (status, _) = rotate(
+        &repo,
+        b,
+        Some(b"kiosk-1"),
+        json!({ "record": template_of_seeds(&[99]) }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    let (status, _) = get_modules_as(&repo, b"kiosk-1").await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+#[tokio::test]
+async fn auth_shot_is_judged_against_the_trimmed_record_of_that_device() {
+    let repo = Arc::new(FakeRepo::default());
+    let (b_record, _) = mixed_b_and_a();
+    let b = approved_module(&repo, "鈴木", &b_record, Some("kiosk-1"));
+    assert_eq!(
+        trim(&repo, b, "kiosk-1", json!([2])).await.0,
+        StatusCode::OK
+    );
+    let trimmed = repo.trims.lock().unwrap()[0].trimmed_record.clone();
+    // A の指 (7) は、抜いた記録の本人の判定に合わない
+    let (status, v) = post_shot(&repo, shot_body(b, &record_shot(7))).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["judgment"]["result"], "nomatch", "{v}");
+    let saved = repo.shots.lock().unwrap()[0]
+        .0
+        .enroll_encrypted
+        .clone()
+        .unwrap();
+    assert_eq!(
+        alc_worker_crypto::secret::decrypt_secret(&saved, TEST_KEY).unwrap(),
+        trimmed
+    );
+    // 引けなければ 500
+    repo.fail_exclusion_methods
+        .lock()
+        .unwrap()
+        .push("record_trims_on_device");
+    let (status, _) = post_shot(&repo, shot_body(b, &record_shot(99))).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
 }
