@@ -27,8 +27,8 @@ use crate::auth_shots::{
 };
 use crate::repo::{
     sql, ApprovalItem, ApproveByEmployee, CollisionNotice, DeviceApproval, DeviceExclusionItem,
-    DeviceRecordRow, DeviceRecordStateRow, PendingModuleItem, VeinTemplateRow,
-    VeinTemplatesRepository, FORMAT_MODULE,
+    DeviceRecordRow, DeviceRecordStateRow, PendingModuleItem, RecordTrimItem, RecordTrimRow,
+    VeinTemplateRow, VeinTemplatesRepository, FORMAT_MODULE,
 };
 use crate::report::{self, Enrolled, Facts, Mismatch, Other, REPORT_GROUP};
 
@@ -42,6 +42,8 @@ impl TxOutput for StoredShot {}
 impl TxOutput for AuthShotStatus {}
 impl TxOutput for CollisionNotice {}
 impl TxOutput for DeviceExclusionItem {}
+impl TxOutput for RecordTrimRow {}
+impl TxOutput for RecordTrimItem {}
 
 /// [`sql::UPSERT`] → (行を返したときだけ) [`sql::INSERT_ENROLL_EVENT`] を、渡された 1 つの transaction の中で
 /// 続けて流す (テンプレートと登録の履歴がずれない)。`Ok(None)` = そのテナントに生きている乗務員が居ない (履歴も書かない)。
@@ -582,7 +584,8 @@ pub async fn recipients(
     Ok(emails)
 }
 
-/// 重複の通知を送ってよいか: [`sql::EMPLOYEE_NAMES`] で 2 人の氏名 → [`recipients`] → [`sql::CLAIM_COLLISION_NOTICE`] の印。
+/// 重複の通知を送ってよいか: [`sql::EMPLOYEE_NAMES`] で 2 人の氏名 → [`recipients`] → [`sql::CLAIM_COLLISION_NOTICE`] の印
+/// (→ `enrolling_capture` があれば [`sql::SET_ENROLLING_CAPTURE`])。
 /// 宛先が無ければ印を付けない (グループを作った後の初回を止めない)。
 pub async fn claim_collision_notice(
     tx: &TenantTx<'_>,
@@ -590,6 +593,7 @@ pub async fn claim_collision_notice(
     enrolling_employee_id: Uuid,
     colliding_employee_id: Uuid,
     device_id: &str,
+    enrolling_capture: Option<&str>,
 ) -> Result<CollisionNotice, tokio_postgres::Error> {
     let ids = vec![enrolling_employee_id, colliding_employee_id];
     let names: Vec<(Uuid, String)> = tx
@@ -623,6 +627,20 @@ pub async fn claim_collision_notice(
             ],
         )
         .await?;
+    // 送らない回 (24 時間の間引き) でも、撮り直した 1 本は最新に差し替える
+    if let Some(capture) = enrolling_capture {
+        tx.execute_typed(
+            sql::SET_ENROLLING_CAPTURE,
+            &[
+                (&tenant_id, Type::UUID),
+                (&enrolling_employee_id, Type::UUID),
+                (&colliding_employee_id, Type::UUID),
+                (&device_id, Type::TEXT),
+                (&capture, Type::TEXT),
+            ],
+        )
+        .await?;
+    }
     Ok(match claimed {
         Some(_) => CollisionNotice::Send {
             enrolling_name,
@@ -726,6 +744,140 @@ pub async fn clear_device_exclusion(
     )
     .await?;
     Ok(())
+}
+
+/// [`sql::ENROLLING_CAPTURE`]。
+pub async fn enrolling_capture(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    enrolling_employee_id: Uuid,
+    colliding_employee_id: Uuid,
+    device_id: &str,
+) -> Result<Option<String>, tokio_postgres::Error> {
+    let row = tx
+        .query_typed_opt(
+            sql::ENROLLING_CAPTURE,
+            &[
+                (&tenant_id, Type::UUID),
+                (&enrolling_employee_id, Type::UUID),
+                (&colliding_employee_id, Type::UUID),
+                (&device_id, Type::TEXT),
+            ],
+        )
+        .await?;
+    Ok(row.map(|r| r.get(0)))
+}
+
+/// [`sql::REVERT_ACTIVE_RECORD_TRIM`]。
+pub async fn revert_active_record_trim(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    employee_id: Uuid,
+    device_id: &str,
+) -> Result<(), tokio_postgres::Error> {
+    tx.execute_typed(
+        sql::REVERT_ACTIVE_RECORD_TRIM,
+        &[
+            (&tenant_id, Type::UUID),
+            (&employee_id, Type::UUID),
+            (&device_id, Type::TEXT),
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+/// `vein_record_trims` の 1 行 (列の並びは [`sql::INSERT_RECORD_TRIM`] と [`sql::RECORD_TRIMS_ON_DEVICE`])。
+fn record_trim_row(r: &tokio_postgres::Row) -> RecordTrimRow {
+    RecordTrimRow {
+        id: r.get(0),
+        employee_id: r.get(1),
+        device_id: r.get(2),
+        removed_indexes: r.get(3),
+        trimmed_record: r.get(4),
+        created_at: r.get(5),
+        created_by_user_id: r.get(6),
+    }
+}
+
+/// [`revert_active_record_trim`] → [`sql::INSERT_RECORD_TRIM`] (効いている行は組ごとに 1 つ)。`Ok(None)` = 生きている社員が居ない。
+pub async fn create_record_trim(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    employee_id: Uuid,
+    device_id: &str,
+    removed_indexes: &[i32],
+    trimmed_record: &str,
+    created_by_user_id: Uuid,
+) -> Result<Option<RecordTrimRow>, tokio_postgres::Error> {
+    revert_active_record_trim(tx, tenant_id, employee_id, device_id).await?;
+    let removed = removed_indexes.to_vec();
+    let row = tx
+        .query_typed_opt(
+            sql::INSERT_RECORD_TRIM,
+            &[
+                (&tenant_id, Type::UUID),
+                (&employee_id, Type::UUID),
+                (&device_id, Type::TEXT),
+                (&removed, Type::INT4_ARRAY),
+                (&trimmed_record, Type::TEXT),
+                (&created_by_user_id, Type::UUID),
+            ],
+        )
+        .await?;
+    Ok(row.as_ref().map(record_trim_row))
+}
+
+/// [`sql::REVERT_RECORD_TRIM`]。`Ok(true)` = 1 行戻した。
+pub async fn revert_record_trim(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    id: Uuid,
+) -> Result<bool, tokio_postgres::Error> {
+    let n = tx
+        .execute_typed(
+            sql::REVERT_RECORD_TRIM,
+            &[(&tenant_id, Type::UUID), (&id, Type::UUID)],
+        )
+        .await?;
+    Ok(n == 1)
+}
+
+/// [`sql::RECORD_TRIMS_ON_DEVICE`]。
+pub async fn record_trims_on_device(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    device_id: &str,
+) -> Result<Vec<RecordTrimRow>, tokio_postgres::Error> {
+    let rows = tx
+        .query_typed(
+            sql::RECORD_TRIMS_ON_DEVICE,
+            &[(&tenant_id, Type::UUID), (&device_id, Type::TEXT)],
+        )
+        .await?;
+    Ok(rows.iter().map(record_trim_row).collect())
+}
+
+/// [`sql::LIST_RECORD_TRIMS`]。
+pub async fn list_record_trims(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+) -> Result<Vec<RecordTrimItem>, tokio_postgres::Error> {
+    let rows = tx
+        .query_typed(sql::LIST_RECORD_TRIMS, &[(&tenant_id, Type::UUID)])
+        .await?;
+    Ok(rows
+        .iter()
+        .map(|r| RecordTrimItem {
+            id: r.get(0),
+            employee_id: r.get(1),
+            name: r.get(2),
+            device_id: r.get(3),
+            removed_indexes: r.get(4),
+            created_at: r.get(5),
+            created_by_user_id: r.get(6),
+        })
+        .collect())
 }
 
 /// 日報の材料 ([`Facts`])。宛先 ([`report::sql::RECIPIENTS`]) が無ければ、記録は引かずに空の材料を返す。
@@ -1150,8 +1302,10 @@ impl VeinTemplatesRepository for PgVeinTemplates {
         enrolling_employee_id: Uuid,
         colliding_employee_id: Uuid,
         device_id: &str,
+        enrolling_capture: Option<&str>,
     ) -> Result<CollisionNotice, DbError> {
         let device_id = device_id.to_owned();
+        let capture = enrolling_capture.map(str::to_owned);
         let mut client = self.client.lock().await;
         client
             .tenant_tx(tenant_id, move |tx| {
@@ -1162,6 +1316,7 @@ impl VeinTemplatesRepository for PgVeinTemplates {
                         enrolling_employee_id,
                         colliding_employee_id,
                         &device_id,
+                        capture.as_deref(),
                     )
                     .await
                 })
@@ -1250,6 +1405,117 @@ impl VeinTemplatesRepository for PgVeinTemplates {
                 Box::pin(async move {
                     clear_device_exclusion(tx, tenant_id, employee_id, &device_id).await
                 })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn enrolling_capture(
+        &self,
+        tenant_id: Uuid,
+        enrolling_employee_id: Uuid,
+        colliding_employee_id: Uuid,
+        device_id: &str,
+    ) -> Result<Option<String>, DbError> {
+        let device_id = device_id.to_owned();
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move {
+                    enrolling_capture(
+                        tx,
+                        tenant_id,
+                        enrolling_employee_id,
+                        colliding_employee_id,
+                        &device_id,
+                    )
+                    .await
+                })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn create_record_trim(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+        device_id: &str,
+        removed_indexes: &[i32],
+        trimmed_record: &str,
+        created_by_user_id: Uuid,
+    ) -> Result<Option<RecordTrimRow>, DbError> {
+        let device_id = device_id.to_owned();
+        let removed = removed_indexes.to_vec();
+        let trimmed = trimmed_record.to_owned();
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move {
+                    create_record_trim(
+                        tx,
+                        tenant_id,
+                        employee_id,
+                        &device_id,
+                        &removed,
+                        &trimmed,
+                        created_by_user_id,
+                    )
+                    .await
+                })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn revert_record_trim(&self, tenant_id: Uuid, id: Uuid) -> Result<bool, DbError> {
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move { revert_record_trim(tx, tenant_id, id).await })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn revert_active_record_trim(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+        device_id: &str,
+    ) -> Result<(), DbError> {
+        let device_id = device_id.to_owned();
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move {
+                    revert_active_record_trim(tx, tenant_id, employee_id, &device_id).await
+                })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn record_trims_on_device(
+        &self,
+        tenant_id: Uuid,
+        device_id: &str,
+    ) -> Result<Vec<RecordTrimRow>, DbError> {
+        let device_id = device_id.to_owned();
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move { record_trims_on_device(tx, tenant_id, &device_id).await })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn list_record_trims(&self, tenant_id: Uuid) -> Result<Vec<RecordTrimItem>, DbError> {
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move { list_record_trims(tx, tenant_id).await })
             })
             .await
             .map_err(db_err)

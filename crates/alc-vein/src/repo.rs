@@ -143,6 +143,10 @@ pub struct ModuleRecordItem {
     /// `pick` を付けない要求では JSON に出さない。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<&'static str>,
+    /// 記録の種類。`trimmed` = 管理者が本を抜いた記録 ([`RecordTrimRow`]) をそのまま返した (混ぜ直していない)。
+    /// それ以外は JSON に出さない (Refs ippoan/alc-app#745)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub record_kind: Option<&'static str>,
 }
 
 /// 乗務員を端末ごとに一時的に外す印 1 行 (`vein_device_exclusions`、alc-migrations 223。Refs ippoan/alc-app#745)。
@@ -176,6 +180,35 @@ pub enum CollisionNotice {
     },
 }
 
+/// 乗務員 (B) の記録から、端末ごとに本を抜いて組み直した記録 1 行 (`vein_record_trims`、alc-migrations 224。
+/// Refs ippoan/alc-app#745)。効いている (`reverted_at` が NULL の) 行だけを読む。その端末へは `trimmed_record` を
+/// 混ぜ直さずに配る。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordTrimRow {
+    pub id: Uuid,
+    pub employee_id: Uuid,
+    pub device_id: String,
+    /// 抜いた本の位置 (0 始まり。元の記録 = 抜く前にその端末へ配っていた記録の中での順。昇順)
+    pub removed_indexes: Vec<i32>,
+    /// 残りの本で組み直した記録 (base64)。生体データなので一覧の応答には出さない
+    pub trimmed_record: String,
+    pub created_at: DateTime<Utc>,
+    /// 抜いた管理者のログインの user_id (社員 ID ではない)
+    pub created_by_user_id: Option<Uuid>,
+}
+
+/// `GET /vein/record-trims` の 1 件 (効いている行。乗務員の氏名つき。記録は返さない)。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RecordTrimItem {
+    pub id: Uuid,
+    pub employee_id: Uuid,
+    pub name: String,
+    pub device_id: String,
+    pub removed_indexes: Vec<i32>,
+    pub created_at: DateTime<Utc>,
+    pub created_by_user_id: Option<Uuid>,
+}
+
 impl From<VeinTemplateRow> for ModuleRecordItem {
     fn from(r: VeinTemplateRow) -> Self {
         Self {
@@ -185,6 +218,7 @@ impl From<VeinTemplateRow> for ModuleRecordItem {
             registered_device_id: r.registered_device_id,
             composed: false,
             source: None,
+            record_kind: None,
         }
     }
 }
@@ -432,6 +466,58 @@ pub mod sql {
     /// その端末で登録し直した乗務員の印を消す。$1 tenant_id / $2 employee_id / $3 device_id。
     pub const CLEAR_DEVICE_EXCLUSION: &str =
         "DELETE FROM vein_device_exclusions WHERE tenant_id = $1 AND employee_id = $2 AND device_id = $3";
+
+    /// 重複の通知の行に、登録しようとした人 (A) の 1 本入りの記録を入れる (最新に差し替える。行が無ければ 0 行)。
+    /// [`CLAIM_COLLISION_NOTICE`] の後に同じ transaction で流す (24 時間の間引きで送らない回でも差し替える)。
+    /// $1 tenant_id / $2 enrolling_employee_id / $3 colliding_employee_id / $4 device_id / $5 enrolling_capture。
+    /// 列は alc-migrations 224
+    pub const SET_ENROLLING_CAPTURE: &str = r#"UPDATE vein_enroll_collision_notices SET enrolling_capture = $5
+    WHERE tenant_id = $1 AND enrolling_employee_id = $2 AND colliding_employee_id = $3 AND device_id = $4"#;
+
+    /// 登録しようとした人 $2 が相手 $3 と重複したときに撮った 1 本入りの記録 (端末 $4 の行を先に、無ければ他の端末の
+    /// 新しい通知の行)。$1 tenant_id / $2 enrolling_employee_id / $3 colliding_employee_id / $4 device_id → enrolling_capture。
+    pub const ENROLLING_CAPTURE: &str = r#"SELECT n.enrolling_capture FROM vein_enroll_collision_notices n
+    WHERE n.tenant_id = $1 AND n.enrolling_employee_id = $2 AND n.colliding_employee_id = $3
+        AND n.enrolling_capture IS NOT NULL
+    ORDER BY (n.device_id = $4) DESC, n.notified_at DESC, n.id
+    LIMIT 1"#;
+
+    /// (乗務員, 端末) の効いている「本を抜いた記録」を元に戻す (`reverted_at` を入れる。無ければ 0 行)。
+    /// 新しい行を入れる前 ([`INSERT_RECORD_TRIM`]) と、その端末で登録し直したときに流す。
+    /// $1 tenant_id / $2 employee_id / $3 device_id。表は alc-migrations 224
+    pub const REVERT_ACTIVE_RECORD_TRIM: &str = r#"UPDATE vein_record_trims SET reverted_at = NOW()
+    WHERE tenant_id = $1 AND employee_id = $2 AND device_id = $3 AND reverted_at IS NULL"#;
+
+    /// 本を抜いた記録を入れる (生きている社員だけ。居なければ 0 行)。先に [`REVERT_ACTIVE_RECORD_TRIM`] を流す
+    /// (効いている行は組ごとに 1 つ)。$1 tenant_id / $2 employee_id / $3 device_id / $4 removed_indexes (INT[]) /
+    /// $5 trimmed_record / $6 created_by_user_id
+    /// → id, employee_id, device_id, removed_indexes, trimmed_record, created_at, created_by_user_id。
+    pub const INSERT_RECORD_TRIM: &str = r#"INSERT INTO vein_record_trims
+        (tenant_id, employee_id, device_id, removed_indexes, trimmed_record, created_by_user_id)
+    SELECT e.tenant_id, e.id, $3, $4, $5, $6 FROM employees e
+    WHERE e.tenant_id = $1 AND e.id = $2 AND e.deleted_at IS NULL
+    RETURNING id, employee_id, device_id, removed_indexes, trimmed_record, created_at, created_by_user_id"#;
+
+    /// 本を抜いた記録を 1 つ元に戻す (効いているときだけ)。$1 tenant_id / $2 id。0 行 = 無いか、もう戻した。
+    pub const REVERT_RECORD_TRIM: &str = r#"UPDATE vein_record_trims SET reverted_at = NOW()
+    WHERE tenant_id = $1 AND id = $2 AND reverted_at IS NULL"#;
+
+    /// 端末 $2 で効いている「本を抜いた記録」(生きている社員の分。古い順)。
+    /// $1 tenant_id / $2 device_id
+    /// → id, employee_id, device_id, removed_indexes, trimmed_record, created_at, created_by_user_id。
+    pub const RECORD_TRIMS_ON_DEVICE: &str = r#"SELECT t.id, t.employee_id, t.device_id, t.removed_indexes, t.trimmed_record, t.created_at, t.created_by_user_id
+    FROM vein_record_trims t
+    JOIN employees e ON e.id = t.employee_id AND e.tenant_id = t.tenant_id
+    WHERE t.tenant_id = $1 AND t.device_id = $2 AND t.reverted_at IS NULL AND e.deleted_at IS NULL
+    ORDER BY t.created_at, t.id"#;
+
+    /// テナントの効いている「本を抜いた記録」の一覧 (生きている社員の分。新しい順。記録は返さない)。
+    /// $1 tenant_id → id, employee_id, name, device_id, removed_indexes, created_at, created_by_user_id。
+    pub const LIST_RECORD_TRIMS: &str = r#"SELECT t.id, t.employee_id, e.name, t.device_id, t.removed_indexes, t.created_at, t.created_by_user_id
+    FROM vein_record_trims t
+    JOIN employees e ON e.id = t.employee_id AND e.tenant_id = t.tenant_id
+    WHERE t.tenant_id = $1 AND t.reverted_at IS NULL AND e.deleted_at IS NULL
+    ORDER BY t.created_at DESC, t.id"#;
 }
 
 /// wasm32 (Workers) でも `Send + Sync` を外さない: routes の axum handler と
@@ -575,14 +661,58 @@ pub trait VeinTemplatesRepository: Send + Sync {
     ) -> Result<Facts, DbError>;
 
     /// 重複の通知を送ってよいか (2 人が生きている社員か → 日報のグループの宛先 → 24 時間に 1 回の印) を 1 transaction で決める。
-    /// 印を付けるのは `Send` を返すときだけ。
+    /// 印を付けるのは `Send` を返すときだけ。`enrolling_capture` (A の 1 本入りの記録) があれば、通知の行がある
+    /// (`Send` か `Throttled`) ときに最新に差し替える (宛先が無く行を作らないときは残さない)。
     async fn claim_collision_notice(
         &self,
         tenant_id: Uuid,
         enrolling_employee_id: Uuid,
         colliding_employee_id: Uuid,
         device_id: &str,
+        enrolling_capture: Option<&str>,
     ) -> Result<CollisionNotice, DbError>;
+
+    /// A (`enrolling_employee_id`) が B (`colliding_employee_id`) と重複したときに撮った 1 本入りの記録 (端末 `device_id` の分を先に)。無ければ `None`。
+    async fn enrolling_capture(
+        &self,
+        tenant_id: Uuid,
+        enrolling_employee_id: Uuid,
+        colliding_employee_id: Uuid,
+        device_id: &str,
+    ) -> Result<Option<String>, DbError>;
+
+    /// 本を抜いた記録を入れる (効いている行があれば元に戻してから、1 transaction で)。
+    /// `Ok(None)` = 生きている社員が居ない (404 に写す)。
+    async fn create_record_trim(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+        device_id: &str,
+        removed_indexes: &[i32],
+        trimmed_record: &str,
+        created_by_user_id: Uuid,
+    ) -> Result<Option<RecordTrimRow>, DbError>;
+
+    /// 本を抜いた記録を 1 つ元に戻す。`Ok(false)` = 無いか、もう戻した。
+    async fn revert_record_trim(&self, tenant_id: Uuid, id: Uuid) -> Result<bool, DbError>;
+
+    /// その端末で登録し直した乗務員の、効いている「本を抜いた記録」を元に戻す (無ければ何もしない)。
+    async fn revert_active_record_trim(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+        device_id: &str,
+    ) -> Result<(), DbError>;
+
+    /// 端末 `device_id` で効いている「本を抜いた記録」(生きている社員だけ。古い順)。
+    async fn record_trims_on_device(
+        &self,
+        tenant_id: Uuid,
+        device_id: &str,
+    ) -> Result<Vec<RecordTrimRow>, DbError>;
+
+    /// テナントの効いている「本を抜いた記録」の一覧 (新しい順。記録は返さない)。
+    async fn list_record_trims(&self, tenant_id: Uuid) -> Result<Vec<RecordTrimItem>, DbError>;
 
     /// 乗務員を端末で一時的に外す (既にあれば上書き)。`Ok(None)` = 生きている社員が居ない (404 に写す)。返すのは (id, excluded_at)
     async fn upsert_device_exclusion(

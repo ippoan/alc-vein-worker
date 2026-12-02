@@ -32,7 +32,7 @@ use vein_match_search::{
 };
 
 use crate::matcher::MAX_TEMPLATES;
-use crate::repo::{DeviceRecordRow, VeinTemplateRow, FORMAT_MODULE};
+use crate::repo::{DeviceRecordRow, RecordTrimRow, VeinTemplateRow, FORMAT_MODULE};
 use crate::routes::{
     forbidden, parse_pick, registered_device_id, serve_for_device, MAX_MODULE_RECORD_BYTES,
 };
@@ -507,6 +507,71 @@ pub fn count_passing_entries(new_b64: &str, approved_b64: &str) -> Option<(usize
     Some((passed, charas.len()))
 }
 
+/// 1 本ごとの点数のうち、相手 1 つとの点数 (`chara_verify` の s0, s1, s2 と、合格 [`passes`] か)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct EntryScore {
+    pub scores: [u8; 3],
+    pub pass: bool,
+}
+
+/// 記録の 1 本 (`GET /vein/record-trims/candidates` の 1 件。Refs ippoan/alc-app#745)。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EntryScores {
+    /// 記録の中での位置 (0 始まり)
+    pub index: usize,
+    /// 同じ記録の他の本 (それぞれ 1 本だけの記録にしたもの) との点数のうち、いちばん良いもの (合格を先に、次に点数の和)。
+    /// 他の本が無い・どれとも比べられないときは `None`
+    #[serde(rename = "self")]
+    pub self_best: Option<EntryScore>,
+    /// 相手 (重複した登録しようとした人) の材料との点数。材料が無い・比べられないときは `None`
+    pub partner: Option<EntryScore>,
+    /// 抜く候補: 相手に合格し、同じ記録の他の本のどれにも合格しない (閾値は [`passes`] のまま。新しい線は作らない)
+    pub suggested: bool,
+}
+
+/// 記録 `record_b64` を 1 本ずつに分け、本ごとに「同じ記録の他の本との点数」と「相手の材料 `partner_b64` との点数」を出す
+/// (他の人の本が紛れた記録から、紛れた本を管理者が選ぶ材料。Refs ippoan/alc-app#745)。記録が読めなければ `None`。
+/// `chara_verify` は記録の全体に対する点数なので、他の本は 1 本ずつ単独の記録 ([`crate::matcher::enroll_template`]) にしてから比べる。
+/// 相手の材料は記録の全体 (承認済みの記録か、重複の直後に撮った 1 本入りの記録) と比べる。
+pub fn entry_scores(record_b64: &str, partner_b64: Option<&str>) -> Option<Vec<EntryScores>> {
+    let charas = STANDARD
+        .decode(record_b64)
+        .ok()
+        .and_then(|t| template_to_charas(&t).ok())?;
+    let singles: Vec<Option<String>> = charas
+        .iter()
+        .map(|c| crate::matcher::enroll_template(&[c.to_vec()]).ok())
+        .collect();
+    let out = charas
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let shot = (ShotKind::Chara, c.to_vec());
+            let score = |record: &str| {
+                verify(record, &shot).ok().map(|(v, coarse)| EntryScore {
+                    scores: v.scores,
+                    pass: passes(&v, coarse),
+                })
+            };
+            let self_best = singles
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .filter_map(|(_, single)| single.as_deref().and_then(score))
+                .max_by_key(|e| (e.pass, e.scores.iter().map(|&x| u32::from(x)).sum::<u32>()));
+            let partner = partner_b64.and_then(score);
+            let suggested = partner.is_some_and(|p| p.pass) && !self_best.is_some_and(|e| e.pass);
+            EntryScores {
+                index: i,
+                self_best,
+                partner,
+                suggested,
+            }
+        })
+        .collect();
+    Some(out)
+}
+
 /// 記録 `new_b64` の件のうち、他の人の承認済みの記録 `others` と合格 ([`passes`]) で合った件の数を、人ごとに返す
 /// (多い順)。端末ごとの記録の自動承認が「他の人に 1 件でも合えば止める」に使い、点検の口
 /// (`GET /vein/devices/approval-check`) も同じ関数で数える。方法は [`near_others`] と同じ (件ごとに [`judge_top10`] =
@@ -764,18 +829,20 @@ fn replace_own(records: &mut Vec<(Uuid, String)>, employee_id: Uuid, own: String
 }
 
 /// 端末 `device_id` へ配る、全員ぶんの記録 (承認済みの module の行がある乗務員。登録順)。
+/// `trims` はその端末で効いている「本を抜いた記録」(Refs ippoan/alc-app#745)。
 fn served_records(
     bases: &[VeinTemplateRow],
     devices: &[DeviceRecordRow],
     device_id: &str,
     pick_own: bool,
+    trims: &[RecordTrimRow],
 ) -> Vec<(Uuid, String)> {
     bases
         .iter()
         .map(|b| {
             (
                 b.employee_id,
-                serve_one(b.clone(), devices, device_id, pick_own),
+                serve_one(b.clone(), devices, device_id, pick_own, trims),
             )
         })
         .collect()
@@ -788,23 +855,28 @@ fn served_record(
     employee_id: Uuid,
     device_id: &str,
     pick_own: bool,
+    trims: &[RecordTrimRow],
 ) -> Option<String> {
     let base = bases.iter().find(|r| r.employee_id == employee_id)?.clone();
-    Some(serve_one(base, devices, device_id, pick_own))
+    Some(serve_one(base, devices, device_id, pick_own, trims))
 }
 
-/// `base` の乗務員の、端末 `device_id` へ配る記録 (base64)。
+/// `base` の乗務員の、端末 `device_id` へ配る記録 (base64)。その端末で本を抜いた記録が効いていればそれ。
 fn serve_one(
     base: VeinTemplateRow,
     devices: &[DeviceRecordRow],
     device_id: &str,
     pick_own: bool,
+    trims: &[RecordTrimRow],
 ) -> String {
     let own: Vec<&DeviceRecordRow> = devices
         .iter()
         .filter(|d| d.employee_id == base.employee_id)
         .collect();
-    serve_for_device(base, &own, device_id, pick_own).record
+    let trim = trims
+        .iter()
+        .find(|t| t.employee_id == base.employee_id && t.device_id == device_id);
+    serve_for_device(base, &own, device_id, pick_own, trim).record
 }
 
 /// 鍵が取れていない (worker が Secrets Store から取れなかった)。保存も判定し直しもしない。
@@ -846,13 +918,28 @@ async fn post_auth_shot(
         .list_device_records(tenant_id)
         .await
         .map_err(|e| internal_error("vein auth_shot list_device_records", e))?;
-    let served = served_record(&bases, &devices, body.employee_id, &device_id, pick_own);
+    // その端末で本を抜いた記録が効いていれば、端末が持っているのはそれ (Refs ippoan/alc-app#745)
+    let trims = state
+        .templates
+        .record_trims_on_device(tenant_id, &device_id)
+        .await
+        .map_err(|e| internal_error("vein auth_shot record_trims_on_device", e))?;
+    let served = served_record(
+        &bases,
+        &devices,
+        body.employee_id,
+        &device_id,
+        pick_own,
+        &trims,
+    );
     let judgment = judge_self(
         body.employee_id,
         served.as_deref().ok_or("no_approved_record"),
         Some(&shot),
     );
-    let gallery = build_gallery(&served_records(&bases, &devices, &device_id, pick_own));
+    let gallery = build_gallery(&served_records(
+        &bases, &devices, &device_id, pick_own, &trims,
+    ));
     let judgment_top10 = judge_top10(&gallery, Some(&shot), true);
     let record = NewAuthShot {
         id: Uuid::new_v4(),
@@ -998,7 +1085,8 @@ async fn rejudge(
             .enroll_encrypted
             .as_deref()
             .map(|enc| decrypt_secret(enc, key).map_err(|_| "unreadable_enroll"));
-        let current = served_record(&bases, &devices, s.employee_id, &s.device_id, pick_own);
+        // 本を抜いた記録 (端末ごと・後から戻せる) は見ない: 撮影したときの記録は保存した記録 (snapshot) が持つ
+        let current = served_record(&bases, &devices, s.employee_id, &s.device_id, pick_own, &[]);
         let record = match &snapshot {
             Some(Ok(r)) => Ok(r.as_str()),
             Some(Err(reason)) => Err(*reason),
@@ -1008,7 +1096,7 @@ async fn rejudge(
         let top10_judgment = match snapshot {
             Some(snapshot) => {
                 let gallery = snapshot.and_then(|own| {
-                    let mut records = served_records(&bases, &devices, &s.device_id, pick_own);
+                    let mut records = served_records(&bases, &devices, &s.device_id, pick_own, &[]);
                     replace_own(&mut records, s.employee_id, own);
                     build_gallery(&records)
                 });
@@ -1018,7 +1106,13 @@ async fn rejudge(
                 let gallery = galleries
                     .entry((s.device_id.clone(), pick_own))
                     .or_insert_with(|| {
-                        build_gallery(&served_records(&bases, &devices, &s.device_id, pick_own))
+                        build_gallery(&served_records(
+                            &bases,
+                            &devices,
+                            &s.device_id,
+                            pick_own,
+                            &[],
+                        ))
                     });
                 let mut j = judge_top10(gallery, shot.as_ref(), false);
                 // 保存した記録が無い行は今の記録で判定したので、印を残す

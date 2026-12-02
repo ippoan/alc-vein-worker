@@ -2085,13 +2085,15 @@ async fn collision_notices_and_device_exclusions() {
     // 社員でない (削除済み・別のテナント) は印を付けない
     for (a, b) in [(yamada, gone), (stranger, suzuki)] {
         assert_eq!(
-            r.claim_collision_notice(t, a, b, "kiosk-1").await.unwrap(),
+            r.claim_collision_notice(t, a, b, "kiosk-1", None)
+                .await
+                .unwrap(),
             CollisionNotice::UnknownEmployee
         );
     }
     // 宛先が無い: 印を付けない
     assert_eq!(
-        r.claim_collision_notice(t, yamada, suzuki, "kiosk-1")
+        r.claim_collision_notice(t, yamada, suzuki, "kiosk-1", None)
             .await
             .unwrap(),
         CollisionNotice::NoRecipients
@@ -2142,26 +2144,26 @@ async fn collision_notices_and_device_exclusions() {
         emails: vec!["a@example.com".into()],
     };
     assert_eq!(
-        r.claim_collision_notice(t, yamada, suzuki, "kiosk-1")
+        r.claim_collision_notice(t, yamada, suzuki, "kiosk-1", None)
             .await
             .unwrap(),
         send
     );
     // 24 時間以内の同じ組と端末は送らない。端末か向きが違えば送る
     assert_eq!(
-        r.claim_collision_notice(t, yamada, suzuki, "kiosk-1")
+        r.claim_collision_notice(t, yamada, suzuki, "kiosk-1", None)
             .await
             .unwrap(),
         CollisionNotice::Throttled
     );
     assert!(matches!(
-        r.claim_collision_notice(t, yamada, suzuki, "kiosk-2")
+        r.claim_collision_notice(t, yamada, suzuki, "kiosk-2", None)
             .await
             .unwrap(),
         CollisionNotice::Send { .. }
     ));
     assert!(matches!(
-        r.claim_collision_notice(t, suzuki, yamada, "kiosk-1")
+        r.claim_collision_notice(t, suzuki, yamada, "kiosk-1", None)
             .await
             .unwrap(),
         CollisionNotice::Send { .. }
@@ -2251,7 +2253,7 @@ async fn collision_notices_and_device_exclusions() {
     let repo = db.repo(APP_ROLE).await;
     assert!(matches!(
         repo.inner
-            .claim_collision_notice(t, yamada, suzuki, "kiosk-1")
+            .claim_collision_notice(t, yamada, suzuki, "kiosk-1", None)
             .await
             .unwrap(),
         CollisionNotice::Send { .. }
@@ -2267,5 +2269,230 @@ async fn collision_notices_and_device_exclusions() {
         repo.inner.excluded_on_device(t, "kiosk-5").await.unwrap(),
         vec![suzuki]
     );
+    repo.close().await;
+}
+
+/// 重複の直後に撮った 1 本 (`vein_enroll_collision_notices.enrolling_capture`) と、本を抜いた記録
+/// (`vein_record_trims`。どちらも alc-migrations 224。Refs ippoan/alc-app#745): 撮った 1 本は通知の行があるときに入り、
+/// 間引きの回も差し替え、その端末の行を先に読む。本を抜いた記録は生きている社員にだけ入り、効いている行は
+/// (乗務員, 端末) に 1 つ。元に戻すと読まれず、テナントを越えない。
+#[tokio::test(flavor = "multi_thread")]
+async fn enrolling_captures_and_record_trims() {
+    use alc_vein::repo::CollisionNotice;
+    use alc_vein::report::REPORT_GROUP;
+    let db = Embedded::start().await;
+    let mut prep = db.client(APP_ROLE).await;
+    let t = tenant(&mut prep.inner, "Trim A").await;
+    let other = tenant(&mut prep.inner, "Trim B").await;
+    let yamada = employee(&mut prep.inner, t, "山田").await;
+    let suzuki = employee(&mut prep.inner, t, "鈴木").await;
+    let gone = employee(&mut prep.inner, t, "退職").await;
+    soft_delete_employee(&mut prep.inner, t, gone).await;
+    prep.close().await;
+
+    // 宛先が無い: 通知の行を作らないので、撮った 1 本も残らない
+    let repo = db.repo(APP_ROLE).await;
+    assert_eq!(
+        repo.inner
+            .claim_collision_notice(t, yamada, suzuki, "kiosk-1", Some("AAEB"))
+            .await
+            .unwrap(),
+        CollisionNotice::NoRecipients
+    );
+    assert_eq!(
+        repo.inner
+            .enrolling_capture(t, yamada, suzuki, "kiosk-1")
+            .await
+            .unwrap(),
+        None
+    );
+    repo.close().await;
+
+    let su = db.superuser().await;
+    let c = &su.inner;
+    let rid: Uuid = c
+        .query_one(
+            "INSERT INTO alc_api.notify_recipients (tenant_id, name, provider, lineworks_user_id, email) \
+             VALUES ($1, 'm', 'lineworks', 'lw', 'a@example.com') RETURNING id",
+            &[&t],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let gid: Uuid = c
+        .query_one(
+            "INSERT INTO alc_api.notify_groups (tenant_id, name) VALUES ($1, $2) RETURNING id",
+            &[&t, &REPORT_GROUP],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    c.execute(
+        "INSERT INTO alc_api.notify_recipient_groups (group_id, recipient_id) VALUES ($1, $2)",
+        &[&gid, &rid],
+    )
+    .await
+    .unwrap();
+    su.close().await;
+
+    let repo = db.repo(APP_ROLE).await;
+    let r = &repo.inner;
+    let capture = |device: &'static str| r.enrolling_capture(t, yamada, suzuki, device);
+    // 送る回に入り、間引きの回は差し替え、1 本の無い回は前のを残す
+    assert!(matches!(
+        r.claim_collision_notice(t, yamada, suzuki, "kiosk-1", Some("AAEC"))
+            .await
+            .unwrap(),
+        CollisionNotice::Send { .. }
+    ));
+    assert_eq!(capture("kiosk-1").await.unwrap().as_deref(), Some("AAEC"));
+    for (sent, expected) in [(Some("AAED"), "AAED"), (None, "AAED")] {
+        assert_eq!(
+            r.claim_collision_notice(t, yamada, suzuki, "kiosk-1", sent)
+                .await
+                .unwrap(),
+            CollisionNotice::Throttled
+        );
+        assert_eq!(capture("kiosk-1").await.unwrap().as_deref(), Some(expected));
+    }
+    // その端末の行を先に、無ければ新しい通知の行
+    assert!(matches!(
+        r.claim_collision_notice(t, yamada, suzuki, "kiosk-2", Some("AAEE"))
+            .await
+            .unwrap(),
+        CollisionNotice::Send { .. }
+    ));
+    assert_eq!(capture("kiosk-1").await.unwrap().as_deref(), Some("AAED"));
+    assert_eq!(capture("kiosk-2").await.unwrap().as_deref(), Some("AAEE"));
+    assert_eq!(capture("kiosk-9").await.unwrap().as_deref(), Some("AAEE"));
+    // 向きが違う・別のテナントからは無い
+    assert_eq!(
+        r.enrolling_capture(t, suzuki, yamada, "kiosk-1")
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        r.enrolling_capture(other, yamada, suzuki, "kiosk-1")
+            .await
+            .unwrap(),
+        None
+    );
+
+    // 本を抜いた記録: 生きている社員だけ
+    assert_eq!(
+        r.create_record_trim(t, gone, "kiosk-1", &[0], "AAEC", admin_id())
+            .await
+            .unwrap(),
+        None
+    );
+    let first = r
+        .create_record_trim(t, suzuki, "kiosk-1", &[0, 2], "AAEC", admin_id())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            first.employee_id,
+            first.device_id.as_str(),
+            first.removed_indexes.clone(),
+            first.trimmed_record.as_str(),
+            first.created_by_user_id
+        ),
+        (suzuki, "kiosk-1", vec![0, 2], "AAEC", Some(admin_id()))
+    );
+    // 同じ (乗務員, 端末) は前の行を元に戻して新しい行 (効いているのは 1 つ)
+    let second = r
+        .create_record_trim(t, suzuki, "kiosk-1", &[1], "AAED", admin_id())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(second.id, first.id);
+    let third = r
+        .create_record_trim(t, yamada, "kiosk-1", &[3], "AAEE", admin_id())
+        .await
+        .unwrap()
+        .unwrap();
+    let fourth = r
+        .create_record_trim(t, suzuki, "kiosk-2", &[0], "AAEF", admin_id())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        r.record_trims_on_device(t, "kiosk-1").await.unwrap(),
+        vec![second.clone(), third.clone()]
+    );
+    let list = r.list_record_trims(t).await.unwrap();
+    let ids: Vec<Uuid> = list.iter().map(|x| x.id).collect();
+    assert_eq!(ids, vec![fourth.id, third.id, second.id]);
+    assert_eq!(
+        (
+            list[2].employee_id,
+            list[2].name.as_str(),
+            list[2].device_id.as_str(),
+            list[2].removed_indexes.clone(),
+            list[2].created_at,
+            list[2].created_by_user_id
+        ),
+        (
+            suzuki,
+            "鈴木",
+            "kiosk-1",
+            vec![1],
+            second.created_at,
+            Some(admin_id())
+        )
+    );
+    // 別のテナントからは見えず、戻せない
+    assert!(r.list_record_trims(other).await.unwrap().is_empty());
+    assert!(r
+        .record_trims_on_device(other, "kiosk-1")
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(!r.revert_record_trim(other, second.id).await.unwrap());
+    // 元に戻す (2 回目と、置き換えられた行は 0 行)
+    assert!(r.revert_record_trim(t, second.id).await.unwrap());
+    assert!(!r.revert_record_trim(t, second.id).await.unwrap());
+    assert!(!r.revert_record_trim(t, first.id).await.unwrap());
+    assert_eq!(
+        r.record_trims_on_device(t, "kiosk-1").await.unwrap(),
+        vec![third.clone()]
+    );
+    // その端末で登録し直した (その端末の分だけ。無ければ何もしない)
+    r.revert_active_record_trim(t, suzuki, "kiosk-2")
+        .await
+        .unwrap();
+    r.revert_active_record_trim(t, suzuki, "kiosk-9")
+        .await
+        .unwrap();
+    assert!(r
+        .record_trims_on_device(t, "kiosk-2")
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        r.list_record_trims(t)
+            .await
+            .unwrap()
+            .iter()
+            .map(|x| x.id)
+            .collect::<Vec<_>>(),
+        vec![third.id]
+    );
+    repo.close().await;
+
+    // 後から削除された人の分は読まない
+    let mut prep = db.client(APP_ROLE).await;
+    soft_delete_employee(&mut prep.inner, t, yamada).await;
+    prep.close().await;
+    let repo = db.repo(APP_ROLE).await;
+    assert!(repo
+        .inner
+        .record_trims_on_device(t, "kiosk-1")
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(repo.inner.list_record_trims(t).await.unwrap().is_empty());
     repo.close().await;
 }
