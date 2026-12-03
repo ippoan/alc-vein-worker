@@ -24,6 +24,8 @@
 //! - `POST /vein/enroll-collisions` `{"enrolling_employee_id", "colliding_employee_id"}` → 登録がモジュールの重複検査で
 //!   止まったことを「指静脈の日報」の宛先へメールで知らせる (端末の口。`X-Device-Id` 必須。同じ組と端末は 24 時間に 1 通。
 //!   Refs ippoan/alc-app#745)
+//! - `GET /vein/consents?employee_id=&limit=` → 同意の記録の一覧 (管理者だけ。新しい順、既定 200 件・最大 1000 件。
+//!   社員番号・氏名・文面の版・日時・端末。削除済みの社員の行も返す)
 //! - `POST /vein/device-exclusions` `{"employee_id", "device_id", "reason"?}` / `GET /vein/device-exclusions` /
 //!   `DELETE /vein/device-exclusions/{id}` → 乗務員を端末ごとに一時的に外す印の作成・一覧・取り消し (管理者だけ)。
 //!   外した乗務員はその端末へ記録を配らない (`GET /vein/module-templates`)。その端末で登録し直すと印は消える
@@ -61,8 +63,9 @@ use vein_match_search::MAXREG;
 
 use crate::matcher::{self, CharaError, MAX_TEMPLATES};
 use crate::repo::{
-    ApproveByEmployee, CollisionNotice, DeviceApproval, DeviceRecordRow, ModuleRecordItem,
-    RecordTrimRow, VeinTemplateItem, VeinTemplateRow, FORMAT_CHARA, FORMAT_MODULE,
+    ApproveByEmployee, BiometricConsentItem, CollisionNotice, DeviceApproval, DeviceRecordRow,
+    ModuleRecordItem, RecordTrimRow, VeinTemplateItem, VeinTemplateRow, FORMAT_CHARA,
+    FORMAT_MODULE,
 };
 use crate::VeinState;
 
@@ -115,6 +118,7 @@ pub fn tenant_router() -> Router<VeinState> {
         .route("/vein/identify", post(identify))
         .route("/vein/devices/approval-check", get(approval_check))
         .route("/vein/enroll-collisions", post(notify_enroll_collision))
+        .route("/vein/consents", get(list_biometric_consents))
         .route(
             "/vein/device-exclusions",
             get(list_device_exclusions).post(create_device_exclusion),
@@ -147,6 +151,36 @@ struct ModuleRecordBody {
     /// 画面が出した同意の文面の版 ([`record_consent`])
     #[serde(default)]
     consent_version: Option<String>,
+}
+
+/// `GET /vein/consents` の件数の既定と上限。
+const DEFAULT_CONSENTS_LIMIT: i64 = 200;
+const MAX_CONSENTS_LIMIT: i64 = 1000;
+
+#[derive(Deserialize)]
+struct ConsentsQuery {
+    employee_id: Option<Uuid>,
+    limit: Option<i64>,
+}
+
+/// 同意の記録の一覧 (管理者だけ。監査で「誰がいつどの文面に同意したか」を示すため)。`limit` は 1〜1000 に丸める
+async fn list_biometric_consents(
+    State(state): State<VeinState>,
+    Extension(TenantId(tenant_id)): Extension<TenantId>,
+    user: Option<Extension<AuthUser>>,
+    Query(q): Query<ConsentsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    require_admin(user)?;
+    let limit = q
+        .limit
+        .unwrap_or(DEFAULT_CONSENTS_LIMIT)
+        .clamp(1, MAX_CONSENTS_LIMIT);
+    let consents: Vec<BiometricConsentItem> = state
+        .templates
+        .list_biometric_consents(tenant_id, q.employee_id, limit)
+        .await
+        .map_err(|e| internal_error("vein list_biometric_consents", e))?;
+    Ok(Json(json!({ "consents": consents })))
 }
 
 /// 同意の文面の版の長さの上限 (文字数。alc-migrations 226 の CHECK と同じ)。

@@ -2171,6 +2171,39 @@ async fn biometric_consents_are_recorded_per_registration() {
     let body = json!({ "record": "AAECAw==", "consent_version": "v2" });
     let (status, v) = send_with_device(r, t, "kiosk-2", &uri, body).await;
     assert_eq!(status, StatusCode::OK, "{v}");
+    // 一覧 (新しい順・その社員だけ・件数・テナントを越えない)。版の無かった登録は行が無い
+    let list = r.list_biometric_consents(t, None, 10).await.unwrap();
+    assert_eq!(
+        list.iter()
+            .map(|c| (
+                c.consent_version.as_str(),
+                c.name.as_str(),
+                c.device_id.as_deref()
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            ("v2", "山田", Some("kiosk-2")),
+            ("v1", "山田", Some("kiosk-1"))
+        ]
+    );
+    assert!(list[0].agreed_at >= list[1].agreed_at);
+    assert_eq!(
+        r.list_biometric_consents(t, Some(yamada), 1)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(r
+        .list_biometric_consents(t, Some(gone), 10)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(r
+        .list_biometric_consents(other, None, 10)
+        .await
+        .unwrap()
+        .is_empty());
     repo.close().await;
 
     let su = db.superuser().await;
@@ -2193,6 +2226,7 @@ async fn biometric_consents_are_recorded_per_registration() {
             ("v2".to_string(), Some("kiosk-2".to_string())),
         ]
     );
+
     let total: i64 = su
         .inner
         .query_one("SELECT count(*) FROM alc_api.biometric_consents", &[])

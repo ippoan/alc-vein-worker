@@ -163,6 +163,18 @@ pub struct DeviceExclusionItem {
     pub reason: Option<String>,
 }
 
+/// 同意の記録 1 行 (`biometric_consents`、alc-migrations 226)。`GET /vein/consents` の 1 件 (社員番号・氏名つき)。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BiometricConsentItem {
+    pub id: Uuid,
+    pub employee_id: Uuid,
+    pub code: Option<String>,
+    pub name: String,
+    pub consent_version: String,
+    pub agreed_at: DateTime<Utc>,
+    pub device_id: Option<String>,
+}
+
 /// 重複の通知 (`POST /vein/enroll-collisions`) を送ってよいかの判定 ([`VeinTemplatesRepository::claim_collision_notice`])。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CollisionNotice {
@@ -479,6 +491,16 @@ pub mod sql {
     WHERE e.tenant_id = $1 AND e.id = $2 AND e.deleted_at IS NULL
     RETURNING id"#;
 
+    /// 同意の記録の一覧 (新しい順。削除済みの社員の行も返す — 同意の証拠なので)。$2 が NULL なら全員、
+    /// あればその社員だけ。$1 tenant_id / $2 employee_id / $3 limit →
+    /// id, employee_id, code, name, consent_version, agreed_at, device_id。
+    pub const LIST_BIOMETRIC_CONSENTS: &str = r#"SELECT c.id, c.employee_id, e.code, e.name, c.consent_version, c.agreed_at, c.device_id
+    FROM biometric_consents c
+    JOIN employees e ON e.id = c.employee_id AND e.tenant_id = c.tenant_id
+    WHERE c.tenant_id = $1 AND ($2::uuid IS NULL OR c.employee_id = $2)
+    ORDER BY c.agreed_at DESC, c.id
+    LIMIT $3"#;
+
     /// その端末で登録し直した乗務員の印を消す。$1 tenant_id / $2 employee_id / $3 device_id。
     pub const CLEAR_DEVICE_EXCLUSION: &str =
         "DELETE FROM vein_device_exclusions WHERE tenant_id = $1 AND employee_id = $2 AND device_id = $3";
@@ -766,6 +788,14 @@ pub trait VeinTemplatesRepository: Send + Sync {
         consent_version: &str,
         device_id: Option<&str>,
     ) -> Result<bool, DbError>;
+
+    /// 同意の記録の一覧 (新しい順に `limit` 件まで。`employee_id` があればその社員だけ)。
+    async fn list_biometric_consents(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Option<Uuid>,
+        limit: i64,
+    ) -> Result<Vec<BiometricConsentItem>, DbError>;
 
     /// その端末で登録し直した乗務員の印を消す (無ければ何もしない)。
     async fn clear_device_exclusion(

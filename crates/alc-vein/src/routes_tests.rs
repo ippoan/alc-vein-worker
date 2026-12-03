@@ -23,9 +23,9 @@ use crate::auth_shots::{
 };
 use crate::matcher::{self, synth, MAX_TEMPLATES};
 use crate::repo::{
-    ApprovalItem, ApproveByEmployee, CollisionNotice, DeviceApproval, DeviceExclusionItem,
-    DeviceRecordRow, DeviceRecordStateRow, PendingModuleItem, RecordTrimItem, RecordTrimRow,
-    VeinTemplateRow, VeinTemplatesRepository, FORMAT_MODULE,
+    ApprovalItem, ApproveByEmployee, BiometricConsentItem, CollisionNotice, DeviceApproval,
+    DeviceExclusionItem, DeviceRecordRow, DeviceRecordStateRow, PendingModuleItem, RecordTrimItem,
+    RecordTrimRow, VeinTemplateRow, VeinTemplatesRepository, FORMAT_MODULE,
 };
 use crate::VeinState;
 
@@ -760,6 +760,33 @@ impl VeinTemplatesRepository for FakeRepo {
             device_id.map(str::to_owned),
         ));
         Ok(true)
+    }
+
+    async fn list_biometric_consents(
+        &self,
+        _tenant_id: Uuid,
+        employee_id: Option<Uuid>,
+        limit: i64,
+    ) -> Result<Vec<BiometricConsentItem>, DbError> {
+        self.check_exclusion("list_biometric_consents")?;
+        let consents = self.consents.lock().unwrap();
+        // 足した順に持っているので、逆に並べて新しい順にする
+        Ok(consents
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, (e, _, _))| employee_id.is_none_or(|id| id == *e))
+            .take(limit as usize)
+            .map(|(i, (e, version, device))| BiometricConsentItem {
+                id: Uuid::from_u128(i as u128 + 1),
+                employee_id: *e,
+                code: None,
+                name: self.name_of(*e),
+                consent_version: version.clone(),
+                agreed_at: DateTime::<Utc>::from_timestamp(i as i64, 0).unwrap(),
+                device_id: device.clone(),
+            })
+            .collect())
     }
 
     async fn clear_device_exclusion(
@@ -1668,6 +1695,50 @@ async fn each_registration_records_the_consent_with_its_version_and_device() {
             (id, CONSENT.to_string(), None),
         ]
     );
+}
+
+#[tokio::test]
+async fn consents_list_is_admin_only_newest_first_and_filters_and_clamps() {
+    let repo = Arc::new(FakeRepo::default());
+    let yamada = repo.add_employee("山田");
+    let suzuki = repo.add_employee("鈴木");
+    for (who, n) in [(yamada, 4), (suzuki, 8), (yamada, 16)] {
+        assert_eq!(put_module(&repo, who, &record(n)).await.0, StatusCode::OK);
+    }
+    // 管理者でなければ読めない
+    for role in [None, Some("viewer")] {
+        let (status, _) = call_as(&repo, role, "GET", "/vein/consents", Value::Null).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{role:?}");
+    }
+    let (status, v) = call_as(&repo, Some("admin"), "GET", "/vein/consents", Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = v["consents"].as_array().unwrap();
+    let who: Vec<_> = rows.iter().map(|r| r["name"].as_str().unwrap()).collect();
+    assert_eq!(who, ["山田", "鈴木", "山田"]);
+    assert_eq!(rows[0]["consent_version"], CONSENT);
+    assert_eq!(rows[0]["code"], Value::Null);
+    assert!(rows[0]["agreed_at"].is_string());
+    // その社員だけ・件数 (0 以下は 1 件に丸める)
+    let uri = format!("/vein/consents?employee_id={suzuki}");
+    let (_, v) = call_as(&repo, Some("admin"), "GET", &uri, Value::Null).await;
+    assert_eq!(v["consents"].as_array().unwrap().len(), 1);
+    for (q, n) in [("limit=2", 2), ("limit=0", 1), ("limit=99999", 3)] {
+        let (_, v) = call_as(
+            &repo,
+            Some("admin"),
+            "GET",
+            &format!("/vein/consents?{q}"),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(v["consents"].as_array().unwrap().len(), n, "{q}");
+    }
+    repo.fail_exclusion_methods
+        .lock()
+        .unwrap()
+        .push("list_biometric_consents");
+    let (status, _) = call_as(&repo, Some("admin"), "GET", "/vein/consents", Value::Null).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
 }
 
 #[tokio::test]
