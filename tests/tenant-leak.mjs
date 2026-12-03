@@ -175,7 +175,7 @@ for (const [name, t, other] of [
 ]) {
   const c = hex(chara(1));
   cross.push(async () => {
-    const r = await call("PUT", `/vein/templates/${other.employees[0]}`, t.id, { charas: [c] });
+    const r = await call("PUT", `/vein/templates/${other.employees[0]}`, t.id, { charas: [c], consent_version: "test" });
     count(`cross-tenant PUT ${name}→other (404)`, r.status === 404, r);
   });
   cross.push(async () => {
