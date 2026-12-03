@@ -33,9 +33,9 @@ use alc_core_wasm::DbError;
 use alc_vein::auth_shots::{AuthShotStatus, Judgment, NewAuthShot, StoredShot};
 use alc_vein::pg::PgVeinTemplates;
 use alc_vein::repo::{
-    ApprovalItem, ApproveByEmployee, CollisionNotice, DeviceApproval, DeviceExclusionItem,
-    DeviceRecordRow, DeviceRecordStateRow, PendingModuleItem, RecordTrimItem, RecordTrimRow,
-    VeinTemplateRow, VeinTemplatesRepository,
+    ApprovalItem, ApproveByEmployee, BiometricConsentItem, CollisionNotice, DeviceApproval,
+    DeviceExclusionItem, DeviceRecordRow, DeviceRecordStateRow, PendingModuleItem, RecordTrimItem,
+    RecordTrimRow, VeinTemplateRow, VeinTemplatesRepository,
 };
 use alc_vein::report::Facts;
 use alc_worker_db::PgClient;
@@ -331,6 +331,19 @@ impl VeinTemplatesRepository for WorkerVeinTemplatesRepository {
     ) -> Result<Vec<DeviceExclusionItem>, DbError> {
         self.timed(self.inner.list_device_exclusions(tenant_id))
             .await
+    }
+
+    async fn list_biometric_consents(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Option<Uuid>,
+        limit: i64,
+    ) -> Result<Vec<BiometricConsentItem>, DbError> {
+        self.timed(
+            self.inner
+                .list_biometric_consents(tenant_id, employee_id, limit),
+        )
+        .await
     }
 
     async fn delete_device_exclusion(&self, tenant_id: Uuid, id: Uuid) -> Result<bool, DbError> {

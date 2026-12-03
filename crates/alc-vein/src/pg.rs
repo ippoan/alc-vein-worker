@@ -26,9 +26,9 @@ use crate::auth_shots::{
     AuthShotStatus, Candidate, Judgment, NewAuthShot, StoredJudgment, StoredShot,
 };
 use crate::repo::{
-    sql, ApprovalItem, ApproveByEmployee, CollisionNotice, DeviceApproval, DeviceExclusionItem,
-    DeviceRecordRow, DeviceRecordStateRow, PendingModuleItem, RecordTrimItem, RecordTrimRow,
-    VeinTemplateRow, VeinTemplatesRepository, FORMAT_MODULE,
+    sql, ApprovalItem, ApproveByEmployee, BiometricConsentItem, CollisionNotice, DeviceApproval,
+    DeviceExclusionItem, DeviceRecordRow, DeviceRecordStateRow, PendingModuleItem, RecordTrimItem,
+    RecordTrimRow, VeinTemplateRow, VeinTemplatesRepository, FORMAT_MODULE,
 };
 use crate::report::{self, Enrolled, Facts, Mismatch, Other, Owner, REPORT_GROUP};
 
@@ -42,6 +42,7 @@ impl TxOutput for StoredShot {}
 impl TxOutput for AuthShotStatus {}
 impl TxOutput for CollisionNotice {}
 impl TxOutput for DeviceExclusionItem {}
+impl TxOutput for BiometricConsentItem {}
 impl TxOutput for RecordTrimRow {}
 impl TxOutput for RecordTrimItem {}
 
@@ -767,6 +768,37 @@ pub async fn insert_biometric_consent(
     Ok(row.is_some())
 }
 
+/// [`sql::LIST_BIOMETRIC_CONSENTS`]。
+pub async fn list_biometric_consents(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    employee_id: Option<Uuid>,
+    limit: i64,
+) -> Result<Vec<BiometricConsentItem>, tokio_postgres::Error> {
+    let rows = tx
+        .query_typed(
+            sql::LIST_BIOMETRIC_CONSENTS,
+            &[
+                (&tenant_id, Type::UUID),
+                (&employee_id, Type::UUID),
+                (&limit, Type::INT8),
+            ],
+        )
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| BiometricConsentItem {
+            id: r.get(0),
+            employee_id: r.get(1),
+            code: r.get(2),
+            name: r.get(3),
+            consent_version: r.get(4),
+            agreed_at: r.get(5),
+            device_id: r.get(6),
+        })
+        .collect())
+}
+
 /// [`sql::CLEAR_DEVICE_EXCLUSION`]。
 pub async fn clear_device_exclusion(
     tx: &TenantTx<'_>,
@@ -1401,6 +1433,23 @@ impl VeinTemplatesRepository for PgVeinTemplates {
                     )
                     .await
                 })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn list_biometric_consents(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Option<Uuid>,
+        limit: i64,
+    ) -> Result<Vec<BiometricConsentItem>, DbError> {
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(
+                    async move { list_biometric_consents(tx, tenant_id, employee_id, limit).await },
+                )
             })
             .await
             .map_err(db_err)
