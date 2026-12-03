@@ -2153,6 +2153,14 @@ async fn biometric_consents_are_recorded_per_registration() {
         .insert_biometric_consent(t, yamada, "v1", Some("kiosk-1"))
         .await
         .unwrap());
+    // 登録の書き込みも、生きている社員が居なければ何もしない (口は先に同意の記録で 404 を返すので、ここで直接確かめる)
+    for who in [gone, stranger] {
+        assert!(r
+            .upsert(t, who, "AAECAw==", FORMAT_MODULE, None)
+            .await
+            .unwrap()
+            .is_none());
+    }
     // 版の無い登録は断る (記録も登録も残らない)
     let uri = format!("/vein/templates/{yamada}/module");
     let body = json!({ "record": "AAECAw==", "consent_version": null });
