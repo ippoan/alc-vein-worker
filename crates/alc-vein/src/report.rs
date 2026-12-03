@@ -814,7 +814,7 @@ mod tests {
         let (_, body) = compose(day(), &facts, &analyze(&facts));
         assert!(has(&body, "・09:12 本多 優鷹さん (本人として通過): 静脈の模様 → 本人の登録 / 指紋互換 → 森 明日花さんの登録 (決め手は静脈の模様 (規則 A))\n"));
         // 知らない層の名前はそのまま
-        assert!(has(&body, "(決め手は X (規則 B))"));
+        assert!(has(&body, "(決め手はX (規則 B))"));
         // 持ち主が全部分かれば枠の番号の注記は出さない
         assert!(!has(&body, "「枠 N」"));
     }
