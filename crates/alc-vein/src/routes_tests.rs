@@ -2834,6 +2834,8 @@ async fn rejudge_caps_one_run_and_points_at_the_rest() {
                 module_fv_slot: None,
                 module_fp_slot: None,
                 module_fv_score: None,
+                module_fv_employee_id: None,
+                module_fp_employee_id: None,
                 pick: None,
                 enroll_encrypted: None,
                 shot_kind: "chara",
@@ -3595,12 +3597,24 @@ async fn auth_shot_keeps_the_layer_columns_and_lists_them() {
     body["module"]["fv_slot"] = json!(12);
     body["module"]["fp_slot"] = json!(34);
     body["module"]["fv_score"] = json!(41);
+    let other = Uuid::new_v4();
+    body["module"]["fv_employee_id"] = json!(id);
+    body["module"]["fp_employee_id"] = json!(other);
     assert_eq!(post_shot(&repo, body).await.0, StatusCode::OK);
     // 古い端末 (項目なし) は null
     assert_eq!(
         post_shot(&repo, shot_body(id, &chara_shot(7))).await.0,
         StatusCode::OK
     );
+    // 2 つの層が当てた枠の持ち主はそのまま保存する (古い端末は None)
+    let owners: Vec<(Option<Uuid>, Option<Uuid>)> = repo
+        .shots
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(s, _)| (s.module_fv_employee_id, s.module_fp_employee_id))
+        .collect();
+    assert_eq!(owners, vec![(Some(id), Some(other)), (None, None)]);
     let (_, v) = as_developer(&repo, "GET", "/vein/auth-shots", Value::Null).await;
     let shots = v["shots"].as_array().unwrap();
     let with = shots.iter().find(|s| s["module_via"] == "FP").unwrap();

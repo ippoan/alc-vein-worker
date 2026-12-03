@@ -1299,6 +1299,8 @@ fn auth_shot(employee_id: Uuid, device: &str) -> NewAuthShot {
         module_fv_slot: Some(12),
         module_fp_slot: Some(34),
         module_fv_score: Some(41),
+        module_fv_employee_id: Some(employee_id),
+        module_fp_employee_id: None,
         pick: Some("own".to_string()),
         enroll_encrypted: Some("enroll-ciphertext".to_string()),
         shot_kind: "chara",
@@ -1896,7 +1898,7 @@ async fn device_registration_auto_approves_or_waits_per_device() {
 /// (両方 0 でなく違う回だけ)、テナントの分離。宛先の無いテナントは記録を引かない。
 #[tokio::test(flavor = "multi_thread")]
 async fn report_facts_read_recipients_enrollments_and_layer_mismatches() {
-    use alc_vein::report::{self, Enrolled};
+    use alc_vein::report::{self, Enrolled, Owner};
     let db = Embedded::start().await;
     let mut prep = db.client(APP_ROLE).await;
     let a = tenant(&mut prep.inner, "Report A").await;
@@ -1958,10 +1960,11 @@ async fn report_facts_read_recipients_enrollments_and_layer_mismatches() {
         c.execute(
             &format!(
                 "INSERT INTO alc_api.vein_auth_shots (tenant_id, employee_id, device_id, module_result, module_hit, shot_kind, \
-                 shot_encrypted, captured_at, created_at, module_fv_slot, module_fp_slot, module_fv_score, module_via, module_rule) \
-                 VALUES ($1, $2, 'kiosk-1', 'IDENTIFIED', 'other', 'chara', 'x', '{at}', '{at}', $3, $4, 41, 'FP', 'C')"
+                 shot_encrypted, captured_at, created_at, module_fv_slot, module_fp_slot, module_fv_score, module_via, module_rule, \
+                 module_fv_employee_id, module_fp_employee_id) \
+                 VALUES ($1, $2, 'kiosk-1', 'IDENTIFIED', 'other', 'chara', 'x', '{at}', '{at}', $3, $4, 41, 'FP', 'C', $2, $5)"
             ),
-            &[&a, &yamada, &fv, &fp],
+            &[&a, &yamada, &fv, &fp, &suzuki],
         )
         .await
         .unwrap();
@@ -2066,6 +2069,11 @@ async fn report_facts_read_recipients_enrollments_and_layer_mismatches() {
     let m = &facts.mismatches[0];
     assert_eq!((m.fv_slot, m.fp_slot, m.fv_score), (12, 34, Some(41)));
     assert_eq!((m.name.as_str(), m.hit.as_str()), ("山田", "other"));
+    // 枠の持ち主: 静脈の層は本人、指紋互換の層は鈴木 (名前は employees から引く)
+    assert_eq!(
+        (&m.fv_owner, &m.fp_owner),
+        (&Owner::Me, &Owner::Other("鈴木".into()))
+    );
     assert_eq!(
         (m.via.as_deref(), m.rule.as_deref()),
         (Some("FP"), Some("C"))

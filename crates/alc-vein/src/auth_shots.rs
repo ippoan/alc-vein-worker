@@ -152,6 +152,10 @@ pub struct NewAuthShot {
     pub module_fp_slot: Option<i32>,
     /// FV が返した ID と違うときの、静脈の層の点数
     pub module_fv_score: Option<i32>,
+    /// 静脈の層が当てた枠の持ち主 (PC の対応表で引いた乗務員)。古い端末・対応表に無い枠は None
+    pub module_fv_employee_id: Option<Uuid>,
+    /// 指紋互換の層が当てた枠の持ち主
+    pub module_fp_employee_id: Option<Uuid>,
     /// 端末へ配る記録の組み方 (`own` か、混ぜる側の NULL)。判定し直しで同じ組み方に戻す
     pub pick: Option<String>,
     pub shot_kind: &'static str,
@@ -345,6 +349,10 @@ struct ModuleBody {
     fp_slot: Option<i32>,
     #[serde(default)]
     fv_score: Option<i32>,
+    #[serde(default)]
+    fv_employee_id: Option<Uuid>,
+    #[serde(default)]
+    fp_employee_id: Option<Uuid>,
 }
 
 #[derive(Deserialize)]
@@ -957,6 +965,8 @@ async fn post_auth_shot(
         module_fv_slot: body.module.fv_slot,
         module_fp_slot: body.module.fp_slot,
         module_fv_score: body.module.fv_score,
+        module_fv_employee_id: body.module.fv_employee_id,
+        module_fp_employee_id: body.module.fp_employee_id,
         shot_kind: shot.0.as_str(),
         shot_encrypted: encrypt_secret(&body.shot, key)
             .map_err(|e| internal_error("vein auth_shot encrypt", e))?,
