@@ -30,7 +30,7 @@ use crate::repo::{
     DeviceRecordRow, DeviceRecordStateRow, PendingModuleItem, RecordTrimItem, RecordTrimRow,
     VeinTemplateRow, VeinTemplatesRepository, FORMAT_MODULE,
 };
-use crate::report::{self, Enrolled, Facts, Mismatch, Other, REPORT_GROUP};
+use crate::report::{self, Enrolled, Facts, Mismatch, Other, Owner, REPORT_GROUP};
 
 impl TxOutput for VeinTemplateRow {}
 impl TxOutput for ApprovalItem {}
@@ -434,6 +434,8 @@ pub async fn insert_auth_shot(
                 (&shot.module_fv_slot, Type::INT4),
                 (&shot.module_fp_slot, Type::INT4),
                 (&shot.module_fv_score, Type::INT4),
+                (&shot.module_fv_employee_id, Type::UUID),
+                (&shot.module_fp_employee_id, Type::UUID),
             ],
         )
         .await?;
@@ -957,6 +959,8 @@ pub async fn report_facts(
             via: r.get(5),
             rule: r.get(6),
             hit: r.get(7),
+            fv_owner: Owner::of(r.get(8), r.get(9), r.get(10)),
+            fp_owner: Owner::of(r.get(8), r.get(11), r.get(12)),
         })
         .collect();
     Ok(Facts {

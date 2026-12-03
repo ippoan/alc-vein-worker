@@ -10,8 +10,10 @@
 //! 1. **前日の登録の見比べ** — 前日に登録・更新された module の記録 (初回の記録 `vein_templates` と端末ごとの記録
 //!    `vein_device_records`。`updated_at` で判断。承認待ちも含む) ごとに、同じテナントの**他の人の承認済みの記録**と
 //!    登録時の見比べ (`near`、[`crate::auth_shots::near_others`]) と同じ方法で比べ、通った人を載せる。
-//! 2. **前日の照合の食い違い** — 前日の認証ログ (`vein_auth_shots`) のうち、静脈の層と指紋互換の層が別の枠を当てた回
-//!    (`module_fv_slot` と `module_fp_slot` が両方 0 でなく違う)。認証ログは一部のテナントにしか無い。
+//! 2. **前日の照合で 2 つの見方が割れた回** — 前日の認証ログ (`vein_auth_shots`) のうち、静脈の層と指紋互換の層が
+//!    別の枠を当てた回 (`module_fv_slot` と `module_fp_slot` が両方 0 でなく違う)。認証ログは一部のテナントにしか無い。
+//!    枠の持ち主は PC が対応表で引いて送った乗務員 (`module_fv_employee_id`・`module_fp_employee_id`) の名前で書き、
+//!    持ち主を送らない古い端末の回だけ枠の番号で書く。
 //!
 //! 定時実行 (wrangler.toml の `[triggers]`。本番だけ [`DAILY_CRON`]) が [`run`] を呼ぶ。テスト送信
 //! (`POST /vein/daily-report-test`。admin だけ) は [`test_send`]: 同じ宛先へ前日の実際の日報を件名に「[テスト] 」を付けて送る。
@@ -88,12 +90,16 @@ pub mod sql {
          WHERE tenant_id = $1 AND created_at >= $2 AND created_at < $3";
 
     /// 前日の認証ログのうち、静脈の層と指紋互換の層が別の枠を当てた回 (古い順)。
-    /// $1 tenant_id / $2 始め / $3 終わり → created_at, name, fv_slot, fp_slot, fv_score, via, rule, module_hit。
+    /// $1 tenant_id / $2 始め / $3 終わり → created_at, name, fv_slot, fp_slot, fv_score, via, rule, module_hit,
+    /// employee_id, 静脈の層の枠の持ち主の id と名前, 指紋互換の層の枠の持ち主の id と名前。
     pub const MISMATCHES: &str =
         "SELECT s.created_at, e.name, s.module_fv_slot, s.module_fp_slot, \
-                s.module_fv_score, s.module_via, s.module_rule, s.module_hit \
+                s.module_fv_score, s.module_via, s.module_rule, s.module_hit, \
+                s.employee_id, s.module_fv_employee_id, fv.name, s.module_fp_employee_id, fp.name \
          FROM vein_auth_shots s \
          JOIN employees e ON e.id = s.employee_id AND e.tenant_id = s.tenant_id \
+         LEFT JOIN employees fv ON fv.id = s.module_fv_employee_id AND fv.tenant_id = s.tenant_id \
+         LEFT JOIN employees fp ON fp.id = s.module_fp_employee_id AND fp.tenant_id = s.tenant_id \
          WHERE s.tenant_id = $1 AND s.created_at >= $2 AND s.created_at < $3 \
            AND s.module_fv_slot IS NOT NULL AND s.module_fv_slot <> 0 \
            AND s.module_fp_slot IS NOT NULL AND s.module_fp_slot <> 0 \
@@ -131,6 +137,41 @@ pub struct Mismatch {
     pub rule: Option<String>,
     /// モジュールの判定での枠の持ち主 (`self` / `other` / `none`)
     pub hit: String,
+    /// 静脈の層が当てた枠の持ち主
+    pub fv_owner: Owner,
+    /// 指紋互換の層が当てた枠の持ち主
+    pub fp_owner: Owner,
+}
+
+/// 層が当てた枠の持ち主
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Owner {
+    /// 持ち主を送らない古い端末・PC の対応表に無い枠 (日報は枠の番号で書く)
+    Unknown,
+    /// 認証した本人
+    Me,
+    /// 他の乗務員 (名前)
+    Other(String),
+}
+
+impl Owner {
+    /// 認証した本人 `me` と、PC が送った持ち主 `id` と、その名前 (employees に無ければ None) から決める
+    pub fn of(me: Uuid, id: Option<Uuid>, name: Option<String>) -> Self {
+        match id {
+            None => Self::Unknown,
+            Some(id) if id == me => Self::Me,
+            Some(_) => Self::Other(name.unwrap_or_else(|| "名簿に無い乗務員".to_owned())),
+        }
+    }
+
+    /// 本文での言い方 (`slot` は持ち主が分からないときに出す枠の番号)
+    fn label(&self, slot: i32) -> String {
+        match self {
+            Self::Unknown => format!("枠 {slot}"),
+            Self::Me => "本人の登録".to_owned(),
+            Self::Other(name) => format!("{}さんの登録", single_line(name)),
+        }
+    }
 }
 
 /// 1 テナントの前日の材料 (DB から 1 transaction で引く)。宛先が 0 なら残りは空
@@ -236,9 +277,18 @@ fn hit_of(e: &Enrolled, v: &Value, others: &[Other]) -> Option<Hit> {
 
 fn hit_label(hit: &str) -> &'static str {
     match hit {
-        "self" => "本人の枠",
-        "other" => "他人の枠",
-        _ => "不一致",
+        "self" => "本人として通過",
+        "other" => "他人の登録に当たり通さず",
+        _ => "誰にも当たらず通さず",
+    }
+}
+
+/// 照合を通した層 (`FV` / `FP`) の言い方
+fn via_label(via: &str) -> String {
+    match via.to_ascii_uppercase().as_str() {
+        "FV" => "静脈の模様".to_owned(),
+        "FP" => "指紋互換".to_owned(),
+        _ => single_line(via),
     }
 }
 
@@ -288,41 +338,59 @@ pub fn compose(day: NaiveDate, facts: &Facts, analysis: &Analysis) -> (String, S
         }
     }
 
-    body.push_str("\n【前日の照合の食い違い】\n");
+    body.push_str("\n【前日の照合で 2 つの見方が割れた回】\n");
     if facts.shots == 0 {
         body.push_str("対象の記録なし (前日の認証ログがありません)\n");
     } else if facts.mismatches.is_empty() {
         body.push_str(&format!(
-            "食い違いはありません (認証ログ {} 件)\n",
+            "割れた回はありません (前日の認証 {} 回)\n",
             facts.shots
         ));
     } else {
+        body.push_str(
+            "指静脈のモジュールは、置いた指を「静脈の模様」と「指紋互換」の 2 通りで登録と見比べ、\
+             それぞれ一番近い登録を選びます。普段は 2 つとも同じ人を選びます。\
+             別々の登録を選んだ回は、その人の指が他の人の登録とも似ている兆しです。\n",
+        );
         body.push_str(&format!(
-            "静脈の層と指紋互換の層が別の枠を当てた回が {} 件ありました (認証ログ {} 件中)。\n",
-            facts.mismatches.len(),
-            facts.shots
+            "前日の認証 {} 回のうち {} 回ありました。\n",
+            facts.shots,
+            facts.mismatches.len()
         ));
         for m in &facts.mismatches {
             let time = m.at.with_timezone(&jst()).format("%H:%M");
             let mut line = format!(
-                "・{time} {}さん: 静脈の層は枠 {}、指紋互換の層は枠 {} (モジュールの判定: {})",
+                "・{time} {}さん ({}): 静脈の模様 → {} / 指紋互換 → {}",
                 single_line(&m.name),
-                m.fv_slot,
-                m.fp_slot,
-                hit_label(&m.hit)
+                hit_label(&m.hit),
+                m.fv_owner.label(m.fv_slot),
+                m.fp_owner.label(m.fp_slot)
             );
+            let mut notes = Vec::new();
             if let Some(score) = m.fv_score {
-                line.push_str(&format!("、静脈の点数 {score}"));
+                notes.push(format!("静脈の模様の点数 {score}"));
             }
             if let (Some(via), Some(rule)) = (&m.via, &m.rule) {
-                line.push_str(&format!(
-                    "、通した層 {}・規則 {}",
-                    single_line(via),
+                notes.push(format!(
+                    "決め手は{} (規則 {})",
+                    via_label(via),
                     single_line(rule)
                 ));
             }
+            if !notes.is_empty() {
+                line.push_str(&format!(" ({})", notes.join("、")));
+            }
             body.push_str(&line);
             body.push('\n');
+        }
+        let unknown = facts
+            .mismatches
+            .iter()
+            .any(|m| m.fv_owner == Owner::Unknown || m.fp_owner == Owner::Unknown);
+        if unknown {
+            body.push_str(
+                "(「枠 N」は持ち主を送らない古い端末の回です。番号はその端末のモジュールの中の登録の番号です)\n",
+            );
         }
     }
     (subject, body)
@@ -547,6 +615,8 @@ mod tests {
             via: None,
             rule: None,
             hit: hit.into(),
+            fv_owner: Owner::Unknown,
+            fp_owner: Owner::Unknown,
         }
     }
 
@@ -595,7 +665,7 @@ mod tests {
             body,
             "指静脈の日報 (11/9)\n警告はありません\n\n\
              【前日の登録の見比べ】\n前日に登録・更新された記録はありません\n\n\
-             【前日の照合の食い違い】\n対象の記録なし (前日の認証ログがありません)\n"
+             【前日の照合で 2 つの見方が割れた回】\n対象の記録なし (前日の認証ログがありません)\n"
         );
     }
 
@@ -615,7 +685,7 @@ mod tests {
             &body,
             "記録 1 件を、他の人の承認済みの記録と見比べました。\n近い人はいません\n"
         ));
-        assert!(has(&body, "食い違いはありません (認証ログ 7 件)"));
+        assert!(has(&body, "割れた回はありません (前日の認証 7 回)"));
     }
 
     #[test]
@@ -713,13 +783,56 @@ mod tests {
         };
         let (_, body) = compose(day(), &facts, &analyze(&facts));
         assert!(has(&body, "警告 3 件"));
+        assert!(has(&body, "一番近い登録を選びます。"));
+        assert!(has(&body, "前日の認証 30 回のうち 3 回ありました。\n"));
+        assert!(has(&body, "・09:12 山田 太郎さん (本人として通過): 静脈の模様 → 枠 12 / 指紋互換 → 枠 34 (静脈の模様の点数 800、決め手は指紋互換 (規則 C))\n"));
         assert!(has(
             &body,
-            "別の枠を当てた回が 3 件ありました (認証ログ 30 件中)"
+            "・09:12 鈴木さん (他人の登録に当たり通さず): 静脈の模様 → 枠 12 / 指紋互換 → 枠 34\n"
         ));
-        assert!(has(&body, "・09:12 山田 太郎さん: 静脈の層は枠 12、指紋互換の層は枠 34 (モジュールの判定: 本人の枠)、静脈の点数 800、通した層 fp・規則 C\n"));
-        assert!(has(&body, "(モジュールの判定: 他人の枠)\n"));
-        assert!(has(&body, "(モジュールの判定: 不一致)\n"));
+        assert!(has(&body, "(誰にも当たらず通さず)"));
+        assert!(has(&body, "(「枠 N」は持ち主を送らない古い端末の回です。"));
+    }
+
+    #[test]
+    fn mismatch_owners_are_named() {
+        let mut m = mismatch("本多 優鷹", "self");
+        m.fv_owner = Owner::Me;
+        m.fp_owner = Owner::Other("森\n明日花".into());
+        m.via = Some("FV".into());
+        m.rule = Some("A".into());
+        let mut odd = mismatch("岡野", "self");
+        odd.fv_owner = Owner::Me;
+        odd.fp_owner = Owner::Me;
+        odd.via = Some("X".into());
+        odd.rule = Some("B".into());
+        let facts = Facts {
+            shots: 28,
+            mismatches: vec![m, odd],
+            ..Default::default()
+        };
+        let (_, body) = compose(day(), &facts, &analyze(&facts));
+        assert!(has(&body, "・09:12 本多 優鷹さん (本人として通過): 静脈の模様 → 本人の登録 / 指紋互換 → 森 明日花さんの登録 (決め手は静脈の模様 (規則 A))\n"));
+        // 知らない層の名前はそのまま
+        assert!(has(&body, "(決め手はX (規則 B))"));
+        // 持ち主が全部分かれば枠の番号の注記は出さない
+        assert!(!has(&body, "「枠 N」"));
+    }
+
+    #[test]
+    fn owner_of_resolves_me_other_and_unknown() {
+        let me = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        assert_eq!(Owner::of(me, None, None), Owner::Unknown);
+        assert_eq!(Owner::of(me, Some(me), Some("本多".into())), Owner::Me);
+        assert_eq!(
+            Owner::of(me, Some(other), Some("森".into())),
+            Owner::Other("森".into())
+        );
+        assert_eq!(
+            Owner::of(me, Some(other), None),
+            Owner::Other("名簿に無い乗務員".into())
+        );
     }
 
     #[test]
