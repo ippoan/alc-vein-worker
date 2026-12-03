@@ -87,6 +87,8 @@ struct FakeRepo {
     trims: Mutex<Vec<RecordTrimRow>>,
     /// 重複の通知の行に残した A の 1 本 ((A, B, 端末), 記録)
     captures: Mutex<Vec<(CaptureKey, String)>>,
+    /// 同意の記録 (乗務員, 文面の版, 端末)。足した順
+    consents: Mutex<Vec<(Uuid, String, Option<String>)>>,
 }
 
 /// 重複の通知の行の鍵 (登録しようとした人, 一致した相手, 端末)
@@ -734,6 +736,32 @@ impl VeinTemplatesRepository for FakeRepo {
             .collect())
     }
 
+    async fn insert_biometric_consent(
+        &self,
+        _tenant_id: Uuid,
+        employee_id: Uuid,
+        consent_version: &str,
+        device_id: Option<&str>,
+    ) -> Result<bool, DbError> {
+        self.check()?;
+        self.check_exclusion("insert_biometric_consent")?;
+        if !self
+            .employees
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(id, _)| *id == employee_id)
+        {
+            return Ok(false);
+        }
+        self.consents.lock().unwrap().push((
+            employee_id,
+            consent_version.to_string(),
+            device_id.map(str::to_owned),
+        ));
+        Ok(true)
+    }
+
     async fn clear_device_exclusion(
         &self,
         _tenant_id: Uuid,
@@ -954,7 +982,7 @@ fn hex(seed: u64) -> String {
 /// 乗務員を作って種 `seed` の指を登録する (承認待ちのまま)。`updated_at` も返す。
 async fn enroll_pending(repo: &Arc<FakeRepo>, name: &str, seed: u64) -> (Uuid, Value) {
     let id = repo.add_employee(name);
-    let body = json!({ "charas": [hex(seed), hex(seed)] });
+    let body = json!({ "consent_version": CONSENT, "charas": [hex(seed), hex(seed)] });
     let (status, v) = call(repo, "PUT", &format!("/vein/templates/{id}"), body).await;
     assert_eq!(status, StatusCode::OK);
     (id, v["updated_at"].clone())
@@ -978,7 +1006,7 @@ async fn enroll(repo: &Arc<FakeRepo>, name: &str, seed: u64) -> Uuid {
 async fn put_enrolls_a_template_that_reads_back() {
     let repo = Arc::new(FakeRepo::default());
     let id = repo.add_employee("山田");
-    let body = json!({ "charas": [hex(1), hex(1)] });
+    let body = json!({ "consent_version": CONSENT, "charas": [hex(1), hex(1)] });
     let (status, v) = call(&repo, "PUT", &format!("/vein/templates/{id}"), body).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(v["employee_id"], id.to_string());
@@ -997,11 +1025,23 @@ async fn put_rejects_unsupported_charas_with_422() {
         ("", "unsupported_chara_format"),
         ("BDBD0", "invalid_chara_hex"),
     ] {
-        let (status, v) = call(&repo, "PUT", &uri, json!({ "charas": [hex(1), chara] })).await;
+        let (status, v) = call(
+            &repo,
+            "PUT",
+            &uri,
+            json!({ "consent_version": CONSENT, "charas": [hex(1), chara] }),
+        )
+        .await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{chara:?}");
         assert_eq!(v["error"], code);
     }
-    let (status, v) = call(&repo, "PUT", &uri, json!({ "charas": [] })).await;
+    let (status, v) = call(
+        &repo,
+        "PUT",
+        &uri,
+        json!({ "consent_version": CONSENT, "charas": [] }),
+    )
+    .await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(v["error"], "invalid_chara_count");
     assert!(repo.rows.lock().unwrap().is_empty());
@@ -1010,13 +1050,15 @@ async fn put_rejects_unsupported_charas_with_422() {
 #[tokio::test]
 async fn put_unknown_employee_is_404_and_db_error_is_500() {
     let repo = Arc::new(FakeRepo::default());
-    let body = json!({ "charas": [hex(1)] });
+    let body = json!({ "consent_version": CONSENT, "charas": [hex(1)] });
     let uri = format!("/vein/templates/{}", Uuid::new_v4());
     let (status, v) = call(&repo, "PUT", &uri, body.clone()).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(v["error"], "employee_not_found");
+    // 同意の記録は社員の居ることを先に確かめるので、upsert の失敗は居る社員で見る
+    let known = format!("/vein/templates/{}", repo.add_employee("山田"));
     repo.fail_upsert.store(true, Ordering::SeqCst);
-    let (status, _) = call(&repo, "PUT", &uri, body.clone()).await;
+    let (status, _) = call(&repo, "PUT", &known, body.clone()).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
     repo.fail.store(true, Ordering::SeqCst);
     let (status, _) = call(&repo, "PUT", &uri, body).await;
@@ -1171,7 +1213,7 @@ fn fill_rows(repo: &FakeRepo, n: usize) {
 #[tokio::test]
 async fn put_new_employee_at_500_is_rejected_but_overwrite_passes() {
     let repo = Arc::new(FakeRepo::default());
-    let body = json!({ "charas": [hex(1)] });
+    let body = json!({ "consent_version": CONSENT, "charas": [hex(1)] });
 
     // 499 人 + 新規 → 500 人目は通る
     fill_rows(&repo, MAX_TEMPLATES - 1);
@@ -1255,7 +1297,7 @@ async fn re_registering_returns_to_pending() {
     let repo = Arc::new(FakeRepo::default());
     let id = enroll(&repo, "山田", 1).await;
     // 承認済みの乗務員の上書きも承認待ちに戻り、照合から外れる
-    let body = json!({ "charas": [hex(2), hex(2)] });
+    let body = json!({ "consent_version": CONSENT, "charas": [hex(2), hex(2)] });
     let (status, v) = call(&repo, "PUT", &format!("/vein/templates/{id}"), body).await;
     assert_eq!(status, StatusCode::OK);
     let (_, found) = call(&repo, "POST", "/vein/identify", json!({ "chara": hex(2) })).await;
@@ -1280,7 +1322,7 @@ async fn approve_conflicts_on_stale_version_or_already_approved() {
     let (id, first) = enroll_pending(&repo, "山田", 1).await;
 
     // 登録し直された後に、古い updated_at で承認しようとすると 409 (別の指を承認しない)
-    let body = json!({ "charas": [hex(2), hex(2)] });
+    let body = json!({ "consent_version": CONSENT, "charas": [hex(2), hex(2)] });
     let (_, v) = call(&repo, "PUT", &format!("/vein/templates/{id}"), body).await;
     assert_eq!(approve(&repo, id, &first).await, StatusCode::CONFLICT);
     assert_eq!(
@@ -1415,7 +1457,13 @@ fn record(n: usize) -> String {
 /// `PUT /vein/templates/{id}/module` を端末の鍵で叩く。
 async fn put_module(repo: &Arc<FakeRepo>, id: Uuid, record: &str) -> (StatusCode, Value) {
     let uri = format!("/vein/templates/{id}/module");
-    call(repo, "PUT", &uri, json!({ "record": record })).await
+    call(
+        repo,
+        "PUT",
+        &uri,
+        json!({ "record": record, "consent_version": CONSENT }),
+    )
+    .await
 }
 
 #[tokio::test]
@@ -1437,7 +1485,7 @@ async fn put_module_stores_the_record_as_is_and_is_pending() {
 /// `X-Device-Id` を付けて `PUT /vein/templates/{id}/module` を叩く。
 async fn put_module_from(repo: &Arc<FakeRepo>, id: Uuid, device: &[u8]) -> (StatusCode, Value) {
     let uri = format!("/vein/templates/{id}/module");
-    let body = json!({ "record": record(4) });
+    let body = json!({ "record": record(4), "consent_version": CONSENT });
     call_full(repo, None, &[("x-device-id", device)], "PUT", &uri, body).await
 }
 
@@ -1471,7 +1519,7 @@ async fn put_module_saves_x_device_id_and_get_returns_it() {
         &repo,
         "PUT",
         &format!("/vein/templates/{other}"),
-        json!({ "charas": [hex(1)] }),
+        json!({ "consent_version": CONSENT, "charas": [hex(1)] }),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -1539,9 +1587,11 @@ async fn put_module_unknown_employee_is_404_and_db_error_is_500() {
     let (status, v) = put_module(&repo, id, &record(8)).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(v["error"], "employee_not_found");
+    // 同意の記録は社員の居ることを先に確かめるので、upsert の失敗は居る社員で見る
+    let known = repo.add_employee("山田");
     repo.fail_upsert.store(true, Ordering::SeqCst);
     assert_eq!(
-        put_module(&repo, id, &record(8)).await.0,
+        put_module(&repo, known, &record(8)).await.0,
         StatusCode::INTERNAL_SERVER_ERROR
     );
     repo.fail.store(true, Ordering::SeqCst);
@@ -1549,6 +1599,90 @@ async fn put_module_unknown_employee_is_404_and_db_error_is_500() {
         put_module(&repo, id, &record(8)).await.0,
         StatusCode::INTERNAL_SERVER_ERROR
     );
+}
+
+/// 登録の要求に載せる同意の文面の版 (テスト用)
+const CONSENT: &str = "2026-12-03";
+
+#[tokio::test]
+async fn registration_without_consent_is_422_and_stores_nothing() {
+    let repo = Arc::new(FakeRepo::default());
+    let id = repo.add_employee("山田");
+    let module = format!("/vein/templates/{id}/module");
+    let chara = format!("/vein/templates/{id}");
+    for consent in [None, Some(""), Some("   ")] {
+        let mut m = json!({ "record": record(8) });
+        let mut c = json!({ "charas": [hex(1)] });
+        if let Some(v) = consent {
+            m["consent_version"] = json!(v);
+            c["consent_version"] = json!(v);
+        }
+        for (uri, body) in [(&module, m), (&chara, c)] {
+            let (status, v) = call(&repo, "PUT", uri, body).await;
+            assert_eq!(
+                status,
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "{uri} {consent:?}"
+            );
+            assert_eq!(v["error"], "consent_required");
+        }
+    }
+    // 長すぎる版も断る (alc-migrations 226 の CHECK と同じ 32 文字まで)
+    let long = "あ".repeat(33);
+    let (status, v) = call(
+        &repo,
+        "PUT",
+        &module,
+        json!({ "record": record(8), "consent_version": long }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(v["error"], "invalid_consent_version");
+    assert!(repo.rows.lock().unwrap().is_empty());
+    assert!(repo.consents.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn each_registration_records_the_consent_with_its_version_and_device() {
+    let repo = Arc::new(FakeRepo::default());
+    let id = repo.add_employee("山田");
+    let max = "あ".repeat(32);
+    let (status, _) = call_full(
+        &repo,
+        None,
+        &[("x-device-id", b"kiosk-1")],
+        "PUT",
+        &format!("/vein/templates/{id}/module"),
+        json!({ "record": record(8), "consent_version": format!(" {max} ") }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let body = json!({ "consent_version": CONSENT, "charas": [hex(1)] });
+    let (status, _) = call(&repo, "PUT", &format!("/vein/templates/{id}"), body).await;
+    assert_eq!(status, StatusCode::OK);
+    // 登録のたびに 1 行 (前後の空白は落とす)。端末の鍵でない要求は端末なし
+    assert_eq!(
+        *repo.consents.lock().unwrap(),
+        vec![
+            (id, max, Some("kiosk-1".to_string())),
+            (id, CONSENT.to_string(), None),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn consent_db_error_is_500_and_does_not_register() {
+    let repo = Arc::new(FakeRepo::default());
+    let id = repo.add_employee("山田");
+    repo.fail_exclusion_methods
+        .lock()
+        .unwrap()
+        .push("insert_biometric_consent");
+    assert_eq!(
+        put_module(&repo, id, &record(8)).await.0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert!(repo.rows.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -1602,7 +1736,7 @@ async fn module_rows_stay_out_of_identify_and_the_chara_list() {
     assert_eq!(repo.learned_calls.lock().unwrap().len(), 1);
 
     // chara で登録し直すと chara に戻り、module の一覧から外れる
-    let body = json!({ "charas": [hex(2), hex(2)] });
+    let body = json!({ "consent_version": CONSENT, "charas": [hex(2), hex(2)] });
     assert_eq!(
         call(&repo, "PUT", &format!("/vein/templates/{id}"), body)
             .await
@@ -3274,7 +3408,7 @@ async fn register_from(
         &[("x-device-id", device)],
         "PUT",
         &uri,
-        json!({ "record": record }),
+        json!({ "record": record, "consent_version": CONSENT }),
     )
     .await
 }
@@ -3446,7 +3580,7 @@ async fn put_module_on_device(repo: &Arc<FakeRepo>, id: Uuid, record: &str) -> (
         &[KIOSK],
         "PUT",
         &uri,
-        json!({ "record": record }),
+        json!({ "record": record, "consent_version": CONSENT }),
     )
     .await
 }

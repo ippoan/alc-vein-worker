@@ -1,7 +1,9 @@
 //! 指静脈テンプレートの口 (Refs ippoan/vein-match#20)。
 //!
-//! - `PUT /vein/templates/{employee_id}` `{"charas": [hex, ...]}` → 登録し直す (キオスクからも)
-//! - `PUT /vein/templates/{employee_id}/module` `{"record": base64}` → 端末のモジュールの記録全体を預かる
+//! - `PUT /vein/templates/{employee_id}` `{"charas": [hex, ...], "consent_version"}` → 登録し直す (キオスクからも)
+//! - `PUT /vein/templates/{employee_id}/module` `{"record": base64, "consent_version"}` → 端末のモジュールの記録全体を預かる
+//!   (この 2 つは登録のたびに、生体認証符号・体温・血圧の取扱いへの同意を `biometric_consents` に 1 行残す。
+//!   `consent_version` (画面が出した同意の文面の版) が無ければ 422 `consent_required` で登録しない)
 //! - `PUT /vein/templates/{employee_id}/module/devices` `{"record": base64}` → その端末で撮った記録を端末ごとに足す
 //!   (`X-Device-Id` 必須。承認済みの module の行が在る乗務員だけ。承認は要らない。Refs ippoan/alc-app#558)
 //! - `GET /vein/module-templates` → 承認済みのモジュールの記録の一覧 (端末が書き戻して、モジュール自身に照合させる)。
@@ -134,11 +136,54 @@ pub fn tenant_router() -> Router<VeinState> {
 #[derive(Deserialize)]
 struct UpsertBody {
     charas: Vec<String>,
+    /// 画面が出した同意の文面の版 ([`record_consent`])
+    #[serde(default)]
+    consent_version: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct ModuleRecordBody {
     record: String,
+    /// 画面が出した同意の文面の版 ([`record_consent`])
+    #[serde(default)]
+    consent_version: Option<String>,
+}
+
+/// 同意の文面の版の長さの上限 (文字数。alc-migrations 226 の CHECK と同じ)。
+const MAX_CONSENT_VERSION_LEN: usize = 32;
+
+/// 登録の前に、生体認証符号・体温・血圧の取扱いへの同意を 1 行残す (点呼の告示が求める事前の同意。登録のたびに)。
+/// 版が無い・空なら 422 `consent_required`、長すぎれば 422 `invalid_consent_version`、生きている社員が居なければ 404。
+async fn record_consent(
+    state: &VeinState,
+    tenant_id: Uuid,
+    employee_id: Uuid,
+    consent_version: Option<&str>,
+    device_id: Option<&str>,
+) -> Result<(), ApiError> {
+    let version = consent_version
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| {
+            unprocessable(
+                "consent_required",
+                "登録の前に、同意の画面で同意してください",
+            )
+        })?;
+    if version.chars().count() > MAX_CONSENT_VERSION_LEN {
+        let message = format!("同意の版は {MAX_CONSENT_VERSION_LEN} 文字までで送ってください");
+        return Err(unprocessable("invalid_consent_version", &message));
+    }
+    let found = state
+        .templates
+        .insert_biometric_consent(tenant_id, employee_id, version, device_id)
+        .await
+        .map_err(|e| internal_error("vein insert_biometric_consent", e))?;
+    if found {
+        Ok(())
+    } else {
+        Err(not_found("employee_not_found"))
+    }
 }
 
 #[derive(Deserialize)]
@@ -195,6 +240,7 @@ async fn upsert_template(
     State(state): State<VeinState>,
     Extension(TenantId(tenant_id)): Extension<TenantId>,
     Path(employee_id): Path<Uuid>,
+    headers: HeaderMap,
     Json(body): Json<UpsertBody>,
 ) -> Result<Json<Value>, ApiError> {
     let charas = body
@@ -219,6 +265,15 @@ async fn upsert_template(
         let message = format!("登録が上限の {MAX_TEMPLATES} 人に達しています");
         unprocessable("too_many_templates", &message)
     })?;
+    let device_id = registered_device_id(&headers)?;
+    record_consent(
+        &state,
+        tenant_id,
+        employee_id,
+        body.consent_version.as_deref(),
+        device_id.as_deref(),
+    )
+    .await?;
     let updated_at = state
         .templates
         .upsert(tenant_id, employee_id, &template, FORMAT_CHARA, None)
@@ -315,6 +370,14 @@ async fn upsert_module_record(
 ) -> Result<Json<Value>, ApiError> {
     let device_id = registered_device_id(&headers)?;
     validate_module_record(&body.record)?;
+    record_consent(
+        &state,
+        tenant_id,
+        employee_id,
+        body.consent_version.as_deref(),
+        device_id.as_deref(),
+    )
+    .await?;
     if let Some(device_id) = device_id.as_deref() {
         if let Some(outcome) =
             register_on_device(&state, tenant_id, employee_id, device_id, &body.record).await?

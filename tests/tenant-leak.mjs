@@ -111,7 +111,7 @@ for (let i = 0; i < Math.max(TENANTS.A.n, TENANTS.B.n); i++) {
     if (i >= t.n) continue;
     const c = hex(chara(t.seedBase + i + 1));
     enroll.push(async () => {
-      const r = await call("PUT", `/vein/templates/${t.employees[i]}`, t.id, { charas: [c, c] });
+      const r = await call("PUT", `/vein/templates/${t.employees[i]}`, t.id, { charas: [c, c], consent_version: "test" });
       count(`enroll ${name}`, r.status === 200 && r.json?.employee_id === t.employees[i], r);
     });
   }
