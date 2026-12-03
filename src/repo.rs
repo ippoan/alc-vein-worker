@@ -347,6 +347,22 @@ impl VeinTemplatesRepository for WorkerVeinTemplatesRepository {
             .await
     }
 
+    async fn insert_biometric_consent(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+        consent_version: &str,
+        device_id: Option<&str>,
+    ) -> Result<bool, DbError> {
+        self.timed(self.inner.insert_biometric_consent(
+            tenant_id,
+            employee_id,
+            consent_version,
+            device_id,
+        ))
+        .await
+    }
+
     async fn clear_device_exclusion(
         &self,
         tenant_id: Uuid,

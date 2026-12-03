@@ -111,7 +111,7 @@ for (let i = 0; i < Math.max(TENANTS.A.n, TENANTS.B.n); i++) {
     if (i >= t.n) continue;
     const c = hex(chara(t.seedBase + i + 1));
     enroll.push(async () => {
-      const r = await call("PUT", `/vein/templates/${t.employees[i]}`, t.id, { charas: [c, c] });
+      const r = await call("PUT", `/vein/templates/${t.employees[i]}`, t.id, { charas: [c, c], consent_version: "test" });
       count(`enroll ${name}`, r.status === 200 && r.json?.employee_id === t.employees[i], r);
     });
   }
@@ -175,7 +175,7 @@ for (const [name, t, other] of [
 ]) {
   const c = hex(chara(1));
   cross.push(async () => {
-    const r = await call("PUT", `/vein/templates/${other.employees[0]}`, t.id, { charas: [c] });
+    const r = await call("PUT", `/vein/templates/${other.employees[0]}`, t.id, { charas: [c], consent_version: "test" });
     count(`cross-tenant PUT ${name}→other (404)`, r.status === 404, r);
   });
   cross.push(async () => {

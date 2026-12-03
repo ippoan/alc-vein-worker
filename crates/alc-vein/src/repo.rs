@@ -471,6 +471,14 @@ pub mod sql {
     WHERE x.tenant_id = $1 AND x.device_id = $2 AND e.deleted_at IS NULL
     ORDER BY x.excluded_at, x.id"#;
 
+    /// 生体認証符号・体温・血圧の取扱いへの同意を 1 行足す (登録のたびに。生きている社員だけ。居なければ 0 行)。
+    /// $1 tenant_id / $2 employee_id / $3 consent_version / $4 device_id (端末の鍵でなければ NULL) → id。表は alc-migrations 226
+    pub const INSERT_BIOMETRIC_CONSENT: &str = r#"INSERT INTO biometric_consents
+        (tenant_id, employee_id, consent_version, device_id)
+    SELECT e.tenant_id, e.id, $3, $4 FROM employees e
+    WHERE e.tenant_id = $1 AND e.id = $2 AND e.deleted_at IS NULL
+    RETURNING id"#;
+
     /// その端末で登録し直した乗務員の印を消す。$1 tenant_id / $2 employee_id / $3 device_id。
     pub const CLEAR_DEVICE_EXCLUSION: &str =
         "DELETE FROM vein_device_exclusions WHERE tenant_id = $1 AND employee_id = $2 AND device_id = $3";
@@ -749,6 +757,15 @@ pub trait VeinTemplatesRepository: Send + Sync {
         tenant_id: Uuid,
         device_id: &str,
     ) -> Result<Vec<Uuid>, DbError>;
+
+    /// 同意の記録を 1 行足す。`Ok(false)` = 生きている社員が居ない (404 に写す)。
+    async fn insert_biometric_consent(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+        consent_version: &str,
+        device_id: Option<&str>,
+    ) -> Result<bool, DbError>;
 
     /// その端末で登録し直した乗務員の印を消す (無ければ何もしない)。
     async fn clear_device_exclusion(

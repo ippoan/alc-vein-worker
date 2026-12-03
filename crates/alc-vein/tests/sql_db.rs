@@ -52,6 +52,23 @@ fn hex(seed: u64) -> String {
     synth::hex(&synth::chara(seed))
 }
 
+/// 登録の口 (`PUT /vein/templates/{id}` と `…/module`) へ送る本文に、同意の文面の版が無ければ足す
+/// (登録は同意が要る。`consent_version: null` を明示した本文はそのまま送る)。
+fn with_consent(method: &str, uri: &str, body: Value) -> Value {
+    let path = uri.split('?').next().unwrap_or(uri);
+    let rest = path.strip_prefix("/vein/templates/").unwrap_or("");
+    let registers = method == "PUT"
+        && !rest.is_empty()
+        && (!rest.contains('/') || (rest.ends_with("/module") && rest.matches('/').count() == 1));
+    match body {
+        Value::Object(mut m) if registers && !m.contains_key("consent_version") => {
+            m.insert("consent_version".into(), json!("sql-test"));
+            Value::Object(m)
+        }
+        other => other,
+    }
+}
+
 /// 口 (`routes::tenant_router`) を `tenant_id` で叩く (端末の鍵 = `AuthUser` 無し)。
 async fn send(
     repo: &Arc<PgVeinTemplates>,
@@ -84,7 +101,7 @@ async fn send_with_device(
         .uri(uri)
         .header("content-type", "application/json")
         .header("x-device-id", device)
-        .body(Body::from(body.to_string()))
+        .body(Body::from(with_consent("PUT", uri, body).to_string()))
         .unwrap();
     let res = app.oneshot(req).await.unwrap();
     let status = res.status();
@@ -128,7 +145,9 @@ async fn send_as(
         .method(method)
         .uri(uri)
         .header("content-type", "application/json")
-        .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
+        .body(body.map_or_else(Body::empty, |b| {
+            Body::from(with_consent(method, uri, b).to_string())
+        }))
         .unwrap();
     let res = app.oneshot(req).await.unwrap();
     let status = res.status();
@@ -710,7 +729,9 @@ async fn send_from(
         .uri(uri)
         .header("content-type", "application/json")
         .header("x-device-id", device)
-        .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
+        .body(body.map_or_else(Body::empty, |b| {
+            Body::from(with_consent(method, uri, b).to_string())
+        }))
         .unwrap();
     let res = app.oneshot(req).await.unwrap();
     let status = res.status();
@@ -2103,6 +2124,84 @@ async fn report_facts_read_recipients_enrollments_and_layer_mismatches() {
     assert!(facts.enrolled.is_empty() && facts.others.is_empty() && facts.mismatches.is_empty());
     assert_eq!(facts.shots, 0);
     repo.close().await;
+}
+
+/// 同意の記録 (`biometric_consents`、alc-migrations 226): 生きている社員にだけ 1 行足し、テナントを越えない。
+/// 登録の口は版の無い要求を 422 で断って何も残さず、版のある登録のたびに 1 行増える。
+#[tokio::test(flavor = "multi_thread")]
+async fn biometric_consents_are_recorded_per_registration() {
+    let db = Embedded::start().await;
+    let mut prep = db.client(APP_ROLE).await;
+    let t = tenant(&mut prep.inner, "Consent A").await;
+    let other = tenant(&mut prep.inner, "Consent B").await;
+    let yamada = employee(&mut prep.inner, t, "山田").await;
+    let gone = employee(&mut prep.inner, t, "退職").await;
+    soft_delete_employee(&mut prep.inner, t, gone).await;
+    let stranger = employee(&mut prep.inner, other, "別テナント").await;
+    prep.close().await;
+
+    let repo = db.repo(APP_ROLE).await;
+    let r = &repo.inner;
+    // 社員でない (削除済み・別のテナント) には残さない
+    for (tenant_id, who) in [(t, gone), (t, stranger), (other, yamada)] {
+        assert!(!r
+            .insert_biometric_consent(tenant_id, who, "v1", None)
+            .await
+            .unwrap());
+    }
+    assert!(r
+        .insert_biometric_consent(t, yamada, "v1", Some("kiosk-1"))
+        .await
+        .unwrap());
+    // 登録の書き込みも、生きている社員が居なければ何もしない (口は先に同意の記録で 404 を返すので、ここで直接確かめる)
+    for who in [gone, stranger] {
+        assert!(r
+            .upsert(t, who, "AAECAw==", FORMAT_MODULE, None)
+            .await
+            .unwrap()
+            .is_none());
+    }
+    // 版の無い登録は断る (記録も登録も残らない)
+    let uri = format!("/vein/templates/{yamada}/module");
+    let body = json!({ "record": "AAECAw==", "consent_version": null });
+    let (status, v) = send_with_device(r, t, "kiosk-2", &uri, body).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
+    assert_eq!(v["error"], "consent_required");
+    // 版のある登録は 1 行足す
+    let body = json!({ "record": "AAECAw==", "consent_version": "v2" });
+    let (status, v) = send_with_device(r, t, "kiosk-2", &uri, body).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    repo.close().await;
+
+    let su = db.superuser().await;
+    let rows: Vec<(String, Option<String>)> = su
+        .inner
+        .query(
+            "SELECT consent_version, device_id FROM alc_api.biometric_consents \
+             WHERE tenant_id = $1 AND employee_id = $2 ORDER BY agreed_at, consent_version",
+            &[&t, &yamada],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert_eq!(
+        rows,
+        vec![
+            ("v1".to_string(), Some("kiosk-1".to_string())),
+            ("v2".to_string(), Some("kiosk-2".to_string())),
+        ]
+    );
+    let total: i64 = su
+        .inner
+        .query_one("SELECT count(*) FROM alc_api.biometric_consents", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(total, 2);
+    su.close().await;
+    db.shutdown();
 }
 
 /// 重複の通知の印 (`vein_enroll_collision_notices`) と、端末ごとに一時的に外す印 (`vein_device_exclusions`、

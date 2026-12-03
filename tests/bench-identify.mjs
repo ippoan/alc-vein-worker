@@ -44,7 +44,7 @@ await Promise.all(
     while (next <= ENROLL) {
       const g = next++;
       const c = hex(chara(SEED_BASE + g));
-      const r = await call("PUT", `/vein/templates/${employeeId(g)}`, { charas: [c, c] });
+      const r = await call("PUT", `/vein/templates/${employeeId(g)}`, { charas: [c, c], consent_version: "test" });
       if (r.status !== 200) throw new Error(`enroll ${g}: ${r.status} ${JSON.stringify(r.json)}`);
     }
   }),

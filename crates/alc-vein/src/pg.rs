@@ -745,6 +745,28 @@ pub async fn excluded_on_device(
     Ok(rows.iter().map(|r| r.get(0)).collect())
 }
 
+/// [`sql::INSERT_BIOMETRIC_CONSENT`]。`Ok(false)` = 生きている社員が居ない。
+pub async fn insert_biometric_consent(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    employee_id: Uuid,
+    consent_version: &str,
+    device_id: Option<&str>,
+) -> Result<bool, tokio_postgres::Error> {
+    let row = tx
+        .query_typed_opt(
+            sql::INSERT_BIOMETRIC_CONSENT,
+            &[
+                (&tenant_id, Type::UUID),
+                (&employee_id, Type::UUID),
+                (&consent_version, Type::TEXT),
+                (&device_id, Type::TEXT),
+            ],
+        )
+        .await?;
+    Ok(row.is_some())
+}
+
 /// [`sql::CLEAR_DEVICE_EXCLUSION`]。
 pub async fn clear_device_exclusion(
     tx: &TenantTx<'_>,
@@ -1417,6 +1439,33 @@ impl VeinTemplatesRepository for PgVeinTemplates {
         client
             .tenant_tx(tenant_id, move |tx| {
                 Box::pin(async move { excluded_on_device(tx, tenant_id, &device_id).await })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn insert_biometric_consent(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+        consent_version: &str,
+        device_id: Option<&str>,
+    ) -> Result<bool, DbError> {
+        let consent_version = consent_version.to_owned();
+        let device_id = device_id.map(str::to_owned);
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move {
+                    insert_biometric_consent(
+                        tx,
+                        tenant_id,
+                        employee_id,
+                        &consent_version,
+                        device_id.as_deref(),
+                    )
+                    .await
+                })
             })
             .await
             .map_err(db_err)
