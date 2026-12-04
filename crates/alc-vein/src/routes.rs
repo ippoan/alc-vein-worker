@@ -26,6 +26,9 @@
 //!   Refs ippoan/alc-app#745)
 //! - `GET /vein/consents?employee_id=&limit=` → 同意の記録の一覧 (管理者だけ。新しい順、既定 200 件・最大 1000 件。
 //!   社員番号・氏名・文面の版・日時・端末。削除済みの社員の行も返す)
+//! - `GET /vein/consent-exclusions` / `PUT /vein/consent-exclusions/{employee_id}` /
+//!   `DELETE /vein/consent-exclusions/{employee_id}` → 画面の「同意がまだの人」から外した社員の一覧・外す・戻す
+//!   (管理者だけ。全管理者で共有。Refs ippoan/alc-app#785)
 //! - `POST /vein/device-exclusions` `{"employee_id", "device_id", "reason"?}` / `GET /vein/device-exclusions` /
 //!   `DELETE /vein/device-exclusions/{id}` → 乗務員を端末ごとに一時的に外す印の作成・一覧・取り消し (管理者だけ)。
 //!   外した乗務員はその端末へ記録を配らない (`GET /vein/module-templates`)。その端末で登録し直すと印は消える
@@ -119,6 +122,11 @@ pub fn tenant_router() -> Router<VeinState> {
         .route("/vein/devices/approval-check", get(approval_check))
         .route("/vein/enroll-collisions", post(notify_enroll_collision))
         .route("/vein/consents", get(list_biometric_consents))
+        .route("/vein/consent-exclusions", get(list_consent_exclusions))
+        .route(
+            "/vein/consent-exclusions/{employee_id}",
+            put(exclude_from_consent).delete(unexclude_from_consent),
+        )
         .route(
             "/vein/device-exclusions",
             get(list_device_exclusions).post(create_device_exclusion),
@@ -181,6 +189,62 @@ async fn list_biometric_consents(
         .await
         .map_err(|e| internal_error("vein list_biometric_consents", e))?;
     Ok(Json(json!({ "consents": consents })))
+}
+
+/// 「同意がまだの人」から外した社員の一覧 (管理者だけ。新しい順)。200 `{"exclusions": [{"employee_id", "excluded_at"}]}`
+async fn list_consent_exclusions(
+    State(state): State<VeinState>,
+    Extension(TenantId(tenant_id)): Extension<TenantId>,
+    user: Option<Extension<AuthUser>>,
+) -> Result<Json<Value>, ApiError> {
+    require_admin(user)?;
+    let exclusions = state
+        .templates
+        .list_consent_exclusions(tenant_id)
+        .await
+        .map_err(|e| internal_error("vein list_consent_exclusions", e))?;
+    Ok(Json(json!({ "exclusions": exclusions })))
+}
+
+/// 社員を「同意がまだの人」から外す (管理者だけ。既に外していれば何もしない)。204、
+/// 生きている社員でなければ 404 `employee_not_found`
+async fn exclude_from_consent(
+    State(state): State<VeinState>,
+    Extension(TenantId(tenant_id)): Extension<TenantId>,
+    user: Option<Extension<AuthUser>>,
+    Path(employee_id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    let excluded_by = require_admin(user)?;
+    let found = state
+        .templates
+        .insert_consent_exclusion(tenant_id, employee_id, excluded_by)
+        .await
+        .map_err(|e| internal_error("vein insert_consent_exclusion", e))?;
+    if found {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(not_found("employee_not_found"))
+    }
+}
+
+/// 外した社員を戻す (管理者だけ)。204、外していなければ 404 `consent_exclusion_not_found`
+async fn unexclude_from_consent(
+    State(state): State<VeinState>,
+    Extension(TenantId(tenant_id)): Extension<TenantId>,
+    user: Option<Extension<AuthUser>>,
+    Path(employee_id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    require_admin(user)?;
+    let deleted = state
+        .templates
+        .delete_consent_exclusion(tenant_id, employee_id)
+        .await
+        .map_err(|e| internal_error("vein delete_consent_exclusion", e))?;
+    if deleted {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(not_found("consent_exclusion_not_found"))
+    }
 }
 
 /// 同意の文面の版の長さの上限 (文字数。alc-migrations 226 の CHECK と同じ)。

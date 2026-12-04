@@ -183,6 +183,16 @@ for (const [name, t, other] of [
     count(`cross-tenant DELETE ${name}→other (404)`, r.status === 404, r);
   });
 }
+// 「同意がまだの人」から外す印も他テナントの乗務員には付かず (404)、戻せない (404)
+for (const [name, t, other] of [
+  ["A", TENANTS.A, TENANTS.B],
+  ["B", TENANTS.B, TENANTS.A],
+]) {
+  cross.push(async () => {
+    const r = await call("PUT", `/vein/consent-exclusions/${other.employees[0]}`, t.id, undefined, ADMIN);
+    count(`cross-tenant consent-exclusion PUT ${name}→other (404)`, r.status === 404, r);
+  });
+}
 // tenant ヘッダーが無い・壊れている → 401 (alc-core-wasm の require_tenant_header)
 for (const [label, tenant] of [["missing", undefined], ["invalid", "not-a-uuid"]]) {
   cross.push(async () => {
@@ -222,6 +232,26 @@ if (ACCESS_ID) {
   }
 }
 await pool(cross, CONCURRENCY);
+
+// 2b. 「同意がまだの人」から外す印: 自テナントの乗務員を外すと自テナントの一覧にだけ出て、戻すと消える
+for (const [name, t, other] of [
+  ["A", TENANTS.A, TENANTS.B],
+  ["B", TENANTS.B, TENANTS.A],
+]) {
+  const put = await call("PUT", `/vein/consent-exclusions/${t.employees[0]}`, t.id, undefined, ADMIN);
+  count(`consent-exclusion PUT ${name} (204)`, put.status === 204, put);
+  const mine = await call("GET", "/vein/consent-exclusions", t.id, undefined, ADMIN);
+  const ids = (mine.json?.exclusions ?? []).map((x) => x.employee_id);
+  count(
+    `consent-exclusion list ${name} (own only)`,
+    mine.status === 200 && ids.includes(t.employees[0]) && ids.every((id) => t.expected.has(id)),
+    mine,
+  );
+  const theirs = await call("DELETE", `/vein/consent-exclusions/${t.employees[0]}`, other.id, undefined, ADMIN);
+  count(`cross-tenant consent-exclusion DELETE ${name}→other (404)`, theirs.status === 404, theirs);
+  const del = await call("DELETE", `/vein/consent-exclusions/${t.employees[0]}`, t.id, undefined, ADMIN);
+  count(`consent-exclusion DELETE ${name} (204)`, del.status === 204, del);
+}
 
 // 3. 一覧を A / B 交互に大量に並列で
 const list = [];

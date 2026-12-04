@@ -2238,6 +2238,72 @@ async fn biometric_consents_are_recorded_per_registration() {
     db.shutdown();
 }
 
+/// 「同意がまだの人」から外した社員 (`biometric_consent_exclusions`、alc-migrations 228。Refs ippoan/alc-app#785):
+/// 生きている社員にだけ付き、2 回目は何もしない (外した管理者・時刻は最初のまま)、戻せる、テナントを越えない。
+#[tokio::test(flavor = "multi_thread")]
+async fn biometric_consent_exclusions_add_list_and_restore() {
+    let db = Embedded::start().await;
+    let mut prep = db.client(APP_ROLE).await;
+    let t = tenant(&mut prep.inner, "Exclude A").await;
+    let other = tenant(&mut prep.inner, "Exclude B").await;
+    let yamada = employee(&mut prep.inner, t, "山田").await;
+    let suzuki = employee(&mut prep.inner, t, "鈴木").await;
+    let gone = employee(&mut prep.inner, t, "退職").await;
+    soft_delete_employee(&mut prep.inner, t, gone).await;
+    let stranger = employee(&mut prep.inner, other, "別テナント").await;
+    prep.close().await;
+
+    let admin1 = Uuid::from_u128(0xA1);
+    let admin2 = Uuid::from_u128(0xA2);
+    let repo = db.repo(APP_ROLE).await;
+    let r = &repo.inner;
+    // 社員でない (削除済み・別のテナント) は外せない
+    for (tenant_id, who) in [(t, gone), (t, stranger), (other, yamada)] {
+        assert!(!r
+            .insert_consent_exclusion(tenant_id, who, admin1)
+            .await
+            .unwrap());
+    }
+    assert!(r.insert_consent_exclusion(t, yamada, admin1).await.unwrap());
+    assert!(r.insert_consent_exclusion(t, suzuki, admin1).await.unwrap());
+    // 2 回目は何もしない (行は増えない・外した管理者は最初のまま)
+    assert!(r.insert_consent_exclusion(t, yamada, admin2).await.unwrap());
+    let list = r.list_consent_exclusions(t).await.unwrap();
+    let mut ids: Vec<Uuid> = list.iter().map(|x| x.employee_id).collect();
+    ids.sort();
+    let mut want = vec![yamada, suzuki];
+    want.sort();
+    assert_eq!(ids, want);
+    assert!(list[0].excluded_at >= list[1].excluded_at);
+    assert!(r.list_consent_exclusions(other).await.unwrap().is_empty());
+    // 戻す (別テナントからは戻せない・2 回目は false)
+    assert!(!r.delete_consent_exclusion(other, suzuki).await.unwrap());
+    assert!(r.delete_consent_exclusion(t, suzuki).await.unwrap());
+    assert!(!r.delete_consent_exclusion(t, suzuki).await.unwrap());
+    let list = r.list_consent_exclusions(t).await.unwrap();
+    assert_eq!(
+        list.iter().map(|x| x.employee_id).collect::<Vec<_>>(),
+        vec![yamada]
+    );
+    repo.close().await;
+
+    let su = db.superuser().await;
+    let rows: Vec<(Uuid, Option<Uuid>)> = su
+        .inner
+        .query(
+            "SELECT employee_id, excluded_by FROM alc_api.biometric_consent_exclusions ORDER BY employee_id",
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert_eq!(rows, vec![(yamada, Some(admin1))]);
+    su.close().await;
+    db.shutdown();
+}
+
 /// 重複の通知の印 (`vein_enroll_collision_notices`) と、端末ごとに一時的に外す印 (`vein_device_exclusions`、
 /// alc-migrations 223。Refs ippoan/alc-app#745): 通知は 2 人が生きている社員で宛先があるときだけ印を付け、同じ組と端末は
 /// 24 時間に 1 回。外す印は生きている社員にだけ付き、同じ (乗務員, 端末) は上書き、テナントを越えない。
