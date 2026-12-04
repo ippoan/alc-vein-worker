@@ -4143,6 +4143,197 @@ async fn report_test_send_is_admin_only_and_marks_the_subject() {
     );
 }
 
+// --- 開発者の日報の口 (GET /vein/daily-report・POST /vein/daily-report/send。Refs ippoan/alc-vein-worker#51) ---
+
+/// 開発者のヘッダだけで叩く (AuthUser は付けない)。
+async fn as_dev_only(
+    repo: &Arc<FakeRepo>,
+    method: &str,
+    uri: &str,
+    body: Value,
+) -> (StatusCode, Value) {
+    call_full(repo, None, &[DEV], method, uri, body).await
+}
+
+/// 日本時間の今日の日付 (YYYY-MM-DD)。日報の口が受ける日付はこれより前だけ
+fn japan_today() -> chrono::NaiveDate {
+    (Utc::now() + chrono::Duration::hours(9)).date_naive()
+}
+
+/// 宛先 `emails` と、`name` さんの照合で 2 つの見方が割れた回 1 件を材料にする (本文に名前が出る)。
+fn report_facts_with(repo: &FakeRepo, emails: &[&str], name: &str) {
+    let mut facts = facts_for(emails);
+    facts.shots = 1;
+    facts.mismatches.push(report::Mismatch {
+        at: now(),
+        name: name.to_owned(),
+        fv_slot: 1,
+        fp_slot: 2,
+        fv_score: None,
+        via: None,
+        rule: None,
+        hit: "self".to_owned(),
+        fv_owner: report::Owner::Unknown,
+        fp_owner: report::Owner::Unknown,
+    });
+    repo.report_facts.lock().unwrap().push((Uuid::nil(), facts));
+}
+
+#[tokio::test]
+async fn daily_report_routes_are_developer_only() {
+    let repo = Arc::new(FakeRepo::default());
+    let mailer = Arc::new(FakeMailer::default());
+    let shared: SharedMailer = mailer.clone();
+    *repo.mailer.lock().unwrap() = Some(shared);
+    report_facts_with(&repo, &["a@example.com"], "山田 太郎");
+    for (method, uri) in [
+        ("GET", "/vein/daily-report"),
+        ("POST", "/vein/daily-report/send"),
+    ] {
+        // 管理者でも開発者のヘッダが無ければ 403
+        let (status, v) = call_as(&repo, Some("admin"), method, uri, json!({})).await;
+        assert_eq!(
+            (status, &v["error"]),
+            (StatusCode::FORBIDDEN, &json!("developer_only"))
+        );
+        let not_one: (&str, &[u8]) = ("x-user-developer", b"0");
+        let (status, _) = call_full(&repo, None, &[not_one], method, uri, json!({})).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    assert!(mailer.sent.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn daily_report_preview_returns_the_mail_without_sending() {
+    let repo = Arc::new(FakeRepo::default());
+    let mailer = Arc::new(FakeMailer::default());
+    let shared: SharedMailer = mailer.clone();
+    *repo.mailer.lock().unwrap() = Some(shared);
+    // 宛先が 0 でも 200 (recipients: 0)
+    let (status, v) = as_dev_only(&repo, "GET", "/vein/daily-report", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["recipients"], 0);
+
+    report_facts_with(&repo, &["a@example.com", "b@example.com"], "山田 太郎");
+    // day を省くと前日
+    let yesterday = japan_today() - chrono::Duration::days(1);
+    let (status, v) = as_dev_only(&repo, "GET", "/vein/daily-report", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["day"], yesterday.to_string());
+    assert_eq!(v["recipients"], 2);
+    let subject = v["subject"].as_str().unwrap();
+    assert!(
+        subject.starts_with("指静脈の日報 (") && !subject.contains("[テスト]"),
+        "{subject}"
+    );
+    assert!(v["body"].as_str().unwrap().contains("山田 太郎"), "{v}");
+    // アドレスは返さない
+    assert!(!v.to_string().contains("example.com"), "{v}");
+    // day を指定するとその日
+    let (status, v) = as_dev_only(
+        &repo,
+        "GET",
+        "/vein/daily-report?day=2026-11-09",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["day"], "2026-11-09");
+    assert_eq!(v["subject"], "指静脈の日報 (11/9)");
+    // 不正な day・今日以降は 400
+    let today = japan_today().to_string();
+    for day in ["2026-11-31", "yesterday", today.as_str()] {
+        let uri = format!("/vein/daily-report?day={day}");
+        let (status, v) = as_dev_only(&repo, "GET", &uri, Value::Null).await;
+        assert_eq!(
+            (status, &v["error"]),
+            (StatusCode::BAD_REQUEST, &json!("bad_day"))
+        );
+    }
+    // 送らない
+    assert!(mailer.sent.lock().unwrap().is_empty());
+    // 引きの失敗 500
+    repo.fail_report.lock().unwrap().push("facts");
+    let (status, _) = as_dev_only(&repo, "GET", "/vein/daily-report", Value::Null).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+#[tokio::test]
+async fn daily_report_send_marks_the_subject_and_counts() {
+    let repo = Arc::new(FakeRepo::default());
+    let uri = "/vein/daily-report/send";
+    // 送り手が無い 503
+    let (status, v) = as_dev_only(&repo, "POST", uri, json!({})).await;
+    assert_eq!(
+        (status, &v["error"]),
+        (StatusCode::SERVICE_UNAVAILABLE, &json!("mail_unavailable"))
+    );
+    // 宛先が 0 は 409
+    let mailer = Arc::new(FakeMailer {
+        fail_to: Some("b@example.com"),
+        ..Default::default()
+    });
+    let shared: SharedMailer = mailer.clone();
+    *repo.mailer.lock().unwrap() = Some(shared);
+    let (status, v) = as_dev_only(&repo, "POST", uri, json!({})).await;
+    assert_eq!(
+        (status, &v["error"]),
+        (StatusCode::CONFLICT, &json!("no_recipients"))
+    );
+    // 不正な day・読めない body は 400
+    for body in [
+        json!({ "day": "2026/11/09" }),
+        json!({ "day": 9 }),
+        json!([1]),
+    ] {
+        let (status, v) = as_dev_only(&repo, "POST", uri, body).await;
+        assert_eq!(
+            (status, &v["error"]),
+            (StatusCode::BAD_REQUEST, &json!("bad_day"))
+        );
+    }
+    // 送った 200: 宛先ごとの成否を数え、件名に [テスト] が付く
+    report_facts_with(&repo, &["a@example.com", "b@example.com"], "鈴木 花子");
+    let (status, v) = as_dev_only(&repo, "POST", uri, json!({ "day": "2026-11-09" })).await;
+    assert_eq!(
+        (status, v),
+        (
+            StatusCode::OK,
+            json!({ "day": "2026-11-09", "sent": 1, "failed": 1 })
+        )
+    );
+    {
+        let sent = mailer.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].subject, "[テスト] 指静脈の日報 (11/9)");
+        assert!(sent[0].body.contains("鈴木 花子"));
+    }
+    // day を省く ({}・null・空の body) と前日
+    let yesterday = (japan_today() - chrono::Duration::days(1)).to_string();
+    for body in [json!({}), Value::Null] {
+        let (status, v) = as_dev_only(&repo, "POST", uri, body).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["day"], yesterday);
+    }
+    let state = VeinState {
+        templates: repo.clone(),
+        auth_shot_key: None,
+        mailer: repo.mailer.lock().unwrap().clone(),
+    };
+    let app = tenant_router()
+        .with_state(state)
+        .layer(Extension(TenantId(Uuid::nil())));
+    let req = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header(DEV.0, DEV.1)
+        .body(Body::empty())
+        .unwrap();
+    let res = app.oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(mailer.sent.lock().unwrap().len(), 4);
+}
+
 // --- 自動承認の点検 (GET /vein/devices/approval-check) ---
 
 #[tokio::test]
