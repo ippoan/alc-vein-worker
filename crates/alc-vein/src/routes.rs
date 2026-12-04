@@ -1455,7 +1455,13 @@ async fn notify_enroll_collision(
             emails,
         } => (enrolling_name, colliding_name, emails),
     };
-    let (subject, text) = crate::report::compose_collision((a, &a_name), (b, &b_name), &device_id);
+    let names = match &state.labels {
+        Some(labels) => labels.labels(tenant_id).await,
+        None => None,
+    };
+    let name = crate::report::device_name(&device_id, names.as_ref());
+    let (subject, text) =
+        crate::report::compose_collision((a, &a_name), (b, &b_name), &device_id, &name);
     let log = |m: &str| tracing::error!("{m}");
     let (delivered, failed) = crate::report::deliver(&mailer, emails, &subject, &text, &log).await;
     Ok(Json(json!({

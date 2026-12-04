@@ -1035,6 +1035,7 @@ pub async fn report_facts(
             name: r.get(1),
             record: r.get(2),
             per_device: r.get(3),
+            device_id: r.get(5),
         })
         .collect();
     let others = if enrolled.is_empty() {

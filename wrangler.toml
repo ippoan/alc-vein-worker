@@ -63,6 +63,14 @@ name = "ALERT_EMAIL"
 [vars]
 NOTIFY_EMAIL_FROM = "alc-alert@ippoan.org"
 
+# 日報の端末名 (src/device_labels.rs): auth-worker の named entrypoint DeviceLabelsEntrypoint の RPC。共有の秘密を持たずに呼べる口なので本番だけに置く (Refs ippoan/alc-vein-worker#53)
+# env.staging / env.local には置かない (binding は env に継承されない。そこでは端末名は代わりの名 = ID の頭 8 文字)
+# ★ この表は [build] より後・[env.staging] より前に置く (scripts/check-exposure-test.sh の陰性対照)
+[[services]]
+binding = "AUTH_DEVICE_LABELS"
+service = "auth-worker"
+entrypoint = "DeviceLabelsEntrypoint"
+
 # staging: DB は一時的に (ippoan/rust-alc-api#695) 運用者の Linux 機の docker (container/ の image、127.0.0.1:6432) に置き、
 # Workers VPC の binding VEIN_DB_VPC (VPC Service 型) から既存の Tunnel 経由で繋ぐ (src/db.rs)。
 # VEIN_DB_VPC を外して deploy すると、下の Container 経路 (fallback) に戻る:

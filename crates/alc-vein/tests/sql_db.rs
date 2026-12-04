@@ -92,6 +92,7 @@ async fn send_with_device(
         templates: repo.clone(),
         auth_shot_key: None,
         mailer: None,
+        labels: None,
     };
     let app = tenant_router()
         .with_state(state)
@@ -127,6 +128,7 @@ async fn send_as(
         templates: repo.clone(),
         auth_shot_key: None,
         mailer: None,
+        labels: None,
     };
     let mut app = tenant_router()
         .with_state(state)
@@ -720,6 +722,7 @@ async fn send_from(
         templates: repo.clone(),
         auth_shot_key: None,
         mailer: None,
+        labels: None,
     };
     let app = tenant_router()
         .with_state(state)
@@ -1584,6 +1587,7 @@ async fn auth_shot_route_stores_the_encrypted_shot_and_a_judgment() {
         templates: repo.inner.clone(),
         auth_shot_key: Some("route-test-key".to_string()),
         mailer: None,
+        labels: None,
     };
     let call = |method: &'static str,
                 uri: &'static str,

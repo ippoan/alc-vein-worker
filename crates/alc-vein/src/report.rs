@@ -28,6 +28,7 @@
 //!
 //! **ログは件数だけ** (氏名・id・メールアドレス・記録の中身を出さない)。
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use alc_core_wasm::api_error::{internal_error, ApiError};
@@ -108,14 +109,16 @@ pub mod sql {
          WHERE g.name = $1 AND g.tenant_id = $2";
 
     /// 前日に登録・更新された module の記録 (初回の記録と端末ごとの記録。削除済みの乗務員を除く、古い順)。
-    /// $1 tenant_id / $2 始め (以上) / $3 終わり (未満) → employee_id, name, record, 端末ごとの記録か, updated_at。
-    pub const ENROLLED: &str = "SELECT v.employee_id, e.name, v.template, FALSE, v.updated_at \
+    /// $1 tenant_id / $2 始め (以上) / $3 終わり (未満) → employee_id, name, record, 端末ごとの記録か, updated_at,
+    /// 記録を撮った端末の id (初回の記録は `registered_device_id` で NULL のことがある)。
+    pub const ENROLLED: &str =
+        "SELECT v.employee_id, e.name, v.template, FALSE, v.updated_at, v.registered_device_id \
          FROM vein_templates v \
          JOIN employees e ON e.id = v.employee_id AND e.tenant_id = v.tenant_id \
          WHERE v.tenant_id = $1 AND e.deleted_at IS NULL AND v.template_format = 'module' \
            AND v.updated_at >= $2 AND v.updated_at < $3 \
          UNION ALL \
-         SELECT d.employee_id, e.name, d.record, TRUE, d.updated_at \
+         SELECT d.employee_id, e.name, d.record, TRUE, d.updated_at, d.device_id \
          FROM vein_device_records d \
          JOIN employees e ON e.id = d.employee_id AND e.tenant_id = d.tenant_id \
          WHERE d.tenant_id = $1 AND e.deleted_at IS NULL \
@@ -152,6 +155,8 @@ pub struct Enrolled {
     /// 端末ごとの記録なら true (初回の記録は false)
     pub per_device: bool,
     pub record: String,
+    /// 記録を撮った端末の id (初回の記録は NULL のことがある)
+    pub device_id: Option<String>,
 }
 
 /// 見比べる相手 (同じテナントの承認済みの module の記録)
@@ -229,6 +234,8 @@ impl TxOutput for Facts {}
 pub struct Hit {
     pub name: String,
     pub per_device: bool,
+    /// 新しい記録を撮った端末の id ([`Enrolled::device_id`])
+    pub device_id: Option<String>,
     pub near_name: String,
     pub rule: String,
     pub scores: [u64; 3],
@@ -322,6 +329,7 @@ fn hit_of(e: &Enrolled, v: &Value, others: &[Other]) -> Option<Hit> {
     Some(Hit {
         name: e.name.clone(),
         per_device: e.per_device,
+        device_id: e.device_id.clone(),
         near_name,
         rule,
         scores: [at(0), at(1), at(2)],
@@ -347,8 +355,13 @@ fn via_label(via: &str) -> String {
     }
 }
 
-/// 件名と本文 (text)
-pub fn compose(day: NaiveDate, facts: &Facts, analysis: &Analysis) -> (String, String) {
+/// 件名と本文 (text)。`labels` は端末の id → 端末名 ([`DeviceLabels`] が返したもの。引かなかった・引けなかったら `None`)
+pub fn compose(
+    day: NaiveDate,
+    facts: &Facts,
+    analysis: &Analysis,
+    labels: Option<&HashMap<String, String>>,
+) -> (String, String) {
     let subject = format!("指静脈の日報 ({}/{})", day.month(), day.day());
     let warnings = analysis.hits.len() + facts.mismatches.len();
     let mut body = format!("{subject}\n");
@@ -380,6 +393,10 @@ pub fn compose(day: NaiveDate, facts: &Facts, analysis: &Analysis) -> (String, S
                 "端末ごとの記録"
             } else {
                 "初回の記録"
+            };
+            let kind = match &h.device_id {
+                Some(id) => format!("{kind}: {}", single_line(&device_name(id, labels))),
+                None => kind.to_owned(),
             };
             body.push_str(&format!(
                 "・{}さんの登録 ({kind}) が {}さん に近い ({} 枚中 {} 枚が合格・規則 {}・点数 {}/{}/{})\n",
@@ -468,7 +485,8 @@ fn how_to_read() -> String {
          \u{20}\u{20}A: s0 と s1 が {t1} 以上、かつ s2 が {t2} 以上の組が 3 回\n\
          \u{20}\u{20}B: s2 が {bc} 以上で、s0 / s1 の片方が緩い組 (例: s0 が 63 以上かつ s1 が 51 以上) が {n} 回\n\
          \u{20}\u{20}C: s2 が {bc} 以上、s0 と s1 が {c01} 以上、かつ s0 + s1 + 2×s2 − 150 が {sum} 以上の組が {n} 回\n\
-         ・日報に載るのは、上の規則に加えて s2 が {STRICT_S2_MIN} 以上、かつ粗い比較の点数が {STRICT_COARSE_MAX} 以下のときだけです。\n",
+         ・日報に載るのは、上の規則に加えて s2 が {STRICT_S2_MIN} 以上、かつ粗い比較の点数が {STRICT_COARSE_MAX} 以下のときだけです。\n\
+         ・端末ごとの記録の名前は、管理画面の端末一覧の名前です (名前の無い端末は ID の頭 8 文字)。\n",
         t1 = RULE_T1,
         t2 = RULE_T2,
         bc = RULE_BC_S2_MIN,
@@ -497,16 +515,19 @@ pub const EXCLUSIONS_PAGE: &str = "https://alc.ippoan.org/admin/vein-exclusions"
 pub const COLLISION_SUBJECT: &str = "指静脈の登録が他の人の登録と一致しました";
 
 /// 重複の通知の件名と本文 (text)。`enrolling` = 登録しようとした人、`colliding` = 一致した相手の (id, 氏名)。
-/// 端末の id は `[A-Za-z0-9:_-]` だけ (routes の検査済み) なので、リンクにそのまま載せる
+/// `device_name` は文面に出す端末の名前 ([`device_name`])。端末の id は `[A-Za-z0-9:_-]` だけ (routes の検査済み) なので、
+/// リンクには id をそのまま載せる
 pub fn compose_collision(
     enrolling: (Uuid, &str),
     colliding: (Uuid, &str),
     device_id: &str,
+    device_name: &str,
 ) -> (String, String) {
     let (a_id, a) = (enrolling.0, single_line(enrolling.1));
     let (b_id, b) = (colliding.0, single_line(colliding.1));
+    let name = single_line(device_name);
     let body = format!(
-        "{a} さんの指静脈を登録しようとしたところ、{b} さんの登録と一致して登録できませんでした (端末 {device_id})。\
+        "{a} さんの指静脈を登録しようとしたところ、{b} さんの登録と一致して登録できませんでした (端末 {name})。\
          {b} さんの記録が合っていない可能性があります。\
          この端末で {b} さんを一時除外すると、{a} さんを登録できます。\
          {b} さんには次にこの端末で本人確認したときに再登録を案内します。\n\n\
@@ -534,6 +555,51 @@ pub trait Mailer: Send + Sync {
 }
 
 pub type SharedMailer = Arc<dyn Mailer>;
+
+/// 端末名の引き手 (Worker では auth-worker の named entrypoint `DeviceLabelsEntrypoint` の RPC、テストでは偽物)。
+/// 返すのは端末の id → 管理画面の端末一覧と同じ名前 (label)。引けなければ `None` (日報は代わりの名で書く)
+pub trait DeviceLabels: Send + Sync {
+    fn labels(&self, tenant_id: Uuid) -> BoxFuture<'_, Option<HashMap<String, String>>>;
+}
+
+pub type SharedDeviceLabels = Arc<dyn DeviceLabels>;
+
+/// 端末の id の頭 8 文字 (文字の境目で切る)
+fn head8(s: &str) -> String {
+    s.chars().take(8).collect()
+}
+
+/// 文面に出す端末の名前。`labels` に名前があればそれ。無ければ管理画面 (alc-app の `VeinFleetManager.vue` の `deviceName`)
+/// と同じ代わりの名: `alarm:` / `alarm-` で始まる (Vein Station の鍵) なら `Vein Station <後ろの頭 8 文字>`、それ以外は id の頭 8 文字
+pub fn device_name(device_id: &str, labels: Option<&HashMap<String, String>>) -> String {
+    if let Some(label) = labels.and_then(|l| l.get(device_id)) {
+        return label.clone();
+    }
+    match device_id
+        .strip_prefix("alarm:")
+        .or_else(|| device_id.strip_prefix("alarm-"))
+    {
+        Some(fp) => format!("Vein Station {}", head8(fp)),
+        None => head8(device_id),
+    }
+}
+
+/// 日報の端末名を引く。見比べた記録 (先頭の [`COMPARE_MAX`] 件) に端末の id のあるものが 1 件以上あるときだけ、1 回だけ引く
+pub async fn report_labels(
+    labels: Option<&SharedDeviceLabels>,
+    tenant_id: Uuid,
+    facts: &Facts,
+) -> Option<HashMap<String, String>> {
+    let needed = facts
+        .enrolled
+        .iter()
+        .take(COMPARE_MAX)
+        .any(|e| e.device_id.is_some());
+    if !needed {
+        return None;
+    }
+    labels?.labels(tenant_id).await
+}
 
 /// ログの出し先 (固定の語と件数だけを渡す)
 pub type Log<'a> = &'a (dyn Fn(&str) + Send + Sync);
@@ -595,6 +661,7 @@ impl ReportSummary {
 pub async fn run(
     repo: &dyn VeinTemplatesRepository,
     mailer: Option<SharedMailer>,
+    labels: Option<SharedDeviceLabels>,
     log: Log<'_>,
     now: DateTime<Utc>,
 ) -> Option<ReportSummary> {
@@ -622,7 +689,8 @@ pub async fn run(
             continue;
         }
         let analysis = analyze(&facts);
-        let (subject, body) = compose(day, &facts, &analysis);
+        let names = report_labels(labels.as_ref(), tenant_id, &facts).await;
+        let (subject, body) = compose(day, &facts, &analysis, names.as_ref());
         let (sent, failed) = deliver(&mailer, facts.emails, &subject, &body, log).await;
         summary.sent += sent;
         summary.failed += failed;
@@ -657,7 +725,8 @@ async fn render(
         .await
         .map_err(|e| internal_error("vein report render", e))?;
     let analysis = analyze(&facts);
-    let (subject, body) = compose(day, &facts, &analysis);
+    let names = report_labels(state.labels.as_ref(), tenant_id, &facts).await;
+    let (subject, body) = compose(day, &facts, &analysis, names.as_ref());
     Ok((subject, body, facts.emails))
 }
 
@@ -782,6 +851,7 @@ mod tests {
             name: name.into(),
             per_device,
             record: record_of(seed),
+            device_id: None,
         }
     }
 
@@ -869,7 +939,7 @@ mod tests {
     #[test]
     fn quiet_day_still_says_so() {
         let facts = Facts::default();
-        let (subject, body) = compose(day(), &facts, &analyze(&facts));
+        let (subject, body) = compose(day(), &facts, &analyze(&facts), None);
         assert_eq!(subject, "指静脈の日報 (11/9)");
         let expected = format!(
             "指静脈の日報 (11/9)\n警告はありません\n\n\
@@ -894,7 +964,7 @@ mod tests {
             others: vec![other("鈴木", 99)],
             ..Default::default()
         };
-        let (_, body) = compose(day(), &facts, &analyze(&facts));
+        let (_, body) = compose(day(), &facts, &analyze(&facts), None);
         assert!(has(&body, "\n【この日報の見方】\n・記録 1 つは、同じ指を撮った最大 6 枚です。「6 枚中 N 枚」は、そのうち相手の登録に合格した枚数です。\n"));
         assert!(has(
             &body,
@@ -921,7 +991,7 @@ mod tests {
         };
         let analysis = analyze(&facts);
         assert_eq!((analysis.compared, analysis.omitted), (1, 0));
-        let (_, body) = compose(day(), &facts, &analysis);
+        let (_, body) = compose(day(), &facts, &analysis, None);
         assert!(has(&body, "警告はありません"));
         assert!(has(
             &body,
@@ -953,7 +1023,7 @@ mod tests {
         // 記録は同じ指の 3 件。合格した件の数はその中に収まる
         assert_eq!(hit.total, 3);
         assert!((1..=3).contains(&hit.hits), "{hit:?}");
-        let (_, body) = compose(day(), &facts, &analysis);
+        let (_, body) = compose(day(), &facts, &analysis, None);
         assert!(has(&body, "警告 1 件"));
         let line = format!(
             "・山田 太郎さんの登録 (端末ごとの記録) が 鈴木 花子さん に近い (3 枚中 {} 枚が合格・規則 {}・点数 {}/{}/{})\n",
@@ -968,7 +1038,7 @@ mod tests {
             others: vec![near],
             ..Default::default()
         };
-        let (_, body) = compose(day(), &facts, &analyze(&facts));
+        let (_, body) = compose(day(), &facts, &analyze(&facts), None);
         assert!(has(&body, "(初回の記録)"));
     }
 
@@ -982,7 +1052,7 @@ mod tests {
         };
         let analysis = analyze(&facts);
         assert_eq!((analysis.compared, analysis.omitted), (COMPARE_MAX, 3));
-        let (_, body) = compose(day(), &facts, &analysis);
+        let (_, body) = compose(day(), &facts, &analysis, None);
         assert!(has(
             &body,
             "(記録が多いので、ほかの 3 件は見比べていません)"
@@ -1037,7 +1107,7 @@ mod tests {
             mismatches: vec![full, mismatch("鈴木", "other"), mismatch("佐藤", "none")],
             ..Default::default()
         };
-        let (_, body) = compose(day(), &facts, &analyze(&facts));
+        let (_, body) = compose(day(), &facts, &analyze(&facts), None);
         assert!(has(&body, "警告 3 件"));
         assert!(has(&body, "一番近い登録を選びます。"));
         assert!(has(&body, "前日の認証 30 回のうち 3 回ありました。\n"));
@@ -1067,7 +1137,7 @@ mod tests {
             mismatches: vec![m, odd],
             ..Default::default()
         };
-        let (_, body) = compose(day(), &facts, &analyze(&facts));
+        let (_, body) = compose(day(), &facts, &analyze(&facts), None);
         assert!(has(&body, "・09:12 本多 優鷹さん (本人として通過): 静脈の模様 → 本人の登録 / 指紋互換 → 森 明日花さんの登録 (決め手は静脈の模様 (規則 A))\n"));
         // 知らない層の名前はそのまま
         assert!(has(&body, "(決め手はX (規則 B))"));
@@ -1089,6 +1159,131 @@ mod tests {
             Owner::of(me, Some(other), None),
             Owner::Other("名簿に無い乗務員".into())
         );
+    }
+
+    fn labels_of(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn device_name_uses_the_label_or_the_same_fallback_as_the_admin_page() {
+        let labels = labels_of(&[
+            ("0f8e2c4a-1111-4222-8333-944455556666", "テスト端末 1"),
+            ("alarm:abcdef0123456789", "テスト端末 2"),
+        ]);
+        // 名前があればそれ (Vein Station の鍵も)
+        assert_eq!(
+            device_name("0f8e2c4a-1111-4222-8333-944455556666", Some(&labels)),
+            "テスト端末 1"
+        );
+        assert_eq!(
+            device_name("alarm:abcdef0123456789", Some(&labels)),
+            "テスト端末 2"
+        );
+        // 名前が無い: UUID の形は頭 8 文字
+        assert_eq!(
+            device_name("1a2b3c4d-0000-4000-8000-000000000000", Some(&labels)),
+            "1a2b3c4d"
+        );
+        // Vein Station の鍵 (alarm: / alarm-) は後ろの頭 8 文字
+        assert_eq!(
+            device_name("alarm:fedcba9876543210", Some(&labels)),
+            "Vein Station fedcba98"
+        );
+        assert_eq!(
+            device_name("alarm-fedcba9876543210", None),
+            "Vein Station fedcba98"
+        );
+        // labels が引けなかった (None) ときも代わりの名。短い id はそのまま
+        assert_eq!(
+            device_name("0f8e2c4a-1111-4222-8333-944455556666", None),
+            "0f8e2c4a"
+        );
+        assert_eq!(device_name("kiosk-1", None), "kiosk-1");
+    }
+
+    fn hit_with(per_device: bool, device_id: Option<&str>) -> Hit {
+        Hit {
+            name: "山田 太郎".into(),
+            per_device,
+            device_id: device_id.map(str::to_owned),
+            near_name: "鈴木 花子".into(),
+            rule: "A".into(),
+            scores: [60, 61, 80],
+            hits: 4,
+            total: 6,
+        }
+    }
+
+    #[test]
+    fn hit_lines_name_the_device_that_took_the_record() {
+        let analysis = Analysis {
+            compared: 4,
+            omitted: 0,
+            hits: vec![
+                hit_with(true, Some("0f8e2c4a-1111-4222-8333-944455556666")),
+                hit_with(false, Some("alarm:fedcba9876543210")),
+                hit_with(false, None),
+                hit_with(true, Some("1a2b3c4d-0000-4000-8000-000000000000")),
+            ],
+        };
+        let labels = labels_of(&[
+            ("0f8e2c4a-1111-4222-8333-944455556666", "テスト端末\n1"),
+            ("alarm:fedcba9876543210", "テスト端末 2"),
+        ]);
+        let tail = "が 鈴木 花子さん に近い (6 枚中 4 枚が合格・規則 A・点数 60/61/80)\n";
+        let (_, body) = compose(day(), &Facts::default(), &analysis, Some(&labels));
+        // 端末ごとの記録・端末の id のある初回の記録には名前が付く (改行は空白に)
+        assert!(has(
+            &body,
+            &format!("・山田 太郎さんの登録 (端末ごとの記録: テスト端末 1) {tail}")
+        ));
+        assert!(has(
+            &body,
+            &format!("・山田 太郎さんの登録 (初回の記録: テスト端末 2) {tail}")
+        ));
+        // 端末の id が NULL の初回の記録は今の言葉のまま
+        assert!(has(
+            &body,
+            &format!("・山田 太郎さんの登録 (初回の記録) {tail}")
+        ));
+        // 名前の無い端末は頭 8 文字
+        assert!(has(
+            &body,
+            &format!("・山田 太郎さんの登録 (端末ごとの記録: 1a2b3c4d) {tail}")
+        ));
+        // 「見方」に端末名の 1 行。失効の印は付けない
+        assert!(has(&body, "・端末ごとの記録の名前は、管理画面の端末一覧の名前です (名前の無い端末は ID の頭 8 文字)。\n"));
+        assert!(!has(&body, "失効"));
+
+        // labels が引けなかった (None) ときも代わりの名で書く
+        let (_, body) = compose(day(), &Facts::default(), &analysis, None);
+        assert!(has(
+            &body,
+            &format!("・山田 太郎さんの登録 (端末ごとの記録: 0f8e2c4a) {tail}")
+        ));
+        assert!(has(
+            &body,
+            &format!("・山田 太郎さんの登録 (初回の記録: Vein Station fedcba98) {tail}")
+        ));
+    }
+
+    #[test]
+    fn hit_of_keeps_the_device_of_the_new_record() {
+        let mut e = enrolled("山田", 5, true);
+        e.device_id = Some("kiosk-1".into());
+        let o = other("鈴木", 7);
+        let id = o.employee_id.to_string();
+        let hit = hit_of(
+            &e,
+            &json!({"employee_id": id, "rule": "A", "scores": [60, 61, 80]}),
+            &[o],
+        )
+        .unwrap();
+        assert_eq!(hit.device_id.as_deref(), Some("kiosk-1"));
     }
 
     #[test]
