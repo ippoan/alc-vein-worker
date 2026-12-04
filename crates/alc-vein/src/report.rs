@@ -17,6 +17,8 @@
 //!
 //! 定時実行 (wrangler.toml の `[triggers]`。本番だけ [`DAILY_CRON`]) が [`run`] を呼ぶ。テスト送信
 //! (`POST /vein/daily-report-test`。admin だけ) は [`test_send`]: 同じ宛先へ前日の実際の日報を件名に「[テスト] 」を付けて送る。
+//! 開発者だけの口 (auth-worker の MCP tool `vein_daily_report` から。Refs ippoan/alc-vein-worker#51) が 2 本:
+//! [`preview`] (`GET /vein/daily-report`、送らずに件名と本文を返す) と [`dev_send`] (`POST /vein/daily-report/send`)。
 //!
 //! # 重さ
 //!
@@ -31,12 +33,14 @@ use std::sync::Arc;
 use alc_core_wasm::api_error::{internal_error, ApiError};
 use alc_core_wasm::TenantId;
 use alc_worker_db::TxOutput;
-use axum::extract::State;
-use axum::http::StatusCode;
-use axum::routing::post;
+use axum::body::Bytes;
+use axum::extract::{Query, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, TimeZone, Utc};
 use futures_util::future::BoxFuture;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -246,16 +250,26 @@ pub struct Analysis {
 
 /// `now` (UTC) が日本時間で何日かを見て、その前日の (始め, 終わり, 日付)。始め以上・終わり未満が前日の 0:00〜24:00
 pub fn yesterday(now: DateTime<Utc>) -> (DateTime<Utc>, DateTime<Utc>, NaiveDate) {
+    let day = today(now) - Duration::days(1);
+    let (from, to) = day_range(day);
+    (from, to, day)
+}
+
+/// 日本時間の日付 `day` の 0:00〜24:00 を UTC で (始め, 終わり)。始め以上・終わり未満
+pub fn day_range(day: NaiveDate) -> (DateTime<Utc>, DateTime<Utc>) {
     let jst = jst();
-    let today = now.with_timezone(&jst).date_naive();
-    let day = today - Duration::days(1);
     let midnight = |d: NaiveDate| {
         jst.from_local_datetime(&d.and_hms_opt(0, 0, 0).expect("0:00"))
             .single()
             .expect("固定の offset に曖昧な時刻は無い")
             .with_timezone(&Utc)
     };
-    (midnight(day), midnight(today), day)
+    (midnight(day), midnight(day + Duration::days(1)))
+}
+
+/// `now` (UTC) の日本時間の日付
+fn today(now: DateTime<Utc>) -> NaiveDate {
+    now.with_timezone(&jst()).date_naive()
 }
 
 fn jst() -> FixedOffset {
@@ -625,33 +639,119 @@ async fn test_send(
     user: Option<Extension<alc_core_wasm::AuthUser>>,
 ) -> Result<Json<Value>, ApiError> {
     crate::routes::require_admin(user)?;
-    let Some(mailer) = state.mailer.clone() else {
-        return Err(error(StatusCode::SERVICE_UNAVAILABLE, "mail_unavailable"));
-    };
-    let (from, to, day) = yesterday(Utc::now());
+    let day = yesterday(Utc::now()).2;
+    let (sent, failed) = send_test(&state, tenant_id, day).await?;
+    Ok(Json(json!({ "sent": sent, "failed": failed })))
+}
+
+/// テナント `tenant_id` の `day` (日本時間) の日報を作る。返すのは (件名, 本文, 宛先)。宛先が 0 でも作る
+async fn render(
+    state: &VeinState,
+    tenant_id: Uuid,
+    day: NaiveDate,
+) -> Result<(String, String, Vec<String>), ApiError> {
+    let (from, to) = day_range(day);
     let facts = state
         .templates
         .report_facts(tenant_id, from, to)
         .await
-        .map_err(|e| internal_error("vein report test", e))?;
-    if facts.emails.is_empty() {
-        return Err(error(StatusCode::CONFLICT, "no_recipients"));
-    }
+        .map_err(|e| internal_error("vein report render", e))?;
     let analysis = analyze(&facts);
     let (subject, body) = compose(day, &facts, &analysis);
+    Ok((subject, body, facts.emails))
+}
+
+/// `day` の日報を件名に「[テスト] 」を付けて宛先全員へ今すぐ送る (テスト送信の 2 口が共有)。
+/// 送り手が無い 503 `mail_unavailable`・宛先が 0 は 409 `no_recipients`・引きの失敗 500。返すのは (送れた数, 失敗した数)
+async fn send_test(
+    state: &VeinState,
+    tenant_id: Uuid,
+    day: NaiveDate,
+) -> Result<(usize, usize), ApiError> {
+    let Some(mailer) = state.mailer.clone() else {
+        return Err(error(StatusCode::SERVICE_UNAVAILABLE, "mail_unavailable"));
+    };
+    let (subject, body, emails) = render(state, tenant_id, day).await?;
+    if emails.is_empty() {
+        return Err(error(StatusCode::CONFLICT, "no_recipients"));
+    }
     let subject = format!("{TEST_SUBJECT_PREFIX}{subject}");
     let log = |m: &str| tracing::error!("{m}");
-    let (sent, failed) = deliver(&mailer, facts.emails, &subject, &body, &log).await;
-    Ok(Json(json!({ "sent": sent, "failed": failed })))
+    Ok(deliver(&mailer, emails, &subject, &body, &log).await)
+}
+
+/// 日報の日付。`raw` が無ければ前日、あれば `YYYY-MM-DD` として読み、今日 (日本時間) より前の日だけ受ける
+/// (日報は終わった日のものだけ)。読めない・今日以降は 400 `bad_day`
+fn report_day(raw: Option<&str>, now: DateTime<Utc>) -> Result<NaiveDate, ApiError> {
+    let Some(raw) = raw else {
+        return Ok(yesterday(now).2);
+    };
+    NaiveDate::parse_from_str(raw, "%Y-%m-%d")
+        .ok()
+        .filter(|d| *d < today(now))
+        .ok_or_else(|| error(StatusCode::BAD_REQUEST, "bad_day"))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct DayParam {
+    day: Option<String>,
+}
+
+/// `GET /vein/daily-report?day=YYYY-MM-DD` — 開発者だけ (`X-User-Developer: 1`、無ければ 403 `developer_only`)。
+/// `day` の日報 (省くと前日) の件名と本文を返す。**送らない・宛先のアドレスは返さない** (数だけ)。宛先が 0 でも 200。
+/// 200 `{"day", "subject", "body", "recipients"}`・不正な day 400 `bad_day`・引きの失敗 500 (Refs ippoan/alc-vein-worker#51)
+async fn preview(
+    State(state): State<VeinState>,
+    Extension(TenantId(tenant_id)): Extension<TenantId>,
+    headers: HeaderMap,
+    Query(param): Query<DayParam>,
+) -> Result<Json<Value>, ApiError> {
+    crate::auth_shots::require_developer(&headers)?;
+    let day = report_day(param.day.as_deref(), Utc::now())?;
+    let (subject, body, emails) = render(&state, tenant_id, day).await?;
+    Ok(Json(json!({
+        "day": day.to_string(),
+        "subject": subject,
+        "body": body,
+        "recipients": emails.len(),
+    })))
+}
+
+/// `POST /vein/daily-report/send` `{"day"?: "YYYY-MM-DD"}` (空の body・`{}` も可) — 開発者だけ。
+/// `day` の日報 (省くと前日) を件名に「[テスト] 」を付けて宛先全員へ送る。200 `{"day", "sent", "failed"}`・
+/// 送り手が無い 503 `mail_unavailable`・宛先が 0 は 409 `no_recipients`・不正な day (読めない body も) 400 `bad_day`・
+/// 引きの失敗 500 (Refs ippoan/alc-vein-worker#51)
+async fn dev_send(
+    State(state): State<VeinState>,
+    Extension(TenantId(tenant_id)): Extension<TenantId>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    crate::auth_shots::require_developer(&headers)?;
+    let param = if body.iter().all(u8::is_ascii_whitespace) {
+        DayParam::default()
+    } else {
+        serde_json::from_slice::<Option<DayParam>>(&body)
+            .map_err(|_| error(StatusCode::BAD_REQUEST, "bad_day"))?
+            .unwrap_or_default()
+    };
+    let day = report_day(param.day.as_deref(), Utc::now())?;
+    let (sent, failed) = send_test(&state, tenant_id, day).await?;
+    Ok(Json(
+        json!({ "day": day.to_string(), "sent": sent, "failed": failed }),
+    ))
 }
 
 fn error(status: StatusCode, word: &'static str) -> ApiError {
     (status, Json(json!({ "error": word })))
 }
 
-/// テスト送信の口 ([`crate::routes::tenant_router`] に merge する)
+/// テスト送信と開発者の口 ([`crate::routes::tenant_router`] に merge する)
 pub fn router() -> Router<VeinState> {
-    Router::new().route("/vein/daily-report-test", post(test_send))
+    Router::new()
+        .route("/vein/daily-report-test", post(test_send))
+        .route("/vein/daily-report", get(preview))
+        .route("/vein/daily-report/send", post(dev_send))
 }
 
 #[cfg(test)]
@@ -725,6 +825,36 @@ mod tests {
             yesterday(at("2026-12-31T22:00:00Z")).2.to_string(),
             "2026-12-31"
         );
+    }
+
+    #[test]
+    fn day_range_is_the_same_as_yesterday() {
+        for now in [
+            "2026-11-09T22:00:00Z",
+            "2026-11-09T14:59:59Z",
+            "2026-12-31T22:00:00Z",
+        ] {
+            let (from, to, d) = yesterday(at(now));
+            assert_eq!(day_range(d), (from, to));
+        }
+    }
+
+    #[test]
+    fn report_day_defaults_to_yesterday_and_takes_only_past_days() {
+        // 日本時間の 11/10 7:00
+        let now = at("2026-11-09T22:00:00Z");
+        assert_eq!(report_day(None, now).unwrap(), day());
+        assert_eq!(
+            report_day(Some("2026-11-01"), now).unwrap().to_string(),
+            "2026-11-01"
+        );
+        assert_eq!(report_day(Some("2026-11-09"), now).unwrap(), day());
+        // 今日 (日本時間 11/10) 以降・読めない日付は 400 bad_day
+        for raw in ["2026-11-10", "2026-11-11", "yesterday", "2026-13-01", ""] {
+            let (status, Json(v)) = report_day(Some(raw), now).unwrap_err();
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+            assert_eq!(v["error"], "bad_day");
+        }
     }
 
     #[test]
