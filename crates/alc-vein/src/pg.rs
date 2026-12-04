@@ -26,9 +26,10 @@ use crate::auth_shots::{
     AuthShotStatus, Candidate, Judgment, NewAuthShot, StoredJudgment, StoredShot,
 };
 use crate::repo::{
-    sql, ApprovalItem, ApproveByEmployee, BiometricConsentItem, CollisionNotice, DeviceApproval,
-    DeviceExclusionItem, DeviceRecordRow, DeviceRecordStateRow, PendingModuleItem, RecordTrimItem,
-    RecordTrimRow, VeinTemplateRow, VeinTemplatesRepository, FORMAT_MODULE,
+    sql, ApprovalItem, ApproveByEmployee, BiometricConsentItem, CollisionNotice,
+    ConsentExclusionItem, DeviceApproval, DeviceExclusionItem, DeviceRecordRow,
+    DeviceRecordStateRow, PendingModuleItem, RecordTrimItem, RecordTrimRow, VeinTemplateRow,
+    VeinTemplatesRepository, FORMAT_MODULE,
 };
 use crate::report::{self, Enrolled, Facts, Mismatch, Other, Owner, REPORT_GROUP};
 
@@ -43,6 +44,7 @@ impl TxOutput for AuthShotStatus {}
 impl TxOutput for CollisionNotice {}
 impl TxOutput for DeviceExclusionItem {}
 impl TxOutput for BiometricConsentItem {}
+impl TxOutput for ConsentExclusionItem {}
 impl TxOutput for RecordTrimRow {}
 impl TxOutput for RecordTrimItem {}
 
@@ -799,6 +801,58 @@ pub async fn list_biometric_consents(
         .collect())
 }
 
+/// [`sql::INSERT_CONSENT_EXCLUSION`]。`Ok(false)` = 生きている社員が居ない。
+pub async fn insert_consent_exclusion(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    employee_id: Uuid,
+    excluded_by: Uuid,
+) -> Result<bool, tokio_postgres::Error> {
+    let row = tx
+        .query_typed_one(
+            sql::INSERT_CONSENT_EXCLUSION,
+            &[
+                (&tenant_id, Type::UUID),
+                (&employee_id, Type::UUID),
+                (&excluded_by, Type::UUID),
+            ],
+        )
+        .await?;
+    Ok(row.get(0))
+}
+
+/// [`sql::LIST_CONSENT_EXCLUSIONS`]。
+pub async fn list_consent_exclusions(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+) -> Result<Vec<ConsentExclusionItem>, tokio_postgres::Error> {
+    let rows = tx
+        .query_typed(sql::LIST_CONSENT_EXCLUSIONS, &[(&tenant_id, Type::UUID)])
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| ConsentExclusionItem {
+            employee_id: r.get(0),
+            excluded_at: r.get(1),
+        })
+        .collect())
+}
+
+/// [`sql::DELETE_CONSENT_EXCLUSION`]。`Ok(true)` = 1 行消した。
+pub async fn delete_consent_exclusion(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    employee_id: Uuid,
+) -> Result<bool, tokio_postgres::Error> {
+    let n = tx
+        .execute_typed(
+            sql::DELETE_CONSENT_EXCLUSION,
+            &[(&tenant_id, Type::UUID), (&employee_id, Type::UUID)],
+        )
+        .await?;
+    Ok(n == 1)
+}
+
 /// [`sql::CLEAR_DEVICE_EXCLUSION`]。
 pub async fn clear_device_exclusion(
     tx: &TenantTx<'_>,
@@ -1450,6 +1504,50 @@ impl VeinTemplatesRepository for PgVeinTemplates {
                 Box::pin(
                     async move { list_biometric_consents(tx, tenant_id, employee_id, limit).await },
                 )
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn insert_consent_exclusion(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+        excluded_by: Uuid,
+    ) -> Result<bool, DbError> {
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move {
+                    insert_consent_exclusion(tx, tenant_id, employee_id, excluded_by).await
+                })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn list_consent_exclusions(
+        &self,
+        tenant_id: Uuid,
+    ) -> Result<Vec<ConsentExclusionItem>, DbError> {
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move { list_consent_exclusions(tx, tenant_id).await })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn delete_consent_exclusion(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+    ) -> Result<bool, DbError> {
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move { delete_consent_exclusion(tx, tenant_id, employee_id).await })
             })
             .await
             .map_err(db_err)

@@ -175,6 +175,14 @@ pub struct BiometricConsentItem {
     pub device_id: Option<String>,
 }
 
+/// 同意の記録の「同意がまだの人」から外した社員 1 人 (`biometric_consent_exclusions`、alc-migrations 228)。
+/// `GET /vein/consent-exclusions` の 1 件。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ConsentExclusionItem {
+    pub employee_id: Uuid,
+    pub excluded_at: DateTime<Utc>,
+}
+
 /// 重複の通知 (`POST /vein/enroll-collisions`) を送ってよいかの判定 ([`VeinTemplatesRepository::claim_collision_notice`])。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CollisionNotice {
@@ -501,6 +509,27 @@ pub mod sql {
     ORDER BY c.agreed_at DESC, c.id
     LIMIT $3"#;
 
+    /// 社員を「同意がまだの人」から外す (既に外していれば何もしない)。生きている社員だけ (居なければ false)。
+    /// $1 tenant_id / $2 employee_id / $3 excluded_by → found。
+    pub const INSERT_CONSENT_EXCLUSION: &str = r#"WITH e AS (
+        SELECT id FROM employees WHERE tenant_id = $1 AND id = $2 AND deleted_at IS NULL
+    ), ins AS (
+        INSERT INTO biometric_consent_exclusions (tenant_id, employee_id, excluded_by)
+        SELECT $1, e.id, $3 FROM e
+        ON CONFLICT (tenant_id, employee_id) DO NOTHING
+    )
+    SELECT EXISTS (SELECT 1 FROM e)"#;
+
+    /// 「同意がまだの人」から外した社員 (新しい順)。$1 tenant_id → employee_id, excluded_at。
+    pub const LIST_CONSENT_EXCLUSIONS: &str = r#"SELECT employee_id, excluded_at
+    FROM biometric_consent_exclusions
+    WHERE tenant_id = $1
+    ORDER BY excluded_at DESC, employee_id"#;
+
+    /// 外した社員を戻す。$1 tenant_id / $2 employee_id。
+    pub const DELETE_CONSENT_EXCLUSION: &str =
+        "DELETE FROM biometric_consent_exclusions WHERE tenant_id = $1 AND employee_id = $2";
+
     /// その端末で登録し直した乗務員の印を消す。$1 tenant_id / $2 employee_id / $3 device_id。
     pub const CLEAR_DEVICE_EXCLUSION: &str =
         "DELETE FROM vein_device_exclusions WHERE tenant_id = $1 AND employee_id = $2 AND device_id = $3";
@@ -796,6 +825,27 @@ pub trait VeinTemplatesRepository: Send + Sync {
         employee_id: Option<Uuid>,
         limit: i64,
     ) -> Result<Vec<BiometricConsentItem>, DbError>;
+
+    /// 社員を「同意がまだの人」から外す (既に外していれば何もしない)。`Ok(false)` = 生きている社員が居ない (404 に写す)。
+    async fn insert_consent_exclusion(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+        excluded_by: Uuid,
+    ) -> Result<bool, DbError>;
+
+    /// 「同意がまだの人」から外した社員 (新しい順)。
+    async fn list_consent_exclusions(
+        &self,
+        tenant_id: Uuid,
+    ) -> Result<Vec<ConsentExclusionItem>, DbError>;
+
+    /// 外した社員を戻す。`Ok(false)` = 外していなかった。
+    async fn delete_consent_exclusion(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+    ) -> Result<bool, DbError>;
 
     /// その端末で登録し直した乗務員の印を消す (無ければ何もしない)。
     async fn clear_device_exclusion(

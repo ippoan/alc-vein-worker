@@ -23,9 +23,9 @@ use crate::auth_shots::{
 };
 use crate::matcher::{self, synth, MAX_TEMPLATES};
 use crate::repo::{
-    ApprovalItem, ApproveByEmployee, BiometricConsentItem, CollisionNotice, DeviceApproval,
-    DeviceExclusionItem, DeviceRecordRow, DeviceRecordStateRow, PendingModuleItem, RecordTrimItem,
-    RecordTrimRow, VeinTemplateRow, VeinTemplatesRepository, FORMAT_MODULE,
+    ApprovalItem, ApproveByEmployee, BiometricConsentItem, CollisionNotice, ConsentExclusionItem,
+    DeviceApproval, DeviceExclusionItem, DeviceRecordRow, DeviceRecordStateRow, PendingModuleItem,
+    RecordTrimItem, RecordTrimRow, VeinTemplateRow, VeinTemplatesRepository, FORMAT_MODULE,
 };
 use crate::VeinState;
 
@@ -89,6 +89,8 @@ struct FakeRepo {
     captures: Mutex<Vec<(CaptureKey, String)>>,
     /// 同意の記録 (乗務員, 文面の版, 端末)。足した順
     consents: Mutex<Vec<(Uuid, String, Option<String>)>>,
+    /// 「同意がまだの人」から外した社員 (乗務員, 外した管理者)。外した順
+    consent_exclusions: Mutex<Vec<(Uuid, Uuid)>>,
 }
 
 /// 重複の通知の行の鍵 (登録しようとした人, 一致した相手, 端末)
@@ -787,6 +789,61 @@ impl VeinTemplatesRepository for FakeRepo {
                 device_id: device.clone(),
             })
             .collect())
+    }
+
+    async fn insert_consent_exclusion(
+        &self,
+        _tenant_id: Uuid,
+        employee_id: Uuid,
+        excluded_by: Uuid,
+    ) -> Result<bool, DbError> {
+        self.check_exclusion("insert_consent_exclusion")?;
+        if !self
+            .employees
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(id, _)| *id == employee_id)
+        {
+            return Ok(false);
+        }
+        let mut exclusions = self.consent_exclusions.lock().unwrap();
+        if !exclusions.iter().any(|(e, _)| *e == employee_id) {
+            exclusions.push((employee_id, excluded_by));
+        }
+        Ok(true)
+    }
+
+    async fn list_consent_exclusions(
+        &self,
+        _tenant_id: Uuid,
+    ) -> Result<Vec<ConsentExclusionItem>, DbError> {
+        self.check_exclusion("list_consent_exclusions")?;
+        // 外した順に持っているので、逆に並べて新しい順にする
+        Ok(self
+            .consent_exclusions
+            .lock()
+            .unwrap()
+            .iter()
+            .enumerate()
+            .rev()
+            .map(|(i, (e, _))| ConsentExclusionItem {
+                employee_id: *e,
+                excluded_at: DateTime::<Utc>::from_timestamp(i as i64, 0).unwrap(),
+            })
+            .collect())
+    }
+
+    async fn delete_consent_exclusion(
+        &self,
+        _tenant_id: Uuid,
+        employee_id: Uuid,
+    ) -> Result<bool, DbError> {
+        self.check_exclusion("delete_consent_exclusion")?;
+        let mut exclusions = self.consent_exclusions.lock().unwrap();
+        let before = exclusions.len();
+        exclusions.retain(|(e, _)| *e != employee_id);
+        Ok(exclusions.len() != before)
     }
 
     async fn clear_device_exclusion(
@@ -1739,6 +1796,98 @@ async fn consents_list_is_admin_only_newest_first_and_filters_and_clamps() {
         .push("list_biometric_consents");
     let (status, _) = call_as(&repo, Some("admin"), "GET", "/vein/consents", Value::Null).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+#[tokio::test]
+async fn consent_exclusions_are_admin_only_and_exclude_list_and_restore() {
+    let repo = Arc::new(FakeRepo::default());
+    let yamada = repo.add_employee("山田");
+    let suzuki = repo.add_employee("鈴木");
+    let put_uri = |id: Uuid| format!("/vein/consent-exclusions/{id}");
+    // 管理者でなければ読めない・外せない・戻せない
+    for role in [None, Some("viewer")] {
+        for (method, uri) in [
+            ("GET", "/vein/consent-exclusions".to_string()),
+            ("PUT", put_uri(yamada)),
+            ("DELETE", put_uri(yamada)),
+        ] {
+            let (status, _) = call_as(&repo, role, method, &uri, Value::Null).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{role:?} {method}");
+        }
+    }
+    // 外す (2 回目は何もしない)。外した管理者を残す
+    for who in [yamada, suzuki, yamada] {
+        let (status, _) = call_as(&repo, Some("admin"), "PUT", &put_uri(who), Value::Null).await;
+        assert_eq!(status, StatusCode::NO_CONTENT);
+    }
+    assert_eq!(
+        *repo.consent_exclusions.lock().unwrap(),
+        vec![(yamada, ADMIN_ID), (suzuki, ADMIN_ID)]
+    );
+    // 居ない社員は 404
+    let (status, v) = call_as(
+        &repo,
+        Some("admin"),
+        "PUT",
+        &put_uri(Uuid::new_v4()),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(v["error"], "employee_not_found");
+    // 一覧 (新しい順)
+    let (status, v) = call_as(
+        &repo,
+        Some("admin"),
+        "GET",
+        "/vein/consent-exclusions",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let rows = v["exclusions"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["employee_id"], suzuki.to_string());
+    assert_eq!(rows[1]["employee_id"], yamada.to_string());
+    assert!(rows[0]["excluded_at"].is_string());
+    // 戻す (2 回目は 404)
+    let (status, _) = call_as(
+        &repo,
+        Some("admin"),
+        "DELETE",
+        &put_uri(yamada),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, v) = call_as(
+        &repo,
+        Some("admin"),
+        "DELETE",
+        &put_uri(yamada),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(v["error"], "consent_exclusion_not_found");
+    assert_eq!(
+        *repo.consent_exclusions.lock().unwrap(),
+        vec![(suzuki, ADMIN_ID)]
+    );
+    // DB エラーは 500
+    for (method, uri, failing) in [
+        (
+            "GET",
+            "/vein/consent-exclusions".to_string(),
+            "list_consent_exclusions",
+        ),
+        ("PUT", put_uri(suzuki), "insert_consent_exclusion"),
+        ("DELETE", put_uri(suzuki), "delete_consent_exclusion"),
+    ] {
+        repo.fail_exclusion_methods.lock().unwrap().push(failing);
+        let (status, _) = call_as(&repo, Some("admin"), method, &uri, Value::Null).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{method}");
+    }
 }
 
 #[tokio::test]
