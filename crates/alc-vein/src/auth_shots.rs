@@ -674,6 +674,7 @@ pub fn judge_self(
 /// 登録した記録 `new_b64` に近い、同じテナントの他の人 (登録時の警告用。判定・承認・保存には使わない)。
 /// `others` は他の人の承認済みの記録。新しい記録の件 1 つずつを [`judge_top10`] と同じ方法 (粗い比較の上位 + `chara_verify`)
 /// にかけ、通った人を粗い比較の小さい順に最大 [`NEAR_MAX`] 人返す。比べられない・誰も通らないときは空。
+/// 人ごとに `hits` (新しい記録の件のうち、その人に通った件の数) と `total` (新しい記録の件の総数) も載せる。
 pub fn near_others(new_b64: &str, others: &[(Uuid, String)]) -> Vec<Value> {
     let gallery = build_gallery(others);
     if gallery.is_err() {
@@ -686,21 +687,29 @@ pub fn near_others(new_b64: &str, others: &[(Uuid, String)]) -> Vec<Value> {
     else {
         return vec![];
     };
-    // 人ごとに、通った件のうち粗い比較がいちばん近いもの
+    // 人ごとに、通った件のうち粗い比較がいちばん近いものと、通った件の数 (数え方は [`passing_others`] と同じ:
+    // `others` に同じ人の記録が複数在っても、1 件は 1 回だけ数える)
     let mut best: HashMap<Uuid, Candidate> = HashMap::new();
+    let mut hits: HashMap<Uuid, usize> = HashMap::new();
     for chara in &charas {
         let shot = (ShotKind::Chara, chara.to_vec());
+        let mut matched: HashSet<Uuid> = HashSet::new();
         for c in judge_top10(&gallery, Some(&shot), false)
             .candidates
             .into_iter()
             .filter(|c| c.matched)
         {
+            matched.insert(c.employee_id);
             let closer = best.get(&c.employee_id).is_none_or(|b| c.coarse < b.coarse);
             if closer {
                 best.insert(c.employee_id, c);
             }
         }
+        for id in matched {
+            *hits.entry(id).or_default() += 1;
+        }
     }
+    let total = charas.len();
     let mut near: Vec<Candidate> = best.into_values().collect();
     near.sort_by_key(|c| (c.coarse, c.employee_id));
     near.truncate(NEAR_MAX);
@@ -711,6 +720,8 @@ pub fn near_others(new_b64: &str, others: &[(Uuid, String)]) -> Vec<Value> {
                 "rule": c.rule,
                 "scores": c.scores,
                 "coarse": c.coarse,
+                "hits": hits.get(&c.employee_id).copied().unwrap_or(0),
+                "total": total,
             })
         })
         .collect()
@@ -1259,6 +1270,33 @@ mod tests {
             pass: None,
         };
         assert!(!passes(&unverified, Some(0)));
+    }
+
+    /// 1 件ずつ違う特徴量を並べたテンプレート (`seeds` の順)
+    fn template_of_seeds(seeds: &[u64]) -> String {
+        let charas: Vec<_> = seeds
+            .iter()
+            .map(|s| crate::matcher::synth::chara(*s))
+            .collect();
+        crate::matcher::enroll_template(&charas).unwrap()
+    }
+
+    #[test]
+    fn near_others_counts_each_entry_once_even_when_a_person_has_two_records() {
+        // 同じ人の記録が 2 件 (初回と端末ごと) 在っても、新しい記録の 1 件は 1 回だけ数える
+        let b = Uuid::new_v4();
+        let others = vec![
+            (b, template_of_seeds(&[7, 7, 7])),
+            (b, template_of_seeds(&[7, 7, 7])),
+        ];
+        let near = near_others(&template_of_seeds(&[7, 7, 8]), &others);
+        assert_eq!(near.len(), 1);
+        assert_eq!(near[0]["employee_id"], b.to_string());
+        assert_eq!(near[0]["total"], 3);
+        // 通るのは 7 の 2 件だけ (8 は別の指)。重複を除かないと 4 になる
+        assert_eq!(near[0]["hits"], 2);
+        let hits = near[0]["hits"].as_u64().unwrap();
+        assert!(hits <= near[0]["total"].as_u64().unwrap());
     }
 
     #[test]

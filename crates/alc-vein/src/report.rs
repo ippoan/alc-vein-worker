@@ -40,7 +40,7 @@ use futures_util::future::BoxFuture;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::auth_shots::near_others;
+use crate::auth_shots::{near_others, STRICT_COARSE_MAX, STRICT_S2_MIN};
 use crate::repo::VeinTemplatesRepository;
 use crate::VeinState;
 
@@ -56,6 +56,39 @@ pub const DAILY_CRON: &str = "0 22 * * *";
 
 /// 1 テナントで見比べる記録の上限 (CPU を抑える。超えた分は本文に件数だけ書く)
 pub const COMPARE_MAX: usize = 50;
+
+// 照合モジュールが「同じ指」とみなす規則の値 (「この日報の見方」に書く)。
+// private の ippoan/vein-match (search/src/verify.rs の Rule) と `CHARA_VERIFY_THRESHOLDS` を変えたら手で直す
+const RULE_T1: u8 = 55;
+const RULE_T2: u8 = 75;
+const RULE_BC_S2_MIN: u8 = 69;
+const RULE_C_S01_MIN: u8 = 49;
+const RULE_C_SUM_MIN: u32 = 110;
+const RULE_BC_HITS: u32 = 13;
+
+/// 日報を AI に貼って質問するときに読ませる public のページ (URL, 何が書いてあるか)
+pub const AI_REFERENCES: &[(&str, &str)] = &[
+    (
+        "https://github.com/ippoan/alc-vein-worker/blob/main/crates/alc-vein/src/report.rs",
+        "この日報の作り",
+    ),
+    (
+        "https://github.com/ippoan/alc-vein-worker/blob/main/crates/alc-vein/src/auth_shots.rs",
+        "near_others・passes: 見比べと合格の条件",
+    ),
+    (
+        "https://github.com/ippoan/alc-vein-worker/blob/main/.claude/skills/alc-vein-worker-map/SKILL.md",
+        "repo の地図",
+    ),
+    (
+        "https://github.com/yhonda-ohishi-alc/alc-app/blob/main/.claude/skills/alc-app-map/SKILL.md",
+        "画面側の地図",
+    ),
+    (
+        "https://github.com/yhonda-ohishi-alc/alc-app/blob/main/web/app/utils/vein-module.ts",
+        "静脈の層 FV と指紋互換の層 FP",
+    ),
+];
 
 pub mod sql {
     /// テナントの一覧 (`tenants` は RLS が無く、実行用ロールが読める)
@@ -195,6 +228,10 @@ pub struct Hit {
     pub near_name: String,
     pub rule: String,
     pub scores: [u64; 3],
+    /// 新しい記録の件のうち、相手に合格した件の数
+    pub hits: u64,
+    /// 新しい記録の件の総数
+    pub total: u64,
 }
 
 /// 見比べの結果
@@ -259,19 +296,23 @@ pub fn analyze(facts: &Facts) -> Analysis {
     analysis
 }
 
-/// `near_others` の 1 件 (employee_id・rule・scores) を載せる形にする。相手の名前が引けない・形が違うときは載せない
+/// `near_others` の 1 件 (employee_id・rule・scores・hits・total) を載せる形にする。相手の名前が引けない・形が違うときは
+/// 載せない (hits・total が無ければ 0)
 fn hit_of(e: &Enrolled, v: &Value, others: &[Other]) -> Option<Hit> {
     let id: Uuid = v.get("employee_id")?.as_str()?.parse().ok()?;
     let near_name = others.iter().find(|o| o.employee_id == id)?.name.clone();
     let rule = v.get("rule")?.as_str()?.to_owned();
     let s = v.get("scores")?.as_array()?;
     let at = |i: usize| s.get(i).and_then(Value::as_u64).unwrap_or(0);
+    let count = |key: &str| v.get(key).and_then(Value::as_u64).unwrap_or(0);
     Some(Hit {
         name: e.name.clone(),
         per_device: e.per_device,
         near_name,
         rule,
         scores: [at(0), at(1), at(2)],
+        hits: count("hits"),
+        total: count("total"),
     })
 }
 
@@ -327,9 +368,11 @@ pub fn compose(day: NaiveDate, facts: &Facts, analysis: &Analysis) -> (String, S
                 "初回の記録"
             };
             body.push_str(&format!(
-                "・{}さんの登録 ({kind}) が {}さん に近い (規則 {}・点数 {}/{}/{})\n",
+                "・{}さんの登録 ({kind}) が {}さん に近い ({} 枚中 {} 枚が合格・規則 {}・点数 {}/{}/{})\n",
                 single_line(&h.name),
                 single_line(&h.near_name),
+                h.total,
+                h.hits,
                 single_line(&h.rule),
                 h.scores[0],
                 h.scores[1],
@@ -393,7 +436,44 @@ pub fn compose(day: NaiveDate, facts: &Facts, analysis: &Analysis) -> (String, S
             );
         }
     }
+
+    if analysis.compared > 0 {
+        body.push_str(&how_to_read());
+    }
+    body.push_str(&ai_references());
     (subject, body)
+}
+
+/// 「この日報の見方」節 (登録の見比べが 1 件以上ある日だけ載せる)
+fn how_to_read() -> String {
+    format!(
+        "\n【この日報の見方】\n\
+         ・記録 1 つは、同じ指を撮った最大 6 枚です。「6 枚中 N 枚」は、そのうち相手の登録に合格した枚数です。\n\
+         ・点数 s0/s1/s2 は、合格した枚のうち相手に一番近い 1 枚の値です。\n\
+         ・照合モジュールが「同じ指」とみなす規則 (t1 = {t1}, t2 = {t2}):\n\
+         \u{20}\u{20}A: s0 と s1 が {t1} 以上、かつ s2 が {t2} 以上の組が 3 回\n\
+         \u{20}\u{20}B: s2 が {bc} 以上で、s0 / s1 の片方が緩い組 (例: s0 が 63 以上かつ s1 が 51 以上) が {n} 回\n\
+         \u{20}\u{20}C: s2 が {bc} 以上、s0 と s1 が {c01} 以上、かつ s0 + s1 + 2×s2 − 150 が {sum} 以上の組が {n} 回\n\
+         ・日報に載るのは、上の規則に加えて s2 が {STRICT_S2_MIN} 以上、かつ粗い比較の点数が {STRICT_COARSE_MAX} 以下のときだけです。\n",
+        t1 = RULE_T1,
+        t2 = RULE_T2,
+        bc = RULE_BC_S2_MIN,
+        c01 = RULE_C_S01_MIN,
+        sum = RULE_C_SUM_MIN,
+        n = RULE_BC_HITS,
+    )
+}
+
+/// 「AI に渡すときの参照先」節 (警告が無い日も載せる)
+fn ai_references() -> String {
+    let mut s = String::from(
+        "\n【AI に渡すときの参照先】\n\
+         この日報を AI に貼って質問するときは、次のページも読ませてください (規則の条件は上の『見方』に書いてあります)\n",
+    );
+    for (url, what) in AI_REFERENCES {
+        s.push_str(&format!("・{url} ({what})\n"));
+    }
+    s
 }
 
 /// 重複の通知 (`POST /vein/enroll-collisions`) の管理画面 (alc-app の画面。Refs ippoan/alc-app#745)
@@ -661,12 +741,44 @@ mod tests {
         let facts = Facts::default();
         let (subject, body) = compose(day(), &facts, &analyze(&facts));
         assert_eq!(subject, "指静脈の日報 (11/9)");
-        assert_eq!(
-            body,
+        let expected = format!(
             "指静脈の日報 (11/9)\n警告はありません\n\n\
              【前日の登録の見比べ】\n前日に登録・更新された記録はありません\n\n\
-             【前日の照合で 2 つの見方が割れた回】\n対象の記録なし (前日の認証ログがありません)\n"
+             【前日の照合で 2 つの見方が割れた回】\n対象の記録なし (前日の認証ログがありません)\n{}",
+            ai_references()
         );
+        assert_eq!(body, expected);
+        // 見比べが無い日は「見方」を載せず、「参照先」は警告が無くても載せる
+        assert!(!has(&body, "【この日報の見方】"));
+        assert!(has(&body, "\n【AI に渡すときの参照先】\nこの日報を AI に貼って質問するときは、次のページも読ませてください (規則の条件は上の『見方』に書いてあります)\n"));
+        for (url, what) in AI_REFERENCES {
+            assert!(has(&body, &format!("・{url} ({what})\n")));
+        }
+        assert!(body.ends_with("(静脈の層 FV と指紋互換の層 FP)\n"));
+    }
+
+    #[test]
+    fn how_to_read_appears_only_when_records_were_compared() {
+        let facts = Facts {
+            enrolled: vec![enrolled("山田", 5, false)],
+            others: vec![other("鈴木", 99)],
+            ..Default::default()
+        };
+        let (_, body) = compose(day(), &facts, &analyze(&facts));
+        assert!(has(&body, "\n【この日報の見方】\n・記録 1 つは、同じ指を撮った最大 6 枚です。「6 枚中 N 枚」は、そのうち相手の登録に合格した枚数です。\n"));
+        assert!(has(
+            &body,
+            "・点数 s0/s1/s2 は、合格した枚のうち相手に一番近い 1 枚の値です。\n"
+        ));
+        assert!(has(&body, "・照合モジュールが「同じ指」とみなす規則 (t1 = 55, t2 = 75):\n  A: s0 と s1 が 55 以上、かつ s2 が 75 以上の組が 3 回\n"));
+        assert!(has(&body, "  B: s2 が 69 以上で、s0 / s1 の片方が緩い組 (例: s0 が 63 以上かつ s1 が 51 以上) が 13 回\n"));
+        assert!(has(&body, "  C: s2 が 69 以上、s0 と s1 が 49 以上、かつ s0 + s1 + 2×s2 − 150 が 110 以上の組が 13 回\n"));
+        let strict = format!("・日報に載るのは、上の規則に加えて s2 が {STRICT_S2_MIN} 以上、かつ粗い比較の点数が {STRICT_COARSE_MAX} 以下のときだけです。\n");
+        assert!(has(&body, &strict));
+        // 「見方」は「参照先」より前
+        let read = body.find("【この日報の見方】").unwrap();
+        let refs = body.find("【AI に渡すときの参照先】").unwrap();
+        assert!(read < refs);
     }
 
     #[test]
@@ -708,12 +820,17 @@ mod tests {
         let hit = &analysis.hits[0];
         assert_eq!(hit.near_name, "鈴木 花子");
         assert!(hit.per_device);
+        // 記録は同じ指の 3 件。合格した件の数はその中に収まる
+        assert_eq!(hit.total, 3);
+        assert!((1..=3).contains(&hit.hits), "{hit:?}");
         let (_, body) = compose(day(), &facts, &analysis);
         assert!(has(&body, "警告 1 件"));
-        assert!(has(
-            &body,
-            "・山田 太郎さんの登録 (端末ごとの記録) が 鈴木 花子さん に近い (規則 "
-        ));
+        let line = format!(
+            "・山田 太郎さんの登録 (端末ごとの記録) が 鈴木 花子さん に近い (3 枚中 {} 枚が合格・規則 {}・点数 {}/{}/{})\n",
+            hit.hits, hit.rule, hit.scores[0], hit.scores[1], hit.scores[2]
+        );
+        assert!(has(&body, &line));
+        assert!(has(&body, "【この日報の見方】"));
         // 初回の記録の言い方
         me.per_device = false;
         let facts = Facts {
@@ -768,6 +885,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(hit.scores, [1, 2, 0]);
+        // 枚数が無い (古い形) なら 0、在れば読む
+        assert_eq!((hit.hits, hit.total), (0, 0));
+        let hit = hit_of(
+            &e,
+            &json!({"employee_id": id, "rule": "A", "scores": [60, 61, 80], "hits": 4, "total": 6}),
+            &others,
+        )
+        .unwrap();
+        assert_eq!((hit.hits, hit.total), (4, 6));
     }
 
     #[test]
