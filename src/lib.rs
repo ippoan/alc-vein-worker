@@ -14,6 +14,7 @@
 
 mod db;
 mod db_role;
+mod device_labels;
 mod mail;
 mod repo;
 mod tcp;
@@ -88,6 +89,15 @@ fn report_mailer(env: &Env) -> Option<report::SharedMailer> {
     Some(Arc::new(EmailSender::new(binding, from)))
 }
 
+/// 日報・重複の知らせの端末名の binding (wrangler.toml の `[[services]]`。auth-worker の `DeviceLabelsEntrypoint`。本番だけ)
+const DEVICE_LABELS_BINDING: &str = "AUTH_DEVICE_LABELS";
+
+/// 端末名の引き手を作る。binding が無ければ `None` (端末名は代わりの名で書く)
+fn device_labels(env: &Env) -> Option<report::SharedDeviceLabels> {
+    let fetcher = env.service(DEVICE_LABELS_BINDING).ok()?;
+    Some(Arc::new(device_labels::AuthDeviceLabels::new(fetcher)))
+}
+
 #[event(fetch)]
 async fn fetch(req: HttpRequest, env: Env, _ctx: Context) -> Result<Response<Body>> {
     // 鍵が要る口 (撮影を書く・判定し直す) のときだけ取る。他の口の待ち時間を増やさない
@@ -120,6 +130,7 @@ async fn fetch(req: HttpRequest, env: Env, _ctx: Context) -> Result<Response<Bod
         templates: repo.clone(),
         auth_shot_key,
         mailer: report_mailer(&env),
+        labels: device_labels(&env),
     };
     let internal = db_role::internal_router(repo.clone());
     let mut resp = match router(state, internal).call(req).await {
@@ -170,7 +181,9 @@ async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
             return;
         };
         let log = |m: &str| console_error!("{m}");
-        if let Some(summary) = report::run(&repo, report_mailer(&env), &log, now).await {
+        if let Some(summary) =
+            report::run(&repo, report_mailer(&env), device_labels(&env), &log, now).await
+        {
             console_log!("{}", summary.line());
         }
         return;

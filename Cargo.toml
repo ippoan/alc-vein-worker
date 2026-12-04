@@ -41,6 +41,8 @@ async-trait = "0.1"
 axum = { version = "0.8", default-features = false }
 chrono = { version = "0.4", default-features = false, features = ["clock", "wasmbind"] }
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+# 日報の端末名の RPC の戻り値 (src/device_labels.rs) を読む
+js-sys = "0.3"
 # VeinDb の TCP 中継 (copy_bidirectional)
 tokio = { version = "1", default-features = false, features = ["io-util"] }
 tokio-postgres = { version = "0.7", default-features = false, features = ["js", "with-chrono-0_4", "with-uuid-1"] }

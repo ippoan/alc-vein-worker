@@ -35,4 +35,7 @@ pub struct VeinState {
     pub auth_shot_key: Option<String>,
     /// 日報のテスト送信の送り手 (Worker では `send_email` の binding)。無ければ `POST /vein/daily-report-test` は 503
     pub mailer: Option<report::SharedMailer>,
+    /// 日報・重複の知らせに出す端末名の引き手 (Worker では auth-worker の `DeviceLabelsEntrypoint` の RPC。本番だけ)。
+    /// 無ければ代わりの名 ([`report::device_name`])
+    pub labels: Option<report::SharedDeviceLabels>,
 }

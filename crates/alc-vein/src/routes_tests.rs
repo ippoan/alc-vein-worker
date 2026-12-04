@@ -69,6 +69,8 @@ struct FakeRepo {
     no_key: AtomicBool,
     /// 日報のテスト送信の送り手
     mailer: Mutex<Option<crate::report::SharedMailer>>,
+    /// 端末名の引き手 (無ければ代わりの名)
+    labels: Mutex<Option<crate::report::SharedDeviceLabels>>,
     /// 日報の対象のテナント
     report_tenants: Mutex<Vec<Uuid>>,
     /// 日報の材料 (テナントごと。無ければ空の材料 = 宛先なし)
@@ -1028,6 +1030,7 @@ async fn call_full(
         templates: repo.clone(),
         auth_shot_key: (!repo.no_key.load(Ordering::SeqCst)).then(|| TEST_KEY.to_string()),
         mailer: repo.mailer.lock().unwrap().clone(),
+        labels: repo.labels.lock().unwrap().clone(),
     };
     let mut app = tenant_router()
         .with_state(state)
@@ -3987,7 +3990,9 @@ async fn auth_shot_keeps_the_layer_columns_and_lists_them() {
 
 // ---- 日報メール (report) ----
 
-use crate::report::{self, Facts, Mail, MailError, Mailer, SharedMailer};
+use crate::report::{
+    self, DeviceLabels, Enrolled, Facts, Mail, MailError, Mailer, SharedDeviceLabels, SharedMailer,
+};
 
 /// 送ったメールを覚える偽の送り手。`fail_to` の宛先だけ失敗する。
 #[derive(Default)]
@@ -4007,6 +4012,30 @@ impl Mailer for FakeMailer {
             }
             self.sent.lock().unwrap().push(mail.clone());
             Ok(())
+        })
+    }
+}
+
+/// 決まった端末名を返し、引かれた回数 (テナントごと) を数える偽の引き手。`names` が None なら引けない
+#[derive(Default)]
+struct FakeLabels {
+    names: Option<Vec<(&'static str, &'static str)>>,
+    calls: Mutex<Vec<Uuid>>,
+}
+
+impl DeviceLabels for FakeLabels {
+    fn labels(
+        &self,
+        tenant_id: Uuid,
+    ) -> futures_util::future::BoxFuture<'_, Option<std::collections::HashMap<String, String>>>
+    {
+        Box::pin(async move {
+            self.calls.lock().unwrap().push(tenant_id);
+            self.names.as_ref().map(|n| {
+                n.iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect()
+            })
         })
     }
 }
@@ -4045,7 +4074,9 @@ async fn report_run_sends_one_mail_per_recipient_and_skips_tenants_without() {
     });
     let (lines, log) = logger();
     let shared: SharedMailer = mailer.clone();
-    let summary = report::run(&repo, Some(shared), &log, now()).await.unwrap();
+    let summary = report::run(&repo, Some(shared), None, &log, now())
+        .await
+        .unwrap();
     assert_eq!(
         summary,
         report::ReportSummary {
@@ -4072,7 +4103,9 @@ async fn report_run_sends_one_mail_per_recipient_and_skips_tenants_without() {
     repo.fail_report.lock().unwrap().push("facts");
     *repo.report_tenants.lock().unwrap() = vec![broken];
     let shared: SharedMailer = mailer.clone();
-    let summary = report::run(&repo, Some(shared), &log, now()).await.unwrap();
+    let summary = report::run(&repo, Some(shared), None, &log, now())
+        .await
+        .unwrap();
     assert_eq!(
         (summary.tenants, summary.lookup_failed, summary.sent),
         (1, 1, 0)
@@ -4083,10 +4116,10 @@ async fn report_run_sends_one_mail_per_recipient_and_skips_tenants_without() {
 async fn report_run_stops_without_a_mailer_or_a_tenant_list() {
     let repo = FakeRepo::default();
     let (lines, log) = logger();
-    assert!(report::run(&repo, None, &log, now()).await.is_none());
+    assert!(report::run(&repo, None, None, &log, now()).await.is_none());
     repo.fail_report.lock().unwrap().push("tenants");
     let shared: SharedMailer = Arc::new(FakeMailer::default());
-    assert!(report::run(&repo, Some(shared), &log, now())
+    assert!(report::run(&repo, Some(shared), None, &log, now())
         .await
         .is_none());
     let lines = lines.lock().unwrap().join("\n");
@@ -4094,6 +4127,53 @@ async fn report_run_stops_without_a_mailer_or_a_tenant_list() {
         lines.contains("no mailer") && lines.contains("list failed"),
         "{lines}"
     );
+}
+
+/// 前日に登録された記録 1 件 (`device_id` はその記録を撮った端末)
+fn enrolled_on(name: &str, device_id: Option<&str>) -> Enrolled {
+    Enrolled {
+        employee_id: Uuid::new_v4(),
+        name: name.to_owned(),
+        per_device: device_id.is_some(),
+        record: template_of_seeds(&[5, 5, 5]),
+        device_id: device_id.map(str::to_owned),
+    }
+}
+
+#[tokio::test]
+async fn report_run_looks_up_device_names_only_when_a_record_has_a_device() {
+    let repo = FakeRepo::default();
+    let (with_device, without_device, nothing) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    *repo.report_tenants.lock().unwrap() = vec![with_device, without_device, nothing];
+    let mut facts = facts_for(&["a@example.com"]);
+    facts.enrolled = vec![
+        enrolled_on("山田 太郎", Some("kiosk-1")),
+        enrolled_on("鈴木 花子", Some("kiosk-2")),
+    ];
+    repo.report_facts.lock().unwrap().push((with_device, facts));
+    let mut facts = facts_for(&["a@example.com"]);
+    facts.enrolled = vec![enrolled_on("山田 太郎", None)];
+    repo.report_facts
+        .lock()
+        .unwrap()
+        .push((without_device, facts));
+    repo.report_facts
+        .lock()
+        .unwrap()
+        .push((nothing, facts_for(&["a@example.com"])));
+    let labels = Arc::new(FakeLabels {
+        names: Some(vec![("kiosk-1", "テスト端末 1")]),
+        ..Default::default()
+    });
+    let shared_labels: SharedDeviceLabels = labels.clone();
+    let shared: SharedMailer = Arc::new(FakeMailer::default());
+    let (_, log) = logger();
+    let summary = report::run(&repo, Some(shared), Some(shared_labels), &log, now())
+        .await
+        .unwrap();
+    assert_eq!(summary.sent, 3);
+    // 端末の id のある記録が在るテナントだけ、1 回だけ引く
+    assert_eq!(*labels.calls.lock().unwrap(), vec![with_device]);
 }
 
 #[tokio::test]
@@ -4319,6 +4399,7 @@ async fn daily_report_send_marks_the_subject_and_counts() {
         templates: repo.clone(),
         auth_shot_key: None,
         mailer: repo.mailer.lock().unwrap().clone(),
+        labels: repo.labels.lock().unwrap().clone(),
     };
     let app = tenant_router()
         .with_state(state)
@@ -5090,13 +5171,52 @@ async fn re_registering_on_that_device_lifts_the_exclusion() {
 #[test]
 fn collision_mail_keeps_the_body_on_its_lines() {
     let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
-    let (subject, body) = report::compose_collision((a, "山田\r\n太郎"), (b, "鈴木"), "kiosk:1");
+    let (subject, body) =
+        report::compose_collision((a, "山田\r\n太郎"), (b, "鈴木"), "kiosk:1", "テスト\n端末");
     assert_eq!(subject, report::COLLISION_SUBJECT);
     assert!(body.starts_with("山田  太郎 さんの指静脈を"), "{body}");
+    assert!(body.contains("(端末 テスト 端末)。"), "{body}");
     assert!(body.ends_with(&format!(
         "{}?employee_id={b}&device_id=kiosk:1&from={a}\n",
         report::EXCLUSIONS_PAGE
     )));
+}
+
+#[tokio::test]
+async fn enroll_collision_names_the_device_but_links_the_raw_id() {
+    let repo = Arc::new(FakeRepo::default());
+    let a = repo.add_employee("山田 太郎");
+    let b = repo.add_employee("鈴木 花子");
+    let mailer = Arc::new(FakeMailer::default());
+    let shared: SharedMailer = mailer.clone();
+    *repo.mailer.lock().unwrap() = Some(shared);
+    *repo.recipients.lock().unwrap() = vec!["a@example.com".into()];
+    let labels = Arc::new(FakeLabels {
+        names: Some(vec![("alarm:fedcba9876543210", "テスト端末 1")]),
+        ..Default::default()
+    });
+    let shared_labels: SharedDeviceLabels = labels.clone();
+    *repo.labels.lock().unwrap() = Some(shared_labels);
+    let (status, v) = post_collision(&repo, Some(b"alarm:fedcba9876543210"), collision(a, b)).await;
+    assert_eq!((status, &v["sent"]), (StatusCode::OK, &json!(true)));
+    // 名前の無い端末は代わりの名
+    let (_, v) = post_collision(&repo, Some(b"alarm-0123456789ab"), collision(a, b)).await;
+    assert_eq!(v["sent"], true);
+    assert_eq!(
+        *labels.calls.lock().unwrap(),
+        vec![Uuid::nil(), Uuid::nil()]
+    );
+    let sent = mailer.sent.lock().unwrap();
+    assert!(
+        sent[0]
+            .body
+            .contains("登録できませんでした (端末 テスト端末 1)。"),
+        "{}",
+        sent[0].body
+    );
+    assert!(sent[0].body.contains("&device_id=alarm:fedcba9876543210&"));
+    assert!(sent[1].body.contains("(端末 Vein Station 01234567)。"));
+    assert!(sent[1].body.contains("&device_id=alarm-0123456789ab&"));
 }
 
 // ---- 重複の相手の記録から紛れた本を抜く (Refs ippoan/alc-app#745) ----
