@@ -311,12 +311,23 @@ pub fn refine(
 /// 端末ごとに足していく覚えの件数の上限 (モジュールの覚えの枠と同じ)。超えたら一番古い件から外す。
 pub const KEEP_MAX: usize = MAXUPD;
 
+/// 端末ごとに足していく覚え ([`keep`]) で組む覚え込みの記録の外側の層の mode (0 = 層なし)。
+/// alc-app#817 の実機で書き戻せたと確かめたのは mode 0 の覚え込みの記録だけ。
+pub const KEEP_MODE: u8 = 0;
+
 /// 登録部 `registered` (記録の平文の先頭 [`REC_SIZE`]) と覚えの件 `learned` (覚えの順、最大 [`MAXUPD`] 件) で、
-/// 覚え込みの記録 (mode 1、base64) を組む。見出しは登録部のまま、覚えの領域は [`UPDATE_MAGIC`] と +0xd に件数。
+/// 覚え込みの記録 (base64) を組む。見出しは登録部のまま、覚えの領域は [`UPDATE_MAGIC`] と +0xd に件数。
+/// `mode` は外側の層 ([`build_template`] の mode。0 = 層なし / 1 = AES のみ)。モジュールへ書き戻すのは
+/// [`KEEP_MODE`] (実機で書き戻せたと確かめたのは mode 0 だけ。Refs ippoan/alc-app#817)。
 /// `shifted` なら 4〜6 件目 (k >= 3) を 0xc バイト後ろへずらして置く (モジュールが保存した形。はみ出す所は捨てる)。
 /// モジュールへ書き戻すときはずらさない (モジュールは保存するときに自分でずらす。Refs ippoan/alc-app#817)。
 /// `learned` が空なら覚えの領域を付けない。登録部が短い・件が多すぎれば `None`。
-pub fn compose_study(registered: &[u8], learned: &[[u8; ENTRY]], shifted: bool) -> Option<String> {
+pub fn compose_study(
+    registered: &[u8],
+    learned: &[[u8; ENTRY]],
+    shifted: bool,
+    mode: u8,
+) -> Option<String> {
     let mut plain = registered.get(..REC_SIZE)?.to_vec();
     if !learned.is_empty() {
         let mut upd = vec![0u8; REC_SIZE];
@@ -337,7 +348,7 @@ pub fn compose_study(registered: &[u8], learned: &[[u8; ENTRY]], shifted: bool) 
         }
         plain.extend_from_slice(&upd);
     }
-    build_template(&plain, 0, 1, &[])
+    build_template(&plain, 0, mode, &[])
         .ok()
         .map(|t| STANDARD.encode(t))
 }
@@ -348,7 +359,7 @@ pub struct Kept {
     /// 履歴 (kind = accepted) に足す記録 (越えた件のうち、その端末の履歴に同じ件が無いもの。1 件だけの記録、base64。足す順)
     pub append: Vec<String>,
     /// 端末に配っている登録部と、その端末で越えた覚えの件 (新しい方から [`KEEP_MAX`] 件、古い順) で組んだ覚え込みの記録
-    /// (mode 1、base64。4〜6 件目はずらさない)。件が無ければ `None`
+    /// ([`KEEP_MODE`] = mode 0、base64。4〜6 件目はずらさない)。件が無ければ `None`
     pub study: Option<String>,
     /// `study` の覚えの件数
     pub kept: usize,
@@ -387,7 +398,7 @@ pub fn keep(served: &str, judged: &StudyJudge, history: &[String]) -> Option<Kep
     let study = if newest.is_empty() {
         None
     } else {
-        Some(compose_study(&registered, &newest, false)?)
+        Some(compose_study(&registered, &newest, false, KEEP_MODE)?)
     };
     Some(Kept {
         append,
@@ -405,7 +416,7 @@ pub(crate) fn synthetic_study(registered: &[u64], learned: &[Option<u64>]) -> St
         .iter()
         .map(|s| s.map_or([0u8; ENTRY], synthetic_entry))
         .collect();
-    compose_study(&synthetic_plain(registered), &entries, true).unwrap()
+    compose_study(&synthetic_plain(registered), &entries, true, 1).unwrap()
 }
 
 /// テスト用: 種 `seeds` の記録の平文 (先頭 [`REC_SIZE`])。
@@ -440,7 +451,7 @@ pub(crate) fn module_saved(study: &str) -> String {
                 .unwrap()
         })
         .collect();
-    compose_study(&plain[..REC_SIZE], &entries, true).unwrap()
+    compose_study(&plain[..REC_SIZE], &entries, true, 1).unwrap()
 }
 
 /// テスト用: ずらさずに組んだ覚え込みの記録の覚えの件の特徴量 (モジュールが保存した形にしてから [`study_entries`] で読む)。
@@ -579,10 +590,12 @@ mod tests {
     fn compose_study_for_writing_back_reads_back_after_the_module_shifts_it() {
         let registered = synthetic_plain(&[1, 2]);
         let entries: Vec<[u8; ENTRY]> = (11..17).map(synthetic_entry).collect();
-        let unshifted = compose_study(&registered, &entries, false).unwrap();
+        let unshifted = compose_study(&registered, &entries, false, KEEP_MODE).unwrap();
         // 書き戻す形は詰めたまま (4 件目も 0x40 + 3 * ENTRY から)
         let (hdr, plain) = parse_template(&STANDARD.decode(&unshifted).unwrap()).unwrap();
-        assert_eq!(hdr.mode, 1);
+        // 書き戻す形は mode 0 (層なし)。parse_template で読み戻せる
+        assert_eq!(hdr.mode, 0);
+        assert_eq!(hdr.plain_len as usize, 2 * REC_SIZE);
         assert_eq!(&plain[..REC_SIZE], &registered[..]);
         let upd = &plain[REC_SIZE..];
         assert_eq!(u16::from_le_bytes([upd[0], upd[1]]), UPDATE_MAGIC);
@@ -605,7 +618,7 @@ mod tests {
         let seeds: Vec<Option<u64>> = (11..17).map(Some).collect();
         assert_eq!(saved, synthetic_study(&[1, 2], &seeds));
         // 覚えが無ければ覚えの領域を付けない。件が多すぎる・登録部が短ければ組まない
-        let bare = compose_study(&registered, &[], false).unwrap();
+        let bare = compose_study(&registered, &[], false, KEEP_MODE).unwrap();
         assert_eq!(
             parse_template(&STANDARD.decode(bare).unwrap())
                 .unwrap()
@@ -613,8 +626,19 @@ mod tests {
                 .len(),
             REC_SIZE
         );
-        assert_eq!(compose_study(&registered, &[entries[0]; 7], false), None);
-        assert_eq!(compose_study(&registered[..0x40], &entries, false), None);
+        assert_eq!(
+            compose_study(&registered, &[entries[0]; 7], false, KEEP_MODE),
+            None
+        );
+        assert_eq!(
+            compose_study(&registered[..0x40], &entries, false, KEEP_MODE),
+            None
+        );
+        // 層の mode は引数どおり (1 = AES のみも読み戻せる)
+        let aes = compose_study(&registered, &entries, false, 1).unwrap();
+        let (hdr, plain1) = parse_template(&STANDARD.decode(&aes).unwrap()).unwrap();
+        assert_eq!(hdr.mode, 1);
+        assert_eq!(plain1, plain);
     }
 
     #[test]

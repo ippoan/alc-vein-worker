@@ -1325,7 +1325,8 @@ async fn rotate_device_record(
 /// `keep: true` のときは、越えた件 (本人と合い、他の誰とも合わない件。rotate の `accepted` と同じ線) のうち、その端末の
 /// 履歴 (`vein_device_record_history`、kind = accepted) に同じ件 (件のバイトで比べる) が無いものを、rotate と同じ形の
 /// 1 件だけの記録で足す。そのうえで、その端末に配っている登録部と、その端末で越えた覚えの件 (同じ件を除いて新しい方から
-/// 6 件、古い順) で組んだ記録を `kept_study` (base64。件が無ければ null) と `kept` (件数) で返す (共通の記録は変えない)。
+/// 6 件、古い順) で組んだ記録を `kept_study` (base64、mode 0 = 層なし。件が無ければ null) と `kept` (件数) で返す
+/// (共通の記録は変えない)。
 /// 端末 token に返る範囲は `GET /vein/module-templates` と同じ (`pick` もそちらと同じ)。Refs ippoan/alc-app#817
 async fn study_check(
     State(state): State<VeinState>,

@@ -3009,6 +3009,9 @@ async fn study_check_keep_adds_passed_entries_per_device_and_returns_the_study()
     // 越えたのは 0 と 3 (同じ件) → 足すのは 1 行
     assert_eq!(v["kept"], 1);
     let kept = v["kept_study"].as_str().unwrap();
+    // 書き戻す形は mode 0 (層なし)
+    let (hdr, _) = vein_match_search::parse_template(&STANDARD.decode(kept).unwrap()).unwrap();
+    assert_eq!(hdr.mode, 0);
     assert_eq!(crate::refine::kept_charas(kept), vec![chara_of_seed(1)]);
     // 登録部は kiosk-9 に配っている記録のまま
     assert_eq!(charas_of(kept), charas_of(&served));
