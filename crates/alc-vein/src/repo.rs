@@ -37,6 +37,10 @@ pub const HISTORY_STUDY: &str = "study";
 /// 同じく: 覚えから本人の件と選んだ 1 件だけの記録 (共通の記録には足さず、他の端末で一から登録するときの候補)。
 pub const HISTORY_ACCEPTED: &str = "accepted";
 
+/// 端末ごとに足していく覚え (study-check の `keep`) のために読む履歴 (kind = [`HISTORY_ACCEPTED`]) の行数の上限。
+/// 使うのは同じ件を除いた新しい方から 6 件 ([`crate::refine::KEEP_MAX`]) で、同じ件が続いても足りるよう多めに読む。
+pub const KEPT_HISTORY_LIMIT: i64 = 30;
+
 /// `GET /vein/templates` の 1 件 (オフライン照合用)。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct VeinTemplateItem {
@@ -383,6 +387,14 @@ pub mod sql {
     SELECT e.tenant_id, e.id, $3, $4, $5 FROM employees e
     WHERE e.tenant_id = $1 AND e.id = $2 AND e.deleted_at IS NULL"#;
 
+    /// 端末の記録の履歴のうち、1 人の 1 端末の 1 種類の記録を新しい順に (索引
+    /// `(tenant_id, employee_id, device_id, created_at DESC)` が効く形)。同じ時刻 (同じ transaction で足した行) は id の順。
+    /// $1 tenant_id / $2 employee_id / $3 device_id / $4 kind / $5 行数の上限 → record。
+    pub const LIST_DEVICE_RECORD_HISTORY: &str = r#"SELECT record FROM vein_device_record_history
+    WHERE tenant_id = $1 AND employee_id = $2 AND device_id = $3 AND kind = $4
+    ORDER BY created_at DESC, id DESC
+    LIMIT $5"#;
+
     /// テナントの、承認済みの module の行が在る生きている乗務員の端末ごとの記録 (1 回で全員分)。
     /// $1 tenant_id → employee_id, device_id, record, updated_at。
     pub const LIST_DEVICE_RECORDS: &str = r#"SELECT d.employee_id, d.device_id, d.record, d.updated_at
@@ -704,6 +716,16 @@ pub trait VeinTemplatesRepository: Send + Sync {
         device_id: &str,
         rows: Vec<(&'static str, String)>,
     ) -> Result<(), DbError>;
+
+    /// 端末 `device_id` の記録の履歴のうち、種類 `kind` の記録を新しい順に最大 `limit` 行 (base64)。
+    async fn list_device_record_history(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+        device_id: &str,
+        kind: &'static str,
+        limit: i64,
+    ) -> Result<Vec<String>, DbError>;
 
     /// テナントの端末ごとの記録 (承認済みの module の行が在る乗務員の、承認済みの分。古い順)。
     async fn list_device_records(&self, tenant_id: Uuid) -> Result<Vec<DeviceRecordRow>, DbError>;

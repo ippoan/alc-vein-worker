@@ -68,7 +68,7 @@ use crate::matcher::{self, CharaError, MAX_TEMPLATES};
 use crate::repo::{
     ApproveByEmployee, BiometricConsentItem, CollisionNotice, DeviceApproval, DeviceRecordRow,
     ModuleRecordItem, RecordTrimRow, VeinTemplateItem, VeinTemplateRow, FORMAT_CHARA,
-    FORMAT_MODULE, HISTORY_ACCEPTED, HISTORY_STUDY,
+    FORMAT_MODULE, HISTORY_ACCEPTED, HISTORY_STUDY, KEPT_HISTORY_LIMIT,
 };
 use crate::VeinState;
 
@@ -306,6 +306,11 @@ struct RotateBody {
 struct StudyCheckBody {
     /// モジュールの覚え込みの記録 (`VEIN SYNC READ <id> STUDY`、base64)
     study_record: String,
+    /// 越えた件をその端末の覚えに足し、組んだ覚え込みの記録を返す (無し / `false` は照らすだけ)
+    #[serde(default)]
+    keep: bool,
+    /// `keep` のとき、端末が今どちらの組み方で取っているか (`own` なら [`pick_for_device`]、無ければ [`compose_for_device`])
+    pick: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1314,8 +1319,14 @@ async fn rotate_device_record(
 /// 覚え込みの記録の覚えの各件が、本人の指か・他の誰かの指かを照らすだけの口 (書き換えない)。判定は rotate の
 /// `study_record` と同じ ([`crate::refine::judge_entries`])。`X-Device-Id` 必須 (422 `device_id_required`)。
 /// 承認済みの module の行が無ければ rotate と同じ 409 `no_approved_module_record`。記録が読めなければ 422
-/// `invalid_study_record`。他の人と見比べられなければ 500 `others_unchecked`。返すのは件の番号・bool・社員 id だけ
-/// (記録・特徴量・点数は返さない)。Refs ippoan/alc-app#817
+/// `invalid_study_record`。他の人と見比べられなければ 500 `others_unchecked`。返すのは件の番号・bool・社員 id
+/// (特徴量・点数は返さない)。
+///
+/// `keep: true` のときは、越えた件 (本人と合い、他の誰とも合わない件。rotate の `accepted` と同じ線) のうち、その端末の
+/// 履歴 (`vein_device_record_history`、kind = accepted) に同じ件 (件のバイトで比べる) が無いものを、rotate と同じ形の
+/// 1 件だけの記録で足す。そのうえで、その端末に配っている登録部と、その端末で越えた覚えの件 (同じ件を除いて新しい方から
+/// 6 件、古い順) で組んだ記録を `kept_study` (base64。件が無ければ null) と `kept` (件数) で返す (共通の記録は変えない)。
+/// 端末 token に返る範囲は `GET /vein/module-templates` と同じ (`pick` もそちらと同じ)。Refs ippoan/alc-app#817
 async fn study_check(
     State(state): State<VeinState>,
     Extension(TenantId(tenant_id)): Extension<TenantId>,
@@ -1323,12 +1334,12 @@ async fn study_check(
     headers: HeaderMap,
     Json(body): Json<StudyCheckBody>,
 ) -> Result<Json<Value>, ApiError> {
-    if registered_device_id(&headers)?.is_none() {
+    let Some(requester) = registered_device_id(&headers)? else {
         return Err(unprocessable(
             "device_id_required",
             "X-Device-Id (端末の token) が要ります",
         ));
-    }
+    };
     validate_record(&body.study_record, MAX_STUDY_RECORD_BYTES)?;
     let bases = state
         .templates
@@ -1377,10 +1388,53 @@ async fn study_check(
             })
         })
         .collect();
-    Ok(Json(json!({
+    let mut out = json!({
         "learned": judged.learned,
         "entries": entries,
-    })))
+    });
+    if body.keep {
+        let pick_own = parse_pick(body.pick.as_deref())?;
+        // 端末に配っている記録 (GET /vein/module-templates と同じ組み方。本を抜いた記録が効いていればそれ)
+        let trims = state
+            .templates
+            .record_trims_on_device(tenant_id, &requester)
+            .await
+            .map_err(|e| internal_error("vein study-check record_trims_on_device", e))?;
+        let own: Vec<&DeviceRecordRow> = devices
+            .iter()
+            .filter(|d| d.employee_id == employee_id)
+            .collect();
+        let trim = trims.iter().find(|t| t.employee_id == employee_id);
+        let served = serve_for_device(base.clone(), &own, &requester, pick_own, trim);
+        let history = state
+            .templates
+            .list_device_record_history(
+                tenant_id,
+                employee_id,
+                &requester,
+                HISTORY_ACCEPTED,
+                KEPT_HISTORY_LIMIT,
+            )
+            .await
+            .map_err(|e| internal_error("vein study-check list_device_record_history", e))?;
+        let kept = crate::refine::keep(&served.record, &judged, &history)
+            .ok_or_else(|| unprocessable("invalid_module_record", "記録を組めません"))?;
+        if !kept.append.is_empty() {
+            let rows = kept
+                .append
+                .into_iter()
+                .map(|r| (HISTORY_ACCEPTED, r))
+                .collect();
+            state
+                .templates
+                .append_device_record_history(tenant_id, employee_id, &requester, rows)
+                .await
+                .map_err(|e| internal_error("vein study-check append_device_record_history", e))?;
+        }
+        out["kept_study"] = json!(kept.study);
+        out["kept"] = json!(kept.kept);
+    }
+    Ok(Json(out))
 }
 
 /// 撮った記録 `fresh` の先頭 1 件 + 配っている記録 `served` の先頭 [`MAXREG`] - 1 件 (base64)。読めなければ `None`
