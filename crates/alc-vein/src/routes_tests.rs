@@ -26,6 +26,7 @@ use crate::repo::{
     ApprovalItem, ApproveByEmployee, BiometricConsentItem, CollisionNotice, ConsentExclusionItem,
     DeviceApproval, DeviceExclusionItem, DeviceRecordRow, DeviceRecordStateRow, PendingModuleItem,
     RecordTrimItem, RecordTrimRow, VeinTemplateRow, VeinTemplatesRepository, FORMAT_MODULE,
+    HISTORY_PREVIOUS,
 };
 use crate::VeinState;
 
@@ -55,8 +56,10 @@ struct FakeRepo {
     conflict: AtomicBool,
     /// list_device_records だけを DB エラーにする。
     fail_device_list: AtomicBool,
-    /// upsert_device_record だけを DB エラーにする。
+    /// upsert_device_record (と replace_device_record) だけを DB エラーにする。
     fail_device_upsert: AtomicBool,
+    /// 端末の記録の履歴 (乗務員, 端末, kind, 記録)。足した順
+    history: Mutex<Vec<(Uuid, String, &'static str, String)>>,
     /// update_learned の呼び出し (id, 読んだ updated_at)。
     learned_calls: Mutex<Vec<(Uuid, DateTime<Utc>)>>,
     /// 保存した認証ログの撮影 (保存時刻つき。古い順)。
@@ -455,6 +458,50 @@ impl VeinTemplatesRepository for FakeRepo {
         });
         self.set_device_approval(employee_id, device_id, approval);
         Ok(Some(now))
+    }
+
+    async fn replace_device_record(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+        device_id: &str,
+        previous: &str,
+        record: &str,
+    ) -> Result<Option<DateTime<Utc>>, DbError> {
+        let updated_at = self
+            .upsert_device_record(
+                tenant_id,
+                employee_id,
+                device_id,
+                record,
+                DeviceApproval::Approved,
+            )
+            .await?;
+        if updated_at.is_some() {
+            self.history.lock().unwrap().push((
+                employee_id,
+                device_id.to_string(),
+                HISTORY_PREVIOUS,
+                previous.to_string(),
+            ));
+        }
+        Ok(updated_at)
+    }
+
+    async fn append_device_record_history(
+        &self,
+        _tenant_id: Uuid,
+        employee_id: Uuid,
+        device_id: &str,
+        rows: Vec<(&'static str, String)>,
+    ) -> Result<(), DbError> {
+        self.check()?;
+        self.check_exclusion("append_device_record_history")?;
+        let mut history = self.history.lock().unwrap();
+        for (kind, record) in rows {
+            history.push((employee_id, device_id.to_string(), kind, record));
+        }
+        Ok(())
     }
 
     async fn list_device_records(&self, _tenant_id: Uuid) -> Result<Vec<DeviceRecordRow>, DbError> {
@@ -2621,6 +2668,7 @@ async fn rotate_puts_the_fresh_one_first_and_drops_the_oldest_once_full() {
     let base = template_of_seeds(&[1, 2, 3, 4]);
     let id = approved_module(&repo, "山田", &base, Some("kiosk-1"));
     let pick = json!("own");
+    let mut served = base.clone();
 
     // 1 回目: 撮った 1 件 + 配っている元の行の 4 件 = 5 件 (まだ落とさない)
     let (status, v) = rotate(
@@ -2641,6 +2689,12 @@ async fn rotate_puts_the_fresh_one_first_and_drops_the_oldest_once_full() {
     assert_eq!(listed["templates"][0]["record"], first);
     assert_eq!(listed["templates"][0]["source"], "own");
     assert_eq!(listed["templates"][0]["updated_at"], v["updated_at"]);
+    // 入れ替える前に配っていた記録 (元の行) を履歴に残す
+    assert_eq!(
+        repo.history.lock().unwrap().last().unwrap(),
+        &(id, "kiosk-9".to_string(), "previous", served.clone())
+    );
+    served = first;
 
     // 2 回目で 6 件、3 回目からは一番古い (末尾の) 1 件が落ちる
     for (seed, expect) in [
@@ -2657,7 +2711,15 @@ async fn rotate_puts_the_fresh_one_first_and_drops_the_oldest_once_full() {
         assert_eq!(status, StatusCode::OK);
         let want: Vec<_> = expect.into_iter().map(c).collect();
         assert_eq!(charas_of(v["record"].as_str().unwrap()), want);
+        // 前の回に預けた記録が、入れ替える前の記録として残る
+        assert_eq!(
+            repo.history.lock().unwrap().last().unwrap(),
+            &(id, "kiosk-9".to_string(), "previous", served.clone())
+        );
+        served = v["record"].as_str().unwrap().to_string();
     }
+    // 履歴は回ごとに 1 行ずつ足すだけ (消さない)
+    assert_eq!(repo.history.lock().unwrap().len(), 3);
     // 元の行と他の端末の記録には触らない
     assert_eq!(repo.template_of(id), base);
     assert_eq!(repo.device_records.lock().unwrap().len(), 1);
@@ -2707,6 +2769,140 @@ async fn rotate_without_pick_starts_from_the_composed_record_and_compose_keeps_a
     );
 }
 
+/// 覚え込みの記録を添えて rotate (撮った 1 本は使われない)。
+async fn rotate_with_study(repo: &Arc<FakeRepo>, id: Uuid, study: &str) -> (StatusCode, Value) {
+    let body = json!({ "record": template_of_seeds(&[11]), "study_record": study });
+    rotate(repo, id, Some(b"kiosk-9"), body).await
+}
+
+#[tokio::test]
+async fn rotate_with_study_replaces_the_weakest_entry_with_an_own_one() {
+    let repo = Arc::new(FakeRepo::default());
+    let id = approved_module(
+        &repo,
+        "山田",
+        &template_of_seeds(&[8, 8, 8]),
+        Some("kiosk-1"),
+    );
+    // kiosk-9 に配っている記録 (6 本揃った自分の記録はそのまま配る)。5 本目までが同じ指、6 本目だけ合わない
+    let served = template_of_seeds(&[1, 1, 1, 1, 1, 9]);
+    add_device_record(&repo, id, "kiosk-9", &served, 200);
+    approved_module(
+        &repo,
+        "鈴木",
+        &template_of_seeds(&[8, 8, 7]),
+        Some("kiosk-1"),
+    );
+    // 覚え: 本人 (1)・他の人だけ (7)・本人にも他の人にも合う (8)・ずれた位置の本人 (1)・空
+    let study = crate::refine::synthetic_study(&[1], &[Some(1), Some(7), Some(8), Some(1), None]);
+
+    let (status, v) = rotate_with_study(&repo, id, &study).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(
+        v["refine"],
+        json!({ "learned": 5, "accepted": 2, "replaced": [5], "before_pairs": 20, "after_pairs": 30 })
+    );
+    let replaced = v["record"].as_str().unwrap().to_string();
+    assert_eq!(charas_of(&replaced), charas_of(&template_of_seeds(&[1; 6])));
+    let kinds = |repo: &FakeRepo| -> Vec<&'static str> {
+        repo.history.lock().unwrap().iter().map(|h| h.2).collect()
+    };
+    assert_eq!(
+        kinds(&repo),
+        vec!["study", "accepted", "accepted", "previous"]
+    );
+    {
+        let history = repo.history.lock().unwrap();
+        assert_eq!(
+            (&history[0].1, &history[0].3),
+            (&"kiosk-9".to_string(), &study)
+        );
+        assert_eq!(
+            charas_of(&history[1].3),
+            charas_of(&template_of_seeds(&[1]))
+        );
+        assert_eq!(history[3].3, served);
+    }
+    let (_, listed) = get_modules_as(&repo, b"kiosk-9").await;
+    assert_eq!(listed["templates"][0]["record"], replaced);
+    assert_eq!(listed["templates"][0]["updated_at"], v["updated_at"]);
+
+    // もう良くならなければ入れ替えず、配っている記録をそのまま返す (覚えと選んだ件は残す)
+    let (status, v) = rotate_with_study(&repo, id, &study).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["refine"]["replaced"], json!([]));
+    assert_eq!(
+        (&v["refine"]["before_pairs"], &v["refine"]["after_pairs"]),
+        (&json!(30), &json!(30))
+    );
+    assert_eq!(v["record"], replaced);
+    assert_eq!(v["updated_at"], listed["templates"][0]["updated_at"]);
+    assert_eq!(kinds(&repo).len(), 7);
+    assert_eq!(kinds(&repo)[4..], ["study", "accepted", "accepted"]);
+    // 撮った 1 本だけの rotate は今までどおり (覚えの応答は付かない)
+    let (status, v) = rotate(
+        &repo,
+        id,
+        Some(b"kiosk-9"),
+        json!({ "record": template_of_seeds(&[11]) }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v.get("refine"), None);
+}
+
+#[tokio::test]
+async fn rotate_with_study_checks_the_record_and_db_errors_are_500() {
+    let repo = Arc::new(FakeRepo::default());
+    let id = approved_module(&repo, "山田", &template_of_seeds(&[1, 1, 1, 1, 1, 9]), None);
+    let study = crate::refine::synthetic_study(&[1], &[Some(1)]);
+    // base64 でない・大きすぎる・覚え込みの記録として読めない
+    assert_eq!(
+        error_of(rotate_with_study(&repo, id, "***").await),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!("invalid_module_record")
+        )
+    );
+    let huge = STANDARD.encode(vec![1u8; super::MAX_STUDY_RECORD_BYTES + 1]);
+    assert_eq!(
+        error_of(rotate_with_study(&repo, id, &huge).await),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!("module_record_too_long")
+        )
+    );
+    assert_eq!(
+        error_of(rotate_with_study(&repo, id, "AAEC").await),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!("invalid_study_record")
+        )
+    );
+    assert!(repo.history.lock().unwrap().is_empty());
+    // 履歴に残せなければ 500 (入れ替えもしない)
+    repo.fail_exclusion_methods
+        .lock()
+        .unwrap()
+        .push("append_device_record_history");
+    assert_eq!(
+        rotate_with_study(&repo, id, &study).await.0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert!(repo.device_records.lock().unwrap().is_empty());
+    repo.fail_exclusion_methods.lock().unwrap().clear();
+    // 入れ替えられなければ 500
+    repo.fail_device_upsert.store(true, Ordering::SeqCst);
+    assert_eq!(
+        rotate_with_study(&repo, id, &study).await.0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    repo.fail_device_upsert.store(false, Ordering::SeqCst);
+    let (status, v) = rotate_with_study(&repo, id, &study).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["refine"]["replaced"], json!([5]));
+}
+
 #[tokio::test]
 async fn rotate_db_errors_are_500() {
     let repo = Arc::new(FakeRepo::default());
@@ -2723,6 +2919,8 @@ async fn rotate_db_errors_are_500() {
         rotate(&repo, id, Some(b"kiosk-9"), body.clone()).await.0,
         StatusCode::INTERNAL_SERVER_ERROR
     );
+    // 入れ替えられなかったら履歴も足さない
+    assert!(repo.history.lock().unwrap().is_empty());
     repo.fail_device_upsert.store(false, Ordering::SeqCst);
     repo.fail.store(true, Ordering::SeqCst);
     assert_eq!(
@@ -4800,6 +4998,16 @@ fn counting_entries_needs_readable_records() {
         auth_shots::passing_others(&good, &crowd),
         Err("too_many_templates")
     );
+    // 記録の件の特徴量が壊れていて判定できない (template_to_charas は中身を検査しない)
+    let t = STANDARD.decode(&good).unwrap();
+    let (_, mut plain) = vein_match_search::parse_template(&t).unwrap();
+    plain[0x40 + 2] = plain[0x40 + 2].wrapping_add(1);
+    let broken_entry =
+        STANDARD.encode(vein_match_search::build_template(&plain, 0, 1, &[]).unwrap());
+    assert_eq!(
+        auth_shots::passing_others(&broken_entry, &others),
+        Err("unreadable_entry")
+    );
     // 多い順
     let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
     let others = vec![
@@ -5761,8 +5969,9 @@ async fn rotate_keeps_the_trimmed_record_while_it_is_in_effect() {
         (&json!(b), &json!(trimmed.trimmed_record), &json!("trimmed"))
     );
     assert_eq!(v["updated_at"], json!(trimmed.created_at));
-    // 入れ替えも預かりもしない
+    // 入れ替えも預かりも、履歴への書き込みもしない
     assert!(repo.device_records.lock().unwrap().is_empty());
+    assert!(repo.history.lock().unwrap().is_empty());
     // 他の端末は今までどおり入れ替える
     let (status, v) = rotate(
         &repo,

@@ -29,7 +29,7 @@ use crate::repo::{
     sql, ApprovalItem, ApproveByEmployee, BiometricConsentItem, CollisionNotice,
     ConsentExclusionItem, DeviceApproval, DeviceExclusionItem, DeviceRecordRow,
     DeviceRecordStateRow, PendingModuleItem, RecordTrimItem, RecordTrimRow, VeinTemplateRow,
-    VeinTemplatesRepository, FORMAT_MODULE,
+    VeinTemplatesRepository, FORMAT_MODULE, HISTORY_PREVIOUS,
 };
 use crate::report::{self, Enrolled, Facts, Mismatch, Other, Owner, REPORT_GROUP};
 
@@ -333,6 +333,76 @@ pub async fn upsert_device_record(
         .await?;
     }
     Ok(Some(row.get(0)))
+}
+
+/// [`upsert_device_record`] (承認済み) と、入れ替える前の記録の履歴 [`sql::INSERT_DEVICE_RECORD_HISTORY`]
+/// ([`HISTORY_PREVIOUS`])。`Ok(None)` = 承認済みの module の行が在る乗務員が居ない (履歴も足さない)。
+pub async fn replace_device_record(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    employee_id: Uuid,
+    device_id: &str,
+    previous: &str,
+    record: &str,
+) -> Result<Option<DateTime<Utc>>, tokio_postgres::Error> {
+    let updated_at = upsert_device_record(
+        tx,
+        tenant_id,
+        employee_id,
+        device_id,
+        record,
+        DeviceApproval::Approved,
+    )
+    .await?;
+    if updated_at.is_some() {
+        insert_history(
+            tx,
+            tenant_id,
+            employee_id,
+            device_id,
+            HISTORY_PREVIOUS,
+            previous,
+        )
+        .await?;
+    }
+    Ok(updated_at)
+}
+
+/// [`sql::INSERT_DEVICE_RECORD_HISTORY`] を `rows` (kind, 記録) の 1 行ずつ。
+pub async fn append_device_record_history(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    employee_id: Uuid,
+    device_id: &str,
+    rows: &[(&'static str, String)],
+) -> Result<(), tokio_postgres::Error> {
+    for (kind, record) in rows {
+        insert_history(tx, tenant_id, employee_id, device_id, kind, record).await?;
+    }
+    Ok(())
+}
+
+/// [`sql::INSERT_DEVICE_RECORD_HISTORY`] の 1 行。
+async fn insert_history(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    employee_id: Uuid,
+    device_id: &str,
+    kind: &str,
+    record: &str,
+) -> Result<(), tokio_postgres::Error> {
+    tx.execute_typed(
+        sql::INSERT_DEVICE_RECORD_HISTORY,
+        &[
+            (&tenant_id, Type::UUID),
+            (&employee_id, Type::UUID),
+            (&device_id, Type::TEXT),
+            (&kind, Type::TEXT),
+            (&record, Type::TEXT),
+        ],
+    )
+    .await?;
+    Ok(())
 }
 
 /// [`sql::LIST_DEVICE_RECORDS`]。
@@ -1289,6 +1359,56 @@ impl VeinTemplatesRepository for PgVeinTemplates {
             .tenant_tx(tenant_id, move |tx| {
                 Box::pin(async move {
                     upsert_device_record(tx, tenant_id, employee_id, &device_id, &record, approval)
+                        .await
+                })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn replace_device_record(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+        device_id: &str,
+        previous: &str,
+        record: &str,
+    ) -> Result<Option<DateTime<Utc>>, DbError> {
+        let device_id = device_id.to_owned();
+        let previous = previous.to_owned();
+        let record = record.to_owned();
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move {
+                    replace_device_record(
+                        tx,
+                        tenant_id,
+                        employee_id,
+                        &device_id,
+                        &previous,
+                        &record,
+                    )
+                    .await
+                })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn append_device_record_history(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+        device_id: &str,
+        rows: Vec<(&'static str, String)>,
+    ) -> Result<(), DbError> {
+        let device_id = device_id.to_owned();
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move {
+                    append_device_record_history(tx, tenant_id, employee_id, &device_id, &rows)
                         .await
                 })
             })
