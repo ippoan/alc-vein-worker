@@ -2966,6 +2966,19 @@ fn history_charas(repo: &FakeRepo) -> Vec<(String, &'static str, Vec<Vec<u8>>)> 
         .collect()
 }
 
+/// 覚えの読める件ごとの (要約, 本人の記録 `own` の本との s2 の最大)。応答の `digest`・`owner_score` の期待値。
+fn digests_and_scores(study: &str, own: &[&str]) -> Vec<(String, Option<u32>)> {
+    crate::refine::judge_entries(study, own, &[])
+        .unwrap()
+        .entries
+        .into_iter()
+        .map(|(j, bytes)| {
+            assert_eq!(j.digest, crate::refine::digest(&bytes));
+            (j.digest, j.owner_score)
+        })
+        .collect()
+}
+
 /// 種 `seed` の 1 本の特徴量。
 fn chara_of_seed(seed: u64) -> Vec<u8> {
     charas_of(&template_of_seeds(&[seed])).remove(0)
@@ -3148,15 +3161,22 @@ async fn study_check_reports_who_each_learned_entry_matches_without_writing() {
 
     let (status, v) = study_check(&repo, id, Some(b"kiosk-9"), &study).await;
     assert_eq!(status, StatusCode::OK, "{v}");
+    // 要約と点数は、本人の記録 (共通の記録と kiosk-9 の記録) に当てた値
+    let base = template_of_seeds(&[8, 8, 8]);
+    let ds = digests_and_scores(&study, &[&base, &served]);
+    assert!(ds.iter().all(|(_, score)| score.is_some()), "{ds:?}");
+    // 0 と 3 は同じ件 (ずれた位置に置いただけ) なので要約も同じ
+    assert_eq!(ds[0], ds[3]);
+    assert_ne!(ds[0].0, ds[1].0);
     assert_eq!(
         v,
         json!({
             "learned": 5,
             "entries": [
-                { "index": 0, "owner_pass": true, "others": [] },
-                { "index": 1, "owner_pass": false, "others": [other] },
-                { "index": 2, "owner_pass": true, "others": [other] },
-                { "index": 3, "owner_pass": true, "others": [] },
+                { "index": 0, "owner_pass": true, "others": [], "digest": ds[0].0, "owner_score": ds[0].1 },
+                { "index": 1, "owner_pass": false, "others": [other], "digest": ds[1].0, "owner_score": ds[1].1 },
+                { "index": 2, "owner_pass": true, "others": [other], "digest": ds[2].0, "owner_score": ds[2].1 },
+                { "index": 3, "owner_pass": true, "others": [], "digest": ds[3].0, "owner_score": ds[3].1 },
             ],
         })
     );
@@ -3211,9 +3231,19 @@ async fn study_check_checks_the_input_and_errors() {
     // 他の人が居なければ誰とも合わない
     let (status, v) = study_check(&repo, id, Some(b"kiosk-9"), &study).await;
     assert_eq!(status, StatusCode::OK, "{v}");
+    let ds = digests_and_scores(&study, &[&template_of_seeds(&[1, 1, 1])]);
     assert_eq!(
         v["entries"],
-        json!([{ "index": 0, "owner_pass": true, "others": [] }])
+        json!([{ "index": 0, "owner_pass": true, "others": [], "digest": ds[0].0, "owner_score": ds[0].1 }])
+    );
+    // 本人の記録が読めなければ、合格せず点数は null (要約は出す)
+    let lone = Arc::new(FakeRepo::default());
+    let unreadable = approved_module(&lone, "佐藤", "AAEC", None);
+    let (status, v) = study_check(&lone, unreadable, Some(b"kiosk-9"), &study).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(
+        v["entries"],
+        json!([{ "index": 0, "owner_pass": false, "others": [], "digest": ds[0].0, "owner_score": null }])
     );
     // DB エラーは 500
     repo.fail.store(true, Ordering::SeqCst);

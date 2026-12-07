@@ -21,7 +21,7 @@ use vein_match_search::{
     RECORD_MAGIC, REC_SIZE, UPDATE_MAGIC,
 };
 
-use crate::auth_shots::{others_matching, strict_check};
+use crate::auth_shots::{others_matching, strict_check, strict_check_scored};
 
 /// 覚えの 4〜6 件目 (k = 3, 4, 5) は、モジュールが本来の位置より 0xc バイト後ろに保存している
 /// (DLL の学習の保存と同じ癖。vein-match-search の learn.rs)。読むときに直す。
@@ -57,6 +57,20 @@ pub struct EntryJudge {
     pub owner_pass: bool,
     /// 同じ合格の線で合った他の乗務員 (id の昇順。誰とも合わなければ空)
     pub others: Vec<Uuid>,
+    /// 件の中身の要約 (件のバイト全体の FNV-1a 64bit、小文字 16 進 16 桁)。中身は復元できない。
+    /// 照合の前後で件が書き換わったかを見るためのもの
+    pub digest: String,
+    /// 本人の承認済みの記録の本 (1 本ずつ単独の記録にしたもの) それぞれとの s2 の最大。1 本も読めなければ `None`。
+    /// 合否 (`owner_pass`) とは独立の最大で、合格していない本の s2 のこともある
+    pub owner_score: Option<u32>,
+}
+
+/// 件のバイト `bytes` の FNV-1a 64bit を小文字 16 進 16 桁で ([`EntryJudge::digest`])。
+pub fn digest(bytes: &[u8]) -> String {
+    let h = bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    format!("{h:016x}")
 }
 
 /// 覚えの各件の判定 ([`judge_entries`])。
@@ -91,14 +105,17 @@ pub fn judge_entries(study: &str, own: &[&str], others: &[(Uuid, String)]) -> Op
         .zip(&charas)
         .zip(matching)
         .map(|(((index, e), c), others)| {
-            let owner_pass = own_singles
+            let checks: Vec<(bool, Option<u32>, u32)> = own_singles
                 .iter()
-                .any(|s| strict_check(s, c).is_some_and(|(p, _)| p));
+                .filter_map(|s| strict_check_scored(s, c))
+                .collect();
             (
                 EntryJudge {
                     index: *index,
-                    owner_pass,
+                    owner_pass: checks.iter().any(|(p, _, _)| *p),
                     others,
+                    digest: digest(e),
+                    owner_score: checks.iter().map(|(_, _, s2)| *s2).max(),
                 },
                 *e,
             )
@@ -552,15 +569,34 @@ mod tests {
                 (2, true, vec![other])
             ]
         );
-        // 他の人と見比べられなければ、見比べられなかったと返す
+        // 要約は件のバイトの FNV-1a 64、本人との点数は読める本との s2 の最大 (合格しない件でも出る)
+        let j = judge_entries(&study, &[&record(&[8, 8, 8]), &record(&[1, 9])], &others).unwrap();
+        for (e, bytes) in &j.entries {
+            assert_eq!(e.digest, digest(bytes));
+            assert!(e.owner_score.is_some(), "{e:?}");
+        }
+        assert_ne!(j.entries[0].0.digest, j.entries[1].0.digest);
+        // 他の人と見比べられなければ、見比べられなかったと返す。本人の本が無ければ点数は無い
         let broken = [(other, "AAEC".to_owned())];
         let j = judge_entries(&study, &[], &broken).unwrap();
         assert!(!j.others_checked);
         assert!(j
             .entries
             .iter()
-            .all(|(e, _)| !e.owner_pass && e.others.is_empty()));
+            .all(|(e, _)| !e.owner_pass && e.others.is_empty() && e.owner_score.is_none()));
         assert_eq!(judge_entries("***", &[], &[]), None);
+    }
+
+    #[test]
+    fn digest_is_fnv1a_64_of_the_entry_bytes() {
+        assert_eq!(digest(b""), "cbf29ce484222325");
+        assert_eq!(digest(b"a"), "af63dc4c8601ec8c");
+        let e = synthetic_entry(1);
+        assert_eq!(digest(&e), digest(&synthetic_entry(1)));
+        let mut changed = e;
+        changed[ENTRY - 1] ^= 1;
+        assert_ne!(digest(&e), digest(&changed));
+        assert_eq!(digest(&e).len(), 16);
     }
 
     #[test]

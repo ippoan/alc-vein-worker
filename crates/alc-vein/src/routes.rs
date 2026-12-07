@@ -1319,8 +1319,9 @@ async fn rotate_device_record(
 /// 覚え込みの記録の覚えの各件が、本人の指か・他の誰かの指かを照らすだけの口 (書き換えない)。判定は rotate の
 /// `study_record` と同じ ([`crate::refine::judge_entries`])。`X-Device-Id` 必須 (422 `device_id_required`)。
 /// 承認済みの module の行が無ければ rotate と同じ 409 `no_approved_module_record`。記録が読めなければ 422
-/// `invalid_study_record`。他の人と見比べられなければ 500 `others_unchecked`。返すのは件の番号・bool・社員 id
-/// (特徴量・点数は返さない)。
+/// `invalid_study_record`。他の人と見比べられなければ 500 `others_unchecked`。返すのは件の番号・bool・社員 id と、
+/// 件の要約 `digest` (件のバイトの FNV-1a 64bit。中身は復元できない) と本人の記録の本との s2 の最大 `owner_score`
+/// (読める本が無ければ null) (特徴量は返さない)。
 ///
 /// `keep: true` のときは、越えた件 (本人と合い、他の誰とも合わない件。rotate の `accepted` と同じ線) のうち、その端末の
 /// 履歴 (`vein_device_record_history`、kind = accepted) に同じ件 (件のバイトで比べる) が無いものを、rotate と同じ形の
@@ -1386,6 +1387,8 @@ async fn study_check(
                 "index": j.index,
                 "owner_pass": j.owner_pass,
                 "others": j.others,
+                "digest": j.digest,
+                "owner_score": j.owner_score,
             })
         })
         .collect();
