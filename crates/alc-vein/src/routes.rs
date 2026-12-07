@@ -118,6 +118,10 @@ pub fn tenant_router() -> Router<VeinState> {
             post(rotate_device_record),
         )
         .route(
+            "/vein/templates/{employee_id}/module/devices/study-check",
+            post(study_check),
+        )
+        .route(
             "/vein/templates/{employee_id}",
             put(upsert_template).delete(delete_template),
         )
@@ -296,6 +300,12 @@ struct RotateBody {
     /// モジュールの覚え込みの記録 (`VEIN SYNC READ <id> STUDY`、base64)。在れば撮った 1 本ではなく、覚えから本人の件を
     /// 選んで入れ替える ([`crate::refine`])
     study_record: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct StudyCheckBody {
+    /// モジュールの覚え込みの記録 (`VEIN SYNC READ <id> STUDY`、base64)
+    study_record: String,
 }
 
 #[derive(Deserialize)]
@@ -1298,6 +1308,78 @@ async fn rotate_device_record(
         "employee_id": employee_id,
         "record": record,
         "updated_at": updated_at,
+    })))
+}
+
+/// 覚え込みの記録の覚えの各件が、本人の指か・他の誰かの指かを照らすだけの口 (書き換えない)。判定は rotate の
+/// `study_record` と同じ ([`crate::refine::judge_entries`])。`X-Device-Id` 必須 (422 `device_id_required`)。
+/// 承認済みの module の行が無ければ rotate と同じ 409 `no_approved_module_record`。記録が読めなければ 422
+/// `invalid_study_record`。他の人と見比べられなければ 500 `others_unchecked`。返すのは件の番号・bool・社員 id だけ
+/// (記録・特徴量・点数は返さない)。Refs ippoan/alc-app#817
+async fn study_check(
+    State(state): State<VeinState>,
+    Extension(TenantId(tenant_id)): Extension<TenantId>,
+    Path(employee_id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(body): Json<StudyCheckBody>,
+) -> Result<Json<Value>, ApiError> {
+    if registered_device_id(&headers)?.is_none() {
+        return Err(unprocessable(
+            "device_id_required",
+            "X-Device-Id (端末の token) が要ります",
+        ));
+    }
+    validate_record(&body.study_record, MAX_STUDY_RECORD_BYTES)?;
+    let bases = state
+        .templates
+        .list(tenant_id, FORMAT_MODULE)
+        .await
+        .map_err(|e| internal_error("vein study-check list", e))?;
+    let base = bases
+        .iter()
+        .find(|r| r.employee_id == employee_id)
+        .ok_or_else(|| {
+            (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "no_approved_module_record",
+                    "message": "承認済みの module の記録が在る乗務員だけ、覚えを照らせます",
+                })),
+            )
+        })?;
+    let devices = state
+        .templates
+        .list_device_records(tenant_id)
+        .await
+        .map_err(|e| internal_error("vein study-check list_device_records", e))?;
+    let approved: Vec<&str> =
+        approved_records(&base.template, devices.iter(), employee_id).collect();
+    let others = others_of(&bases, &devices, employee_id);
+    let judged = crate::refine::judge_entries(&body.study_record, &approved, &others)
+        .ok_or_else(|| unprocessable("invalid_study_record", "覚え込みの記録が読めません"))?;
+    if !judged.others_checked {
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({
+                "error": "others_unchecked",
+                "message": "他の乗務員の記録と見比べられませんでした",
+            })),
+        ));
+    }
+    let entries: Vec<Value> = judged
+        .entries
+        .iter()
+        .map(|(j, _)| {
+            json!({
+                "index": j.index,
+                "owner_pass": j.owner_pass,
+                "others": j.others,
+            })
+        })
+        .collect();
+    Ok(Json(json!({
+        "learned": judged.learned,
+        "entries": entries,
     })))
 }
 

@@ -639,23 +639,27 @@ fn others_hits(
     Ok(out)
 }
 
-/// 特徴量 `charas` の 1 つずつが、他の人の承認済みの記録 `others` のどれにも合格 ([`passes`]) で合わないか
-/// ([`passing_others`] と同じ方法で、相手の組み立ては 1 回だけ)。他の人が居なければ全部 `true`。
+/// 特徴量 `charas` の 1 つずつが、他の人の承認済みの記録 `others` のうち合格 ([`passes`]) で合った人 (id の昇順)
+/// ([`passing_others`] と同じ方法で、相手の組み立ては 1 回だけ)。他の人が居なければ全部空。
 /// 確かめられなければ `Err` (呼び手が「合う人は居ない」と取り違えないように)。
-pub(crate) fn clear_of_others(
+pub(crate) fn others_matching(
     charas: &[[u8; REC_LEN]],
     others: &[(Uuid, String)],
-) -> Result<Vec<bool>, &'static str> {
+) -> Result<Vec<Vec<Uuid>>, &'static str> {
     if others.is_empty() {
-        return Ok(vec![true; charas.len()]);
+        return Ok(vec![vec![]; charas.len()]);
     }
     let gallery = build_gallery(others);
     if let Err(reason) = &gallery {
         return Err(reason);
     }
     Ok(others_hits(&gallery, charas)?
-        .iter()
-        .map(HashSet::is_empty)
+        .into_iter()
+        .map(|hits| {
+            let mut ids: Vec<Uuid> = hits.into_iter().collect();
+            ids.sort();
+            ids
+        })
         .collect())
 }
 
