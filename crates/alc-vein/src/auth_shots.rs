@@ -665,9 +665,17 @@ pub(crate) fn others_matching(
 
 /// 記録 `record_b64` と特徴量 `chara` の 1:1: 合格 ([`passes`]) か と、粗い比較の点数。比べられなければ `None`。
 pub(crate) fn strict_check(record_b64: &str, chara: &[u8]) -> Option<(bool, Option<u32>)> {
+    strict_check_scored(record_b64, chara).map(|(pass, coarse, _)| (pass, coarse))
+}
+
+/// [`strict_check`] と同じ 1:1 に、`chara_verify` の s2 を添える: (合格か, 粗い比較の点数, s2)。比べられなければ `None`。
+pub(crate) fn strict_check_scored(
+    record_b64: &str,
+    chara: &[u8],
+) -> Option<(bool, Option<u32>, u32)> {
     verify(record_b64, &(ShotKind::Chara, chara.to_vec()))
         .ok()
-        .map(|(v, coarse)| (passes(&v, coarse), coarse))
+        .map(|(v, coarse)| (passes(&v, coarse), coarse, u32::from(v.scores[2])))
 }
 
 /// 本人の記録 (その端末へ配る 1 件) との 1:1 の判定 (method = `self`)。記録が無い・読めない場合は `error`
