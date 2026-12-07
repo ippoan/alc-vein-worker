@@ -4998,6 +4998,16 @@ fn counting_entries_needs_readable_records() {
         auth_shots::passing_others(&good, &crowd),
         Err("too_many_templates")
     );
+    // 記録の件の特徴量が壊れていて判定できない (template_to_charas は中身を検査しない)
+    let t = STANDARD.decode(&good).unwrap();
+    let (_, mut plain) = vein_match_search::parse_template(&t).unwrap();
+    plain[0x40 + 2] = plain[0x40 + 2].wrapping_add(1);
+    let broken_entry =
+        STANDARD.encode(vein_match_search::build_template(&plain, 0, 1, &[]).unwrap());
+    assert_eq!(
+        auth_shots::passing_others(&broken_entry, &others),
+        Err("unreadable_entry")
+    );
     // 多い順
     let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
     let others = vec![
