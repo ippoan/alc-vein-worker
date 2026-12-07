@@ -30,6 +30,9 @@ pub struct VeinTemplateRow {
 pub const FORMAT_CHARA: &str = "chara";
 pub const FORMAT_MODULE: &str = "module";
 
+/// 端末の記録の履歴 (`vein_device_record_history.kind`、alc-migrations 230) の種類: 入れ替える前に配っていた記録。
+pub const HISTORY_PREVIOUS: &str = "previous";
+
 /// `GET /vein/templates` の 1 件 (オフライン照合用)。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct VeinTemplateItem {
@@ -369,6 +372,13 @@ pub mod sql {
         auto_approved = EXCLUDED.auto_approved, approved_by_employee_id = NULL
     RETURNING updated_at"#;
 
+    /// 端末の記録の履歴を 1 行足す (追記だけ。生きている社員だけで、居なければ 0 行)。表は alc-migrations 230。
+    /// $1 tenant_id / $2 employee_id / $3 device_id / $4 kind ([`super::HISTORY_PREVIOUS`] 等) / $5 record (base64)。
+    pub const INSERT_DEVICE_RECORD_HISTORY: &str = r#"INSERT INTO vein_device_record_history
+        (tenant_id, employee_id, device_id, kind, record)
+    SELECT e.tenant_id, e.id, $3, $4, $5 FROM employees e
+    WHERE e.tenant_id = $1 AND e.id = $2 AND e.deleted_at IS NULL"#;
+
     /// テナントの、承認済みの module の行が在る生きている乗務員の端末ごとの記録 (1 回で全員分)。
     /// $1 tenant_id → employee_id, device_id, record, updated_at。
     pub const LIST_DEVICE_RECORDS: &str = r#"SELECT d.employee_id, d.device_id, d.record, d.updated_at
@@ -668,6 +678,18 @@ pub trait VeinTemplatesRepository: Send + Sync {
         device_id: &str,
         record: &str,
         approval: DeviceApproval,
+    ) -> Result<Option<DateTime<Utc>>, DbError>;
+
+    /// 端末 `device_id` の記録を `record` に入れ替える (承認済みとして預ける)。同じ transaction で、入れ替える前に
+    /// 配っていた記録 `previous` を履歴 (`vein_device_record_history`、kind = [`HISTORY_PREVIOUS`]) に 1 行足す。
+    /// `Ok(None)` = 承認済みの module の行が在る生きている乗務員が居ない (何も書かない。409 に写す)。
+    async fn replace_device_record(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+        device_id: &str,
+        previous: &str,
+        record: &str,
     ) -> Result<Option<DateTime<Utc>>, DbError>;
 
     /// テナントの端末ごとの記録 (承認済みの module の行が在る乗務員の、承認済みの分。古い順)。

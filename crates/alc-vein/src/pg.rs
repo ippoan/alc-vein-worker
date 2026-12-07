@@ -29,7 +29,7 @@ use crate::repo::{
     sql, ApprovalItem, ApproveByEmployee, BiometricConsentItem, CollisionNotice,
     ConsentExclusionItem, DeviceApproval, DeviceExclusionItem, DeviceRecordRow,
     DeviceRecordStateRow, PendingModuleItem, RecordTrimItem, RecordTrimRow, VeinTemplateRow,
-    VeinTemplatesRepository, FORMAT_MODULE,
+    VeinTemplatesRepository, FORMAT_MODULE, HISTORY_PREVIOUS,
 };
 use crate::report::{self, Enrolled, Facts, Mismatch, Other, Owner, REPORT_GROUP};
 
@@ -333,6 +333,41 @@ pub async fn upsert_device_record(
         .await?;
     }
     Ok(Some(row.get(0)))
+}
+
+/// [`upsert_device_record`] (承認済み) と、入れ替える前の記録の履歴 [`sql::INSERT_DEVICE_RECORD_HISTORY`]
+/// ([`HISTORY_PREVIOUS`])。`Ok(None)` = 承認済みの module の行が在る乗務員が居ない (履歴も足さない)。
+pub async fn replace_device_record(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    employee_id: Uuid,
+    device_id: &str,
+    previous: &str,
+    record: &str,
+) -> Result<Option<DateTime<Utc>>, tokio_postgres::Error> {
+    let updated_at = upsert_device_record(
+        tx,
+        tenant_id,
+        employee_id,
+        device_id,
+        record,
+        DeviceApproval::Approved,
+    )
+    .await?;
+    if updated_at.is_some() {
+        tx.execute_typed(
+            sql::INSERT_DEVICE_RECORD_HISTORY,
+            &[
+                (&tenant_id, Type::UUID),
+                (&employee_id, Type::UUID),
+                (&device_id, Type::TEXT),
+                (&HISTORY_PREVIOUS, Type::TEXT),
+                (&previous, Type::TEXT),
+            ],
+        )
+        .await?;
+    }
+    Ok(updated_at)
 }
 
 /// [`sql::LIST_DEVICE_RECORDS`]。
@@ -1290,6 +1325,36 @@ impl VeinTemplatesRepository for PgVeinTemplates {
                 Box::pin(async move {
                     upsert_device_record(tx, tenant_id, employee_id, &device_id, &record, approval)
                         .await
+                })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn replace_device_record(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+        device_id: &str,
+        previous: &str,
+        record: &str,
+    ) -> Result<Option<DateTime<Utc>>, DbError> {
+        let device_id = device_id.to_owned();
+        let previous = previous.to_owned();
+        let record = record.to_owned();
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move {
+                    replace_device_record(
+                        tx,
+                        tenant_id,
+                        employee_id,
+                        &device_id,
+                        &previous,
+                        &record,
+                    )
+                    .await
                 })
             })
             .await

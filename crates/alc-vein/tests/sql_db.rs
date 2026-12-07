@@ -877,6 +877,25 @@ async fn device_records_are_composed_per_device_and_follow_the_base_row() {
         mixed(&rec2b, &rec3)
     );
 
+    // 入れ替え (rotate): 承認済みの module の行が無い乗務員・別テナントには入れ替えず、履歴も足さない
+    for (t, id) in [(a, suzuki), (a, sato), (b, yamada)] {
+        assert_eq!(
+            r.replace_device_record(t, id, "kiosk-3", &rec3, &rec2)
+                .await
+                .unwrap(),
+            None
+        );
+    }
+    // 入れ替えると、入れ替える前に配っていた記録を履歴 (previous) に 1 行残す
+    let replaced = r
+        .replace_device_record(a, yamada, "kiosk-3", &rec3, &rec2)
+        .await
+        .unwrap()
+        .unwrap();
+    let kiosk3 = r.list_device_records(a).await.unwrap();
+    let kiosk3 = kiosk3.iter().find(|d| d.device_id == "kiosk-3").unwrap();
+    assert_eq!((&kiosk3.record, kiosk3.updated_at), (&rec2, replaced));
+
     // 別テナントには出ない
     assert_eq!(r.list_device_records(b).await.unwrap(), vec![]);
     // 元の行が承認待ちに戻る (端末の鍵の無い登録し直し) と一覧から外れる (端末ごとの記録は残る)
@@ -904,8 +923,42 @@ async fn device_records_are_composed_per_device_and_follow_the_base_row() {
     repo.close().await;
     let mut chk = db.client(APP_ROLE).await;
     assert_eq!(device_record_count(&mut chk.inner, a, yamada).await, 0);
+    // 入れ替えの履歴は削除しても残る (追記だけ。alc-migrations 230)。別テナントからは見えない
+    assert_eq!(
+        device_record_history(&mut chk.inner, a).await,
+        vec![(
+            yamada,
+            "kiosk-3".to_string(),
+            "previous".to_string(),
+            rec3.clone()
+        )]
+    );
+    assert_eq!(device_record_history(&mut chk.inner, b).await, vec![]);
     chk.close().await;
     db.shutdown();
+}
+
+/// テナントの端末の記録の履歴 (乗務員, 端末, kind, 記録)。足した順
+async fn device_record_history(
+    db: &mut PgClient,
+    tenant_id: Uuid,
+) -> Vec<(Uuid, String, String, String)> {
+    db.tenant_tx(tenant_id, move |tx| {
+        Box::pin(async move {
+            let rows = tx
+                .query_typed(
+                    "SELECT employee_id, device_id, kind, record FROM vein_device_record_history WHERE tenant_id = $1 ORDER BY created_at, id",
+                    &[(&tenant_id, Type::UUID)],
+                )
+                .await?;
+            Ok(rows
+                .iter()
+                .map(|row| (row.get(0), row.get(1), row.get(2), row.get(3)))
+                .collect::<Vec<(Uuid, String, String, String)>>())
+        })
+    })
+    .await
+    .unwrap()
 }
 
 /// module の記録を端末の鍵で登録する (承認待ちのまま)。`updated_at` を返す。

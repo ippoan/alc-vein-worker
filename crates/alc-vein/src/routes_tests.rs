@@ -26,6 +26,7 @@ use crate::repo::{
     ApprovalItem, ApproveByEmployee, BiometricConsentItem, CollisionNotice, ConsentExclusionItem,
     DeviceApproval, DeviceExclusionItem, DeviceRecordRow, DeviceRecordStateRow, PendingModuleItem,
     RecordTrimItem, RecordTrimRow, VeinTemplateRow, VeinTemplatesRepository, FORMAT_MODULE,
+    HISTORY_PREVIOUS,
 };
 use crate::VeinState;
 
@@ -55,8 +56,10 @@ struct FakeRepo {
     conflict: AtomicBool,
     /// list_device_records だけを DB エラーにする。
     fail_device_list: AtomicBool,
-    /// upsert_device_record だけを DB エラーにする。
+    /// upsert_device_record (と replace_device_record) だけを DB エラーにする。
     fail_device_upsert: AtomicBool,
+    /// 端末の記録の履歴 (乗務員, 端末, kind, 記録)。足した順
+    history: Mutex<Vec<(Uuid, String, &'static str, String)>>,
     /// update_learned の呼び出し (id, 読んだ updated_at)。
     learned_calls: Mutex<Vec<(Uuid, DateTime<Utc>)>>,
     /// 保存した認証ログの撮影 (保存時刻つき。古い順)。
@@ -455,6 +458,34 @@ impl VeinTemplatesRepository for FakeRepo {
         });
         self.set_device_approval(employee_id, device_id, approval);
         Ok(Some(now))
+    }
+
+    async fn replace_device_record(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+        device_id: &str,
+        previous: &str,
+        record: &str,
+    ) -> Result<Option<DateTime<Utc>>, DbError> {
+        let updated_at = self
+            .upsert_device_record(
+                tenant_id,
+                employee_id,
+                device_id,
+                record,
+                DeviceApproval::Approved,
+            )
+            .await?;
+        if updated_at.is_some() {
+            self.history.lock().unwrap().push((
+                employee_id,
+                device_id.to_string(),
+                HISTORY_PREVIOUS,
+                previous.to_string(),
+            ));
+        }
+        Ok(updated_at)
     }
 
     async fn list_device_records(&self, _tenant_id: Uuid) -> Result<Vec<DeviceRecordRow>, DbError> {
@@ -2621,6 +2652,7 @@ async fn rotate_puts_the_fresh_one_first_and_drops_the_oldest_once_full() {
     let base = template_of_seeds(&[1, 2, 3, 4]);
     let id = approved_module(&repo, "山田", &base, Some("kiosk-1"));
     let pick = json!("own");
+    let mut served = base.clone();
 
     // 1 回目: 撮った 1 件 + 配っている元の行の 4 件 = 5 件 (まだ落とさない)
     let (status, v) = rotate(
@@ -2641,6 +2673,12 @@ async fn rotate_puts_the_fresh_one_first_and_drops_the_oldest_once_full() {
     assert_eq!(listed["templates"][0]["record"], first);
     assert_eq!(listed["templates"][0]["source"], "own");
     assert_eq!(listed["templates"][0]["updated_at"], v["updated_at"]);
+    // 入れ替える前に配っていた記録 (元の行) を履歴に残す
+    assert_eq!(
+        repo.history.lock().unwrap().last().unwrap(),
+        &(id, "kiosk-9".to_string(), "previous", served.clone())
+    );
+    served = first;
 
     // 2 回目で 6 件、3 回目からは一番古い (末尾の) 1 件が落ちる
     for (seed, expect) in [
@@ -2657,7 +2695,15 @@ async fn rotate_puts_the_fresh_one_first_and_drops_the_oldest_once_full() {
         assert_eq!(status, StatusCode::OK);
         let want: Vec<_> = expect.into_iter().map(c).collect();
         assert_eq!(charas_of(v["record"].as_str().unwrap()), want);
+        // 前の回に預けた記録が、入れ替える前の記録として残る
+        assert_eq!(
+            repo.history.lock().unwrap().last().unwrap(),
+            &(id, "kiosk-9".to_string(), "previous", served.clone())
+        );
+        served = v["record"].as_str().unwrap().to_string();
     }
+    // 履歴は回ごとに 1 行ずつ足すだけ (消さない)
+    assert_eq!(repo.history.lock().unwrap().len(), 3);
     // 元の行と他の端末の記録には触らない
     assert_eq!(repo.template_of(id), base);
     assert_eq!(repo.device_records.lock().unwrap().len(), 1);
@@ -2723,6 +2769,8 @@ async fn rotate_db_errors_are_500() {
         rotate(&repo, id, Some(b"kiosk-9"), body.clone()).await.0,
         StatusCode::INTERNAL_SERVER_ERROR
     );
+    // 入れ替えられなかったら履歴も足さない
+    assert!(repo.history.lock().unwrap().is_empty());
     repo.fail_device_upsert.store(false, Ordering::SeqCst);
     repo.fail.store(true, Ordering::SeqCst);
     assert_eq!(
@@ -5761,8 +5809,9 @@ async fn rotate_keeps_the_trimmed_record_while_it_is_in_effect() {
         (&json!(b), &json!(trimmed.trimmed_record), &json!("trimmed"))
     );
     assert_eq!(v["updated_at"], json!(trimmed.created_at));
-    // 入れ替えも預かりもしない
+    // 入れ替えも預かりも、履歴への書き込みもしない
     assert!(repo.device_records.lock().unwrap().is_empty());
+    assert!(repo.history.lock().unwrap().is_empty());
     // 他の端末は今までどおり入れ替える
     let (status, v) = rotate(
         &repo,

@@ -1210,17 +1210,12 @@ async fn rotate_device_record(
     let served = serve_for_device(base, &own, &requester, pick_own, None);
     let record = rotate_records(&body.record, &served.record)
         .ok_or_else(|| unprocessable("invalid_module_record", "記録を組み直せません"))?;
+    // 入れ替える前に配っていた記録は、履歴に残してから入れ替える (消さない。Refs ippoan/alc-app#817)
     let updated_at = state
         .templates
-        .upsert_device_record(
-            tenant_id,
-            employee_id,
-            &requester,
-            &record,
-            DeviceApproval::Approved,
-        )
+        .replace_device_record(tenant_id, employee_id, &requester, &served.record, &record)
         .await
-        .map_err(|e| internal_error("vein rotate upsert_device_record", e))?
+        .map_err(|e| internal_error("vein rotate replace_device_record", e))?
         .ok_or_else(no_record)?;
     Ok(Json(json!({
         "employee_id": employee_id,
