@@ -305,6 +305,9 @@ cargo test -p alc-vein --test sql_db
   乗務員にだけ足せる (無ければ 409) / 同じ端末は差し替え / `X-Device-Id` つきの `GET /vein/module-templates` が端末向けに
   「その端末の 3 件 + 他の端末の最新 3 件」へ混ぜる (`composed: true`。ヘッダ無しは元の行のまま) / 別テナントに出ない /
   元の行が承認待ちに戻ると一覧から外れ、`DELETE` で一緒に消える (Refs ippoan/alc-app#558)
+- 端末の記録の履歴 (`vein_device_record_history`、alc-migrations 230) は足すだけで、削除しても残る / 1 人の 1 端末の 1 種類を新しい順に
+  上限まで読める (`POST /vein/templates/{employee_id}/module/devices/study-check` の `keep: true` が、その端末で越えた覚えの件
+  (kind = accepted) を足していく元。別の端末・別の種類・別テナントは混ざらない) (Refs ippoan/alc-app#817)
 - `current_user` が繋いだロールであること / DB のエラーが `DbError::Other` (message と SQLSTATE) になり、失敗した transaction が
   残らないこと / 接続が切れているときの `DbError::Other`
 

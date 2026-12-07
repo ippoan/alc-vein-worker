@@ -308,32 +308,161 @@ pub fn refine(
     })
 }
 
-/// テスト用の合成の覚え込みの記録 (本物の指の記録は使わない)。登録は種 `registered`、覚えは種 `learned`
-/// (`None` は空の件)。覚えの 4〜6 件目はモジュールと同じく 0xc バイト後ろにずらして置く。`learned` が空なら覚えの領域を付けない。
-#[cfg(test)]
-pub(crate) fn synthetic_study(registered: &[u64], learned: &[Option<u64>]) -> String {
-    use crate::matcher::{enroll_template, synth};
-    let plain_of = |seeds: &[u64]| {
-        let charas: Vec<Vec<u8>> = seeds.iter().map(|s| synth::chara(*s)).collect();
-        let t = STANDARD.decode(enroll_template(&charas).unwrap()).unwrap();
-        parse_template(&t).unwrap().1
-    };
-    let mut plain = plain_of(registered);
-    plain.truncate(REC_SIZE);
+/// 端末ごとに足していく覚えの件数の上限 (モジュールの覚えの枠と同じ)。超えたら一番古い件から外す。
+pub const KEEP_MAX: usize = MAXUPD;
+
+/// 端末ごとに足していく覚え ([`keep`]) で組む覚え込みの記録の外側の層の mode (0 = 層なし)。
+/// alc-app#817 の実機で書き戻せたと確かめたのは mode 0 の覚え込みの記録だけ。
+pub const KEEP_MODE: u8 = 0;
+
+/// 登録部 `registered` (記録の平文の先頭 [`REC_SIZE`]) と覚えの件 `learned` (覚えの順、最大 [`MAXUPD`] 件) で、
+/// 覚え込みの記録 (base64) を組む。見出しは登録部のまま、覚えの領域は [`UPDATE_MAGIC`] と +0xd に件数。
+/// `mode` は外側の層 ([`build_template`] の mode。0 = 層なし / 1 = AES のみ)。モジュールへ書き戻すのは
+/// [`KEEP_MODE`] (実機で書き戻せたと確かめたのは mode 0 だけ。Refs ippoan/alc-app#817)。
+/// `shifted` なら 4〜6 件目 (k >= 3) を 0xc バイト後ろへずらして置く (モジュールが保存した形。はみ出す所は捨てる)。
+/// モジュールへ書き戻すときはずらさない (モジュールは保存するときに自分でずらす。Refs ippoan/alc-app#817)。
+/// `learned` が空なら覚えの領域を付けない。登録部が短い・件が多すぎれば `None`。
+pub fn compose_study(
+    registered: &[u8],
+    learned: &[[u8; ENTRY]],
+    shifted: bool,
+    mode: u8,
+) -> Option<String> {
+    let mut plain = registered.get(..REC_SIZE)?.to_vec();
     if !learned.is_empty() {
         let mut upd = vec![0u8; REC_SIZE];
         upd[0..2].copy_from_slice(&UPDATE_MAGIC.to_le_bytes());
-        upd[0xd] = learned.len() as u8;
-        for (k, seed) in learned.iter().enumerate() {
-            let Some(seed) = seed else { continue };
-            let one = plain_of(&[*seed]);
-            let off = 0x40 + k * ENTRY + if k >= SHIFTED_FROM { SHIFT } else { 0 };
+        upd[0xd] = u8::try_from(learned.len())
+            .ok()
+            .filter(|n| usize::from(*n) <= MAXUPD)?;
+        for (k, e) in learned.iter().enumerate() {
+            let off = 0x40
+                + k * ENTRY
+                + if shifted && k >= SHIFTED_FROM {
+                    SHIFT
+                } else {
+                    0
+                };
             let end = (off + ENTRY).min(REC_SIZE);
-            upd[off..end].copy_from_slice(&one[0x40..0x40 + (end - off)]);
+            upd[off..end].copy_from_slice(&e[..end - off]);
         }
         plain.extend_from_slice(&upd);
     }
-    STANDARD.encode(build_template(&plain, 0, 1, &[]).unwrap())
+    build_template(&plain, 0, mode, &[])
+        .ok()
+        .map(|t| STANDARD.encode(t))
+}
+
+/// 端末ごとに足していく覚え ([`keep`]) の結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Kept {
+    /// 履歴 (kind = accepted) に足す記録 (越えた件のうち、その端末の履歴に同じ件が無いもの。1 件だけの記録、base64。足す順)
+    pub append: Vec<String>,
+    /// 端末に配っている登録部と、その端末で越えた覚えの件 (新しい方から [`KEEP_MAX`] 件、古い順) で組んだ覚え込みの記録
+    /// ([`KEEP_MODE`] = mode 0、base64。4〜6 件目はずらさない)。件が無ければ `None`
+    pub study: Option<String>,
+    /// `study` の覚えの件数
+    pub kept: usize,
+}
+
+/// 越えた件 (本人と合い、他の人と見比べられて誰とも合わない件。[`refine`] の「いい件」と同じ線) を、その端末の覚えに足す。
+/// `served` は端末に配っている記録 (base64)、`history` はその端末の kind = accepted の履歴 (新しい順、base64)。
+/// 件の同じ・違うは件 ([`ENTRY`] バイト) で比べる (履歴の記録は見出しが記録ごとに違うため、記録全体では比べない)。
+/// 読めない履歴の行は飛ばす。`served` が読めなければ `None`。
+pub fn keep(served: &str, judged: &StudyJudge, history: &[String]) -> Option<Kept> {
+    let registered = parse_template(&STANDARD.decode(served).ok()?).ok()?.1;
+    let served = record_entries(served)?;
+    let old: Vec<[u8; ENTRY]> = history
+        .iter()
+        .filter_map(|r| record_entries(r)?.entries.into_iter().next())
+        .collect();
+    let mut new: Vec<[u8; ENTRY]> = Vec::new();
+    for (j, e) in &judged.entries {
+        let passed = j.owner_pass && j.others.is_empty() && judged.others_checked;
+        if passed && !old.contains(e) && !new.contains(e) {
+            new.push(*e);
+        }
+    }
+    let append = new
+        .iter()
+        .filter_map(|e| assemble(&served.head, std::slice::from_ref(e)))
+        .collect();
+    // 新しい順 (今回足す件は後に足すものほど新しい) に並べ、同じ件を除いて新しい方から KEEP_MAX 件、古い順に戻す
+    let mut newest: Vec<[u8; ENTRY]> = Vec::new();
+    for e in new.iter().rev().chain(&old) {
+        if newest.len() < KEEP_MAX && !newest.contains(e) {
+            newest.push(*e);
+        }
+    }
+    newest.reverse();
+    let study = if newest.is_empty() {
+        None
+    } else {
+        Some(compose_study(&registered, &newest, false, KEEP_MODE)?)
+    };
+    Some(Kept {
+        append,
+        study,
+        kept: newest.len(),
+    })
+}
+
+/// テスト用の合成の覚え込みの記録 (本物の指の記録は使わない)。登録は種 `registered`、覚えは種 `learned`
+/// (`None` は空の件)。覚えの 4〜6 件目はモジュールと同じく 0xc バイト後ろにずらして置く ([`compose_study`] のずらす側)。
+/// `learned` が空なら覚えの領域を付けない。
+#[cfg(test)]
+pub(crate) fn synthetic_study(registered: &[u64], learned: &[Option<u64>]) -> String {
+    let entries: Vec<[u8; ENTRY]> = learned
+        .iter()
+        .map(|s| s.map_or([0u8; ENTRY], synthetic_entry))
+        .collect();
+    compose_study(&synthetic_plain(registered), &entries, true, 1).unwrap()
+}
+
+/// テスト用: 種 `seeds` の記録の平文 (先頭 [`REC_SIZE`])。
+#[cfg(test)]
+pub(crate) fn synthetic_plain(seeds: &[u64]) -> Vec<u8> {
+    use crate::matcher::{enroll_template, synth};
+    let charas: Vec<Vec<u8>> = seeds.iter().map(|s| synth::chara(*s)).collect();
+    let t = STANDARD.decode(enroll_template(&charas).unwrap()).unwrap();
+    let mut plain = parse_template(&t).unwrap().1;
+    plain.truncate(REC_SIZE);
+    plain
+}
+
+/// テスト用: 種 `seed` の 1 件。
+#[cfg(test)]
+pub(crate) fn synthetic_entry(seed: u64) -> [u8; ENTRY] {
+    let plain = synthetic_plain(&[seed]);
+    let mut e = [0u8; ENTRY];
+    e.copy_from_slice(&plain[0x40..0x40 + ENTRY]);
+    e
+}
+
+/// テスト用: ずらさずに組んだ覚え込みの記録 (書き戻す形) を、モジュールが保存したときの形 (4〜6 件目を 0xc 後ろへ) にする。
+#[cfg(test)]
+pub(crate) fn module_saved(study: &str) -> String {
+    let (_, plain) = parse_template(&STANDARD.decode(study).unwrap()).unwrap();
+    let upd = &plain[REC_SIZE..];
+    let entries: Vec<[u8; ENTRY]> = (0..usize::from(upd[0xd]))
+        .map(|k| {
+            upd[0x40 + k * ENTRY..0x40 + (k + 1) * ENTRY]
+                .try_into()
+                .unwrap()
+        })
+        .collect();
+    compose_study(&plain[..REC_SIZE], &entries, true, 1).unwrap()
+}
+
+/// テスト用: ずらさずに組んだ覚え込みの記録の覚えの件の特徴量 (モジュールが保存した形にしてから [`study_entries`] で読む)。
+#[cfg(test)]
+pub(crate) fn kept_charas(study: &str) -> Vec<Vec<u8>> {
+    study_entries(&STANDARD.decode(module_saved(study)).unwrap())
+        .unwrap()
+        .1
+        .iter()
+        .map(|(_, e)| e[..REC_LEN].to_vec())
+        .collect()
 }
 
 #[cfg(test)]
@@ -451,5 +580,155 @@ mod tests {
         // 読めない記録
         assert_eq!(refine("AAEC", &study, &[], &[]), None);
         assert_eq!(refine(&served, "***", &[], &[]), None);
+    }
+
+    fn judged(study: &str, own: &[&str], others: &[(Uuid, String)]) -> StudyJudge {
+        judge_entries(study, own, others).unwrap()
+    }
+
+    #[test]
+    fn compose_study_for_writing_back_reads_back_after_the_module_shifts_it() {
+        let registered = synthetic_plain(&[1, 2]);
+        let entries: Vec<[u8; ENTRY]> = (11..17).map(synthetic_entry).collect();
+        let unshifted = compose_study(&registered, &entries, false, KEEP_MODE).unwrap();
+        // 書き戻す形は詰めたまま (4 件目も 0x40 + 3 * ENTRY から)
+        let (hdr, plain) = parse_template(&STANDARD.decode(&unshifted).unwrap()).unwrap();
+        // 書き戻す形は mode 0 (層なし)。parse_template で読み戻せる
+        assert_eq!(hdr.mode, 0);
+        assert_eq!(hdr.plain_len as usize, 2 * REC_SIZE);
+        assert_eq!(&plain[..REC_SIZE], &registered[..]);
+        let upd = &plain[REC_SIZE..];
+        assert_eq!(u16::from_le_bytes([upd[0], upd[1]]), UPDATE_MAGIC);
+        assert_eq!(upd[0xd], 6);
+        assert_eq!(&upd[0x40 + 3 * ENTRY..0x40 + 4 * ENTRY], &entries[3][..]);
+        // モジュールが保存した形 (4〜6 件目を 0xc 後ろへ) を読むと元の件の列に戻る (6 件目ははみ出す 0xc バイトだけ 0)
+        let saved = module_saved(&unshifted);
+        let (learned, got) = study_entries(&STANDARD.decode(&saved).unwrap()).unwrap();
+        assert_eq!(learned, 6);
+        assert_eq!(
+            got.iter().map(|(k, _)| *k).collect::<Vec<_>>(),
+            [0, 1, 2, 3, 4, 5]
+        );
+        for (k, (_, e)) in got.iter().enumerate() {
+            let keep = if k == 5 { ENTRY - SHIFT } else { ENTRY };
+            assert_eq!(&e[..keep], &entries[k][..keep]);
+            assert!(e[keep..].iter().all(|b| *b == 0));
+        }
+        // ずらす側は synthetic_study と同じ
+        let seeds: Vec<Option<u64>> = (11..17).map(Some).collect();
+        assert_eq!(saved, synthetic_study(&[1, 2], &seeds));
+        // 覚えが無ければ覚えの領域を付けない。件が多すぎる・登録部が短ければ組まない
+        let bare = compose_study(&registered, &[], false, KEEP_MODE).unwrap();
+        assert_eq!(
+            parse_template(&STANDARD.decode(bare).unwrap())
+                .unwrap()
+                .1
+                .len(),
+            REC_SIZE
+        );
+        assert_eq!(
+            compose_study(&registered, &[entries[0]; 7], false, KEEP_MODE),
+            None
+        );
+        assert_eq!(
+            compose_study(&registered[..0x40], &entries, false, KEEP_MODE),
+            None
+        );
+        // 層の mode は引数どおり (1 = AES のみも読み戻せる)
+        let aes = compose_study(&registered, &entries, false, 1).unwrap();
+        let (hdr, plain1) = parse_template(&STANDARD.decode(&aes).unwrap()).unwrap();
+        assert_eq!(hdr.mode, 1);
+        assert_eq!(plain1, plain);
+    }
+
+    #[test]
+    fn keep_adds_new_passed_entries_and_keeps_the_newest_six() {
+        let served = record(&[1, 2, 3, 4, 5, 6]);
+        let own = [served.as_str()];
+        let other = [(Uuid::new_v4(), record(&[8, 8, 8]))];
+        // 越えるのは本人の 1〜6 (同じ件の 2 回目は 1 回に数える)。他の人 (8)・どちらでもない (9) は足さない
+        let study = synthetic_study(
+            &[1],
+            &[Some(1), Some(8), Some(2), Some(1), Some(9), Some(3)],
+        );
+        let k = keep(&served, &judged(&study, &own, &other), &[]).unwrap();
+        assert_eq!(k.append.len(), 3);
+        for (a, s) in k.append.iter().zip([1, 2, 3]) {
+            assert_eq!(seeds_of(a), seeds_of(&record(&[s])));
+        }
+        assert_eq!(k.kept, 3);
+        let study_out = k.study.unwrap();
+        let registered = parse_template(&STANDARD.decode(&served).unwrap())
+            .unwrap()
+            .1;
+        let got = parse_template(&STANDARD.decode(&study_out).unwrap())
+            .unwrap()
+            .1;
+        assert_eq!(&got[..REC_SIZE], &registered[..REC_SIZE]);
+        let want: Vec<Vec<u8>> = [1, 2, 3]
+            .iter()
+            .map(|s| seeds_of(&record(&[*s]))[0].to_vec())
+            .collect();
+        assert_eq!(kept_charas(&study_out), want);
+
+        // 履歴 (新しい順) に在る件は足さない。新しい方から 6 件を古い順に。読めない行は飛ばす
+        let history: Vec<String> = k
+            .append
+            .iter()
+            .rev()
+            .cloned()
+            .chain(["AAEC".to_owned()])
+            .collect();
+        let study = synthetic_study(&[1], &[Some(3), Some(4), Some(5), Some(6)]);
+        let k = keep(&served, &judged(&study, &own, &other), &history).unwrap();
+        assert_eq!(k.append.len(), 3);
+        assert_eq!(k.kept, 6);
+        let want: Vec<Vec<u8>> = [1, 2, 3, 4, 5, 6]
+            .iter()
+            .map(|s| seeds_of(&record(&[*s]))[0].to_vec())
+            .collect();
+        assert_eq!(kept_charas(k.study.as_deref().unwrap()), want);
+        // 7 件目で一番古い件 (1) が外れる (履歴は消さない = 呼び手が足すだけ)
+        let history: Vec<String> = k
+            .append
+            .iter()
+            .rev()
+            .chain(history.iter())
+            .cloned()
+            .collect();
+        let served7 = record(&[1, 2, 3, 4, 5, 7]);
+        let own7 = [served7.as_str(), served.as_str()];
+        let study = synthetic_study(&[1], &[Some(7)]);
+        let k = keep(&served, &judged(&study, &own7, &other), &history).unwrap();
+        assert_eq!((k.append.len(), k.kept), (1, 6));
+        let want: Vec<Vec<u8>> = [2, 3, 4, 5, 6, 7]
+            .iter()
+            .map(|s| seeds_of(&record(&[*s]))[0].to_vec())
+            .collect();
+        assert_eq!(kept_charas(k.study.as_deref().unwrap()), want);
+    }
+
+    #[test]
+    fn keep_without_passed_entries_composes_nothing() {
+        let served = record(&[1, 2]);
+        let study = synthetic_study(&[1], &[Some(9)]);
+        let k = keep(&served, &judged(&study, &[&served], &[]), &[]).unwrap();
+        assert_eq!(
+            k,
+            Kept {
+                append: vec![],
+                study: None,
+                kept: 0
+            }
+        );
+        // 他の人と見比べられなければ越えない
+        let study = synthetic_study(&[1], &[Some(1)]);
+        let broken = [(Uuid::new_v4(), "AAEC".to_owned())];
+        let k = keep(&served, &judged(&study, &[&served], &broken), &[]).unwrap();
+        assert_eq!(k.kept, 0);
+        // 配っている記録が読めなければ組まない
+        let j = judged(&study, &[&served], &[]);
+        assert_eq!(keep("AAEC", &j, &[]), None);
+        assert_eq!(keep("***", &j, &[]), None);
     }
 }

@@ -244,6 +244,24 @@ impl VeinTemplatesRepository for WorkerVeinTemplatesRepository {
         .await
     }
 
+    async fn list_device_record_history(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+        device_id: &str,
+        kind: &'static str,
+        limit: i64,
+    ) -> Result<Vec<String>, DbError> {
+        self.timed(self.inner.list_device_record_history(
+            tenant_id,
+            employee_id,
+            device_id,
+            kind,
+            limit,
+        ))
+        .await
+    }
+
     async fn list_device_records(&self, tenant_id: Uuid) -> Result<Vec<DeviceRecordRow>, DbError> {
         self.timed(self.inner.list_device_records(tenant_id)).await
     }

@@ -405,6 +405,30 @@ async fn insert_history(
     Ok(())
 }
 
+/// [`sql::LIST_DEVICE_RECORD_HISTORY`]。
+pub async fn list_device_record_history(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    employee_id: Uuid,
+    device_id: &str,
+    kind: &str,
+    limit: i64,
+) -> Result<Vec<String>, tokio_postgres::Error> {
+    let rows = tx
+        .query_typed(
+            sql::LIST_DEVICE_RECORD_HISTORY,
+            &[
+                (&tenant_id, Type::UUID),
+                (&employee_id, Type::UUID),
+                (&device_id, Type::TEXT),
+                (&kind, Type::TEXT),
+                (&limit, Type::INT8),
+            ],
+        )
+        .await?;
+    Ok(rows.into_iter().map(|r| r.get(0)).collect())
+}
+
 /// [`sql::LIST_DEVICE_RECORDS`]。
 pub async fn list_device_records(
     tx: &TenantTx<'_>,
@@ -1409,6 +1433,27 @@ impl VeinTemplatesRepository for PgVeinTemplates {
             .tenant_tx(tenant_id, move |tx| {
                 Box::pin(async move {
                     append_device_record_history(tx, tenant_id, employee_id, &device_id, &rows)
+                        .await
+                })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn list_device_record_history(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+        device_id: &str,
+        kind: &'static str,
+        limit: i64,
+    ) -> Result<Vec<String>, DbError> {
+        let device_id = device_id.to_owned();
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move {
+                    list_device_record_history(tx, tenant_id, employee_id, &device_id, kind, limit)
                         .await
                 })
             })

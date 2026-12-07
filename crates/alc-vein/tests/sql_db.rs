@@ -907,6 +907,41 @@ async fn device_records_are_composed_per_device_and_follow_the_base_row() {
     r.append_device_record_history(b, yamada, "kiosk-3", vec![("study", rec2b.clone())])
         .await
         .unwrap();
+    // 端末の覚え (study-check の keep) が読む履歴: 1 人の 1 端末の 1 種類を新しい順に、上限まで。
+    // 後の transaction で足した accepted が先。別の端末・別の種類・別テナントは混ざらない
+    r.append_device_record_history(a, yamada, "kiosk-3", vec![("accepted", rec2.clone())])
+        .await
+        .unwrap();
+    assert_eq!(
+        r.list_device_record_history(a, yamada, "kiosk-3", "accepted", 30)
+            .await
+            .unwrap(),
+        vec![rec2.clone(), rec3.clone()]
+    );
+    assert_eq!(
+        r.list_device_record_history(a, yamada, "kiosk-3", "accepted", 1)
+            .await
+            .unwrap(),
+        vec![rec2.clone()]
+    );
+    assert_eq!(
+        r.list_device_record_history(a, yamada, "kiosk-3", "study", 30)
+            .await
+            .unwrap(),
+        vec![rec2b.clone()]
+    );
+    assert_eq!(
+        r.list_device_record_history(a, yamada, "kiosk-1", "accepted", 30)
+            .await
+            .unwrap(),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        r.list_device_record_history(b, yamada, "kiosk-3", "accepted", 30)
+            .await
+            .unwrap(),
+        Vec::<String>::new()
+    );
 
     // 別テナントには出ない
     assert_eq!(r.list_device_records(b).await.unwrap(), vec![]);
@@ -950,6 +985,7 @@ async fn device_records_are_composed_per_device_and_follow_the_base_row() {
         row("previous", &rec3),
         row("study", &rec2b),
         row("accepted", &rec3),
+        row("accepted", &rec2),
     ];
     want.sort();
     assert_eq!(history, want);

@@ -504,6 +504,26 @@ impl VeinTemplatesRepository for FakeRepo {
         Ok(())
     }
 
+    async fn list_device_record_history(
+        &self,
+        _tenant_id: Uuid,
+        employee_id: Uuid,
+        device_id: &str,
+        kind: &'static str,
+        limit: i64,
+    ) -> Result<Vec<String>, DbError> {
+        self.check()?;
+        self.check_exclusion("list_device_record_history")?;
+        let history = self.history.lock().unwrap();
+        Ok(history
+            .iter()
+            .rev()
+            .filter(|h| h.0 == employee_id && h.1 == device_id && h.2 == kind)
+            .take(usize::try_from(limit).unwrap())
+            .map(|h| h.3.clone())
+            .collect())
+    }
+
     async fn list_device_records(&self, _tenant_id: Uuid) -> Result<Vec<DeviceRecordRow>, DbError> {
         self.check()?;
         if self.fail_device_list.load(Ordering::SeqCst) {
@@ -2910,17 +2930,200 @@ async fn study_check(
     device: Option<&[u8]>,
     study: &str,
 ) -> (StatusCode, Value) {
+    study_check_body(repo, id, device, json!({ "study_record": study })).await
+}
+
+/// `study-check` に本文をそのまま送る。
+async fn study_check_body(
+    repo: &Arc<FakeRepo>,
+    id: Uuid,
+    device: Option<&[u8]>,
+    body: Value,
+) -> (StatusCode, Value) {
     let uri = format!("/vein/templates/{id}/module/devices/study-check");
     let headers: Vec<(&str, &[u8])> = device.map(|d| ("x-device-id", d)).into_iter().collect();
-    call_full(
-        repo,
-        None,
-        &headers,
-        "POST",
-        &uri,
-        json!({ "study_record": study }),
-    )
-    .await
+    call_full(repo, None, &headers, "POST", &uri, body).await
+}
+
+/// `keep: true` で `study-check`。
+async fn study_keep(
+    repo: &Arc<FakeRepo>,
+    id: Uuid,
+    device: &[u8],
+    study: &str,
+) -> (StatusCode, Value) {
+    let body = json!({ "study_record": study, "keep": true });
+    study_check_body(repo, id, Some(device), body).await
+}
+
+/// 履歴の (端末, kind, 記録の特徴量)。
+fn history_charas(repo: &FakeRepo) -> Vec<(String, &'static str, Vec<Vec<u8>>)> {
+    repo.history
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|h| (h.1.clone(), h.2, charas_of(&h.3)))
+        .collect()
+}
+
+/// 種 `seed` の 1 本の特徴量。
+fn chara_of_seed(seed: u64) -> Vec<u8> {
+    charas_of(&template_of_seeds(&[seed])).remove(0)
+}
+
+#[tokio::test]
+async fn study_check_keep_adds_passed_entries_per_device_and_returns_the_study() {
+    let repo = Arc::new(FakeRepo::default());
+    let id = approved_module(
+        &repo,
+        "山田",
+        &template_of_seeds(&[8, 8, 8]),
+        Some("kiosk-1"),
+    );
+    let served = template_of_seeds(&[1, 1, 1, 1, 1, 9]);
+    add_device_record(&repo, id, "kiosk-9", &served, 200);
+    approved_module(
+        &repo,
+        "鈴木",
+        &template_of_seeds(&[8, 8, 7]),
+        Some("kiosk-1"),
+    );
+    // 覚え: 本人 (1)・他の人だけ (7)・本人にも他の人にも合う (8)・ずれた位置の本人 (1)・空
+    let study = crate::refine::synthetic_study(&[1], &[Some(1), Some(7), Some(8), Some(1), None]);
+    // keep: false は今と同じ (書かない・記録を返さない)
+    let (status, plain) = study_check(&repo, id, Some(b"kiosk-9"), &study).await;
+    assert_eq!(status, StatusCode::OK, "{plain}");
+    let body = json!({ "study_record": study, "keep": false, "pick": "nope" });
+    assert_eq!(
+        study_check_body(&repo, id, Some(b"kiosk-9"), body).await,
+        (StatusCode::OK, plain.clone())
+    );
+    assert!(repo.history.lock().unwrap().is_empty());
+
+    let (status, v) = study_keep(&repo, id, b"kiosk-9", &study).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(
+        (&v["learned"], &v["entries"]),
+        (&plain["learned"], &plain["entries"])
+    );
+    // 越えたのは 0 と 3 (同じ件) → 足すのは 1 行
+    assert_eq!(v["kept"], 1);
+    let kept = v["kept_study"].as_str().unwrap();
+    // 書き戻す形は mode 0 (層なし)
+    let (hdr, _) = vein_match_search::parse_template(&STANDARD.decode(kept).unwrap()).unwrap();
+    assert_eq!(hdr.mode, 0);
+    assert_eq!(crate::refine::kept_charas(kept), vec![chara_of_seed(1)]);
+    // 登録部は kiosk-9 に配っている記録のまま
+    assert_eq!(charas_of(kept), charas_of(&served));
+    assert_eq!(
+        history_charas(&repo),
+        vec![("kiosk-9".to_string(), "accepted", vec![chara_of_seed(1)])]
+    );
+    // 同じ件をもう一度送っても足さない。共通の記録・端末の記録は変えない
+    let (status, again) = study_keep(&repo, id, b"kiosk-9", &study).await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again["kept_study"], v["kept_study"]);
+    assert_eq!(repo.history.lock().unwrap().len(), 1);
+    assert_eq!(repo.device_records.lock().unwrap()[0].record, served);
+    assert_eq!(repo.device_records.lock().unwrap().len(), 1);
+
+    // 別の端末の覚えは別に足す (kiosk-3 には配っている記録 = 元の行と kiosk-9 を混ぜたもの)
+    let (status, v3) = study_keep(&repo, id, b"kiosk-3", &study).await;
+    assert_eq!(status, StatusCode::OK, "{v3}");
+    assert_eq!(v3["kept"], 1);
+    let (_, listed) = get_modules_as(&repo, b"kiosk-3").await;
+    let served3 = listed["templates"][0]["record"].as_str().unwrap();
+    assert_eq!(
+        charas_of(v3["kept_study"].as_str().unwrap()),
+        charas_of(served3)
+    );
+    assert_eq!(repo.history.lock().unwrap().len(), 2);
+    assert_eq!(repo.history.lock().unwrap()[1].1, "kiosk-3");
+
+    // 越えた件が無ければ null・0 で、何も足さない
+    let none = crate::refine::synthetic_study(&[1], &[Some(7), Some(8)]);
+    let (status, v) = study_keep(&repo, Uuid::new_v4(), b"kiosk-9", &none).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{v}");
+    let other_device = study_keep(&repo, id, b"kiosk-5", &none).await;
+    assert_eq!(other_device.0, StatusCode::OK);
+    assert_eq!(
+        (&other_device.1["kept_study"], &other_device.1["kept"]),
+        (&Value::Null, &json!(0))
+    );
+    assert_eq!(repo.history.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn study_check_keep_drops_the_oldest_past_six() {
+    let repo = Arc::new(FakeRepo::default());
+    let id = approved_module(
+        &repo,
+        "山田",
+        &template_of_seeds(&[1, 2, 3, 4, 5, 6]),
+        Some("kiosk-1"),
+    );
+    add_device_record(&repo, id, "kiosk-2", &template_of_seeds(&[7]), 100);
+    let first = crate::refine::synthetic_study(&[1], &(1..=6).map(Some).collect::<Vec<_>>());
+    let (status, v) = study_keep(&repo, id, b"kiosk-9", &first).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["kept"], 6);
+    let want: Vec<Vec<u8>> = (1..=6).map(chara_of_seed).collect();
+    assert_eq!(
+        crate::refine::kept_charas(v["kept_study"].as_str().unwrap()),
+        want
+    );
+    // 7 件目で一番古い件 (1) を外す。履歴は消さない
+    let seventh = crate::refine::synthetic_study(&[1], &[Some(7)]);
+    let (status, v) = study_keep(&repo, id, b"kiosk-9", &seventh).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["kept"], 6);
+    let want: Vec<Vec<u8>> = (2..=7).map(chara_of_seed).collect();
+    assert_eq!(
+        crate::refine::kept_charas(v["kept_study"].as_str().unwrap()),
+        want
+    );
+    assert_eq!(repo.history.lock().unwrap().len(), 7);
+}
+
+#[tokio::test]
+async fn study_check_keep_checks_the_input_and_errors() {
+    let repo = Arc::new(FakeRepo::default());
+    let id = approved_module(&repo, "山田", &template_of_seeds(&[1, 1, 1]), None);
+    let study = crate::refine::synthetic_study(&[1], &[Some(1)]);
+    // pick は rotate と同じ
+    let body = json!({ "study_record": study, "keep": true, "pick": "nope" });
+    assert_eq!(
+        error_of(study_check_body(&repo, id, Some(b"kiosk-9"), body).await),
+        (StatusCode::UNPROCESSABLE_ENTITY, json!("invalid_pick"))
+    );
+    let body = json!({ "study_record": study, "keep": true, "pick": "own" });
+    let (status, v) = study_check_body(&repo, id, Some(b"kiosk-9"), body).await;
+    assert_eq!((status, &v["kept"]), (StatusCode::OK, &json!(1)), "{v}");
+    repo.history.lock().unwrap().clear();
+    // DB エラーは 500 (読めなければ足さない)
+    for method in [
+        "record_trims_on_device",
+        "list_device_record_history",
+        "append_device_record_history",
+    ] {
+        repo.fail_exclusion_methods.lock().unwrap().push(method);
+        assert_eq!(
+            study_keep(&repo, id, b"kiosk-9", &study).await.0,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{method}"
+        );
+        repo.fail_exclusion_methods.lock().unwrap().clear();
+        assert!(repo.history.lock().unwrap().is_empty());
+    }
+    // 配っている記録が読めなければ 422
+    let broken = approved_module(&repo, "佐藤", "AAEC", None);
+    assert_eq!(
+        error_of(study_keep(&repo, broken, b"kiosk-9", &study).await),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!("invalid_module_record")
+        )
+    );
 }
 
 #[tokio::test]
