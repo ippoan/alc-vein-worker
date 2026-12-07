@@ -895,6 +895,18 @@ async fn device_records_are_composed_per_device_and_follow_the_base_row() {
     let kiosk3 = r.list_device_records(a).await.unwrap();
     let kiosk3 = kiosk3.iter().find(|d| d.device_id == "kiosk-3").unwrap();
     assert_eq!((&kiosk3.record, kiosk3.updated_at), (&rec2, replaced));
+    // 覚え込みの記録と選んだ件を履歴に足す (1 回で複数行)。別テナントの社員には足さない
+    r.append_device_record_history(
+        a,
+        yamada,
+        "kiosk-3",
+        vec![("study", rec2b.clone()), ("accepted", rec3.clone())],
+    )
+    .await
+    .unwrap();
+    r.append_device_record_history(b, yamada, "kiosk-3", vec![("study", rec2b.clone())])
+        .await
+        .unwrap();
 
     // 別テナントには出ない
     assert_eq!(r.list_device_records(b).await.unwrap(), vec![]);
@@ -924,15 +936,23 @@ async fn device_records_are_composed_per_device_and_follow_the_base_row() {
     let mut chk = db.client(APP_ROLE).await;
     assert_eq!(device_record_count(&mut chk.inner, a, yamada).await, 0);
     // 入れ替えの履歴は削除しても残る (追記だけ。alc-migrations 230)。別テナントからは見えない
-    assert_eq!(
-        device_record_history(&mut chk.inner, a).await,
-        vec![(
+    let mut history = device_record_history(&mut chk.inner, a).await;
+    history.sort();
+    let row = |kind: &str, record: &String| {
+        (
             yamada,
             "kiosk-3".to_string(),
-            "previous".to_string(),
-            rec3.clone()
-        )]
-    );
+            kind.to_string(),
+            record.clone(),
+        )
+    };
+    let mut want = vec![
+        row("previous", &rec3),
+        row("study", &rec2b),
+        row("accepted", &rec3),
+    ];
+    want.sort();
+    assert_eq!(history, want);
     assert_eq!(device_record_history(&mut chk.inner, b).await, vec![]);
     chk.close().await;
     db.shutdown();

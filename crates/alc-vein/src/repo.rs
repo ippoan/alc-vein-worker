@@ -32,6 +32,10 @@ pub const FORMAT_MODULE: &str = "module";
 
 /// 端末の記録の履歴 (`vein_device_record_history.kind`、alc-migrations 230) の種類: 入れ替える前に配っていた記録。
 pub const HISTORY_PREVIOUS: &str = "previous";
+/// 同じく: 端末から送られてきた覚え込みの記録。
+pub const HISTORY_STUDY: &str = "study";
+/// 同じく: 覚えから本人の件と選んだ 1 件だけの記録 (共通の記録には足さず、他の端末で一から登録するときの候補)。
+pub const HISTORY_ACCEPTED: &str = "accepted";
 
 /// `GET /vein/templates` の 1 件 (オフライン照合用)。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -691,6 +695,15 @@ pub trait VeinTemplatesRepository: Send + Sync {
         previous: &str,
         record: &str,
     ) -> Result<Option<DateTime<Utc>>, DbError>;
+
+    /// 端末 `device_id` の記録の履歴に、`rows` (kind, 記録) を 1 行ずつ足す (1 transaction。生きている社員でなければ何も足さない)。
+    async fn append_device_record_history(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+        device_id: &str,
+        rows: Vec<(&'static str, String)>,
+    ) -> Result<(), DbError>;
 
     /// テナントの端末ごとの記録 (承認済みの module の行が在る乗務員の、承認済みの分。古い順)。
     async fn list_device_records(&self, tenant_id: Uuid) -> Result<Vec<DeviceRecordRow>, DbError>;

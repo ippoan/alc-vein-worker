@@ -68,12 +68,15 @@ use crate::matcher::{self, CharaError, MAX_TEMPLATES};
 use crate::repo::{
     ApproveByEmployee, BiometricConsentItem, CollisionNotice, DeviceApproval, DeviceRecordRow,
     ModuleRecordItem, RecordTrimRow, VeinTemplateItem, VeinTemplateRow, FORMAT_CHARA,
-    FORMAT_MODULE,
+    FORMAT_MODULE, HISTORY_ACCEPTED, HISTORY_STUDY,
 };
 use crate::VeinState;
 
 /// モジュールの記録 1 件の大きさの上限 (バイト。モジュールの READ_ENROLL の全体は実機で 8156 バイト)。
 pub const MAX_MODULE_RECORD_BYTES: usize = 0x2000;
+
+/// 覚え込みの記録 (登録 0x1fa8 + 覚え 0x1fa8 の平文を AES で包んだもの。実機で 16252 バイト) の大きさの上限 (バイト)。
+pub const MAX_STUDY_RECORD_BYTES: usize = 2 * MAX_MODULE_RECORD_BYTES;
 
 /// テナントのモジュールの記録の人数の上限。端末のモジュールの枠 (本番の ID は 10〜100 の 91 個) より多くてよい:
 /// 端末は免許証で決まった人だけを枠に書き、埋まったら一番長く使っていない人の枠を使い回す
@@ -290,6 +293,9 @@ struct RotateBody {
     record: String,
     /// 端末が今どちらの組み方で取っているか (`own` なら [`pick_for_device`]、無ければ [`compose_for_device`])
     pick: Option<String>,
+    /// モジュールの覚え込みの記録 (`VEIN SYNC READ <id> STUDY`、base64)。在れば撮った 1 本ではなく、覚えから本人の件を
+    /// 選んで入れ替える ([`crate::refine`])
+    study_record: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -429,6 +435,11 @@ async fn clear_device_marks(
 
 /// 記録の検査: base64 として読めて、長さが 1〜[`MAX_MODULE_RECORD_BYTES`] バイト。
 fn validate_module_record(record: &str) -> Result<(), ApiError> {
+    validate_record(record, MAX_MODULE_RECORD_BYTES)
+}
+
+/// 記録の検査: base64 として読めて、長さが 1〜`max` バイト。
+fn validate_record(record: &str, max: usize) -> Result<(), ApiError> {
     let len = STANDARD
         .decode(record)
         .map_err(|_| unprocessable("invalid_module_record", "記録が base64 として読めません"))?
@@ -436,8 +447,8 @@ fn validate_module_record(record: &str) -> Result<(), ApiError> {
     if len == 0 {
         return Err(unprocessable("invalid_module_record", "記録が空です"));
     }
-    if len > MAX_MODULE_RECORD_BYTES {
-        let message = format!("記録が大きすぎます ({MAX_MODULE_RECORD_BYTES} バイトまで)");
+    if len > max {
+        let message = format!("記録が大きすぎます ({max} バイトまで)");
         return Err(unprocessable("module_record_too_long", &message));
     }
     Ok(())
@@ -629,13 +640,21 @@ fn others_passing(
     devices: &[DeviceRecordRow],
     employee_id: Uuid,
 ) -> Result<Vec<(Uuid, usize)>, &'static str> {
-    let others: Vec<(Uuid, String)> = bases
+    crate::auth_shots::passing_others(record, &others_of(bases, devices, employee_id))
+}
+
+/// 他の人の承認済みの記録 (乗務員の記録 `bases` と端末ごとの記録 `devices` のうち `employee_id` 以外)。
+fn others_of(
+    bases: &[VeinTemplateRow],
+    devices: &[DeviceRecordRow],
+    employee_id: Uuid,
+) -> Vec<(Uuid, String)> {
+    bases
         .iter()
         .map(|b| (b.employee_id, b.template.clone()))
         .chain(devices.iter().map(|d| (d.employee_id, d.record.clone())))
         .filter(|(id, _)| *id != employee_id)
-        .collect();
-    crate::auth_shots::passing_others(record, &others)
+        .collect()
 }
 
 /// 自動承認が見比べる相手: 乗務員の記録 `base` と、`devices` のうちその乗務員の端末ごとの記録。
@@ -1166,6 +1185,9 @@ async fn rotate_device_record(
     };
     let pick_own = parse_pick(body.pick.as_deref())?;
     validate_module_record(&body.record)?;
+    if let Some(study) = &body.study_record {
+        validate_record(study, MAX_STUDY_RECORD_BYTES)?;
+    }
     // 本を抜いた記録が効いている間は入れ替えない (配っている記録を組み直すと、端末へ返す記録に抜いた本が戻る)。
     // 配っている記録 (抜いた記録) をそのまま返す (Refs ippoan/alc-app#745)
     let trims = state
@@ -1190,13 +1212,15 @@ async fn rotate_device_record(
             })),
         )
     };
-    let base = state
+    let bases = state
         .templates
         .list(tenant_id, FORMAT_MODULE)
         .await
-        .map_err(|e| internal_error("vein rotate list", e))?
-        .into_iter()
+        .map_err(|e| internal_error("vein rotate list", e))?;
+    let base = bases
+        .iter()
         .find(|r| r.employee_id == employee_id)
+        .cloned()
         .ok_or_else(no_record)?;
     let devices = state
         .templates
@@ -1207,7 +1231,60 @@ async fn rotate_device_record(
         .iter()
         .filter(|d| d.employee_id == employee_id)
         .collect();
+    let base_record = base.template.clone();
     let served = serve_for_device(base, &own, &requester, pick_own, None);
+    if let Some(study) = body.study_record {
+        let approved: Vec<&str> =
+            approved_records(&base_record, devices.iter(), employee_id).collect();
+        let others = others_of(&bases, &devices, employee_id);
+        let refine = crate::refine::refine(&served.record, &study, &approved, &others)
+            .ok_or_else(|| unprocessable("invalid_study_record", "覚え込みの記録が読めません"))?;
+        // 送られてきた覚え込みの記録と、本人の件と選んだ件は、入れ替えたかに関わらず残す (Refs ippoan/alc-app#817)
+        let rows = std::iter::once((HISTORY_STUDY, study))
+            .chain(
+                refine
+                    .accepted
+                    .iter()
+                    .map(|a| (HISTORY_ACCEPTED, a.clone())),
+            )
+            .collect();
+        state
+            .templates
+            .append_device_record_history(tenant_id, employee_id, &requester, rows)
+            .await
+            .map_err(|e| internal_error("vein rotate append_device_record_history", e))?;
+        let (record, updated_at) = match refine.record {
+            Some(record) => {
+                let updated_at = state
+                    .templates
+                    .replace_device_record(
+                        tenant_id,
+                        employee_id,
+                        &requester,
+                        &served.record,
+                        &record,
+                    )
+                    .await
+                    .map_err(|e| internal_error("vein rotate replace_device_record", e))?
+                    .ok_or_else(no_record)?;
+                (record, updated_at)
+            }
+            // 良くならなければ入れ替えず、配っている記録をそのまま返す
+            None => (served.record, served.updated_at),
+        };
+        return Ok(Json(json!({
+            "employee_id": employee_id,
+            "record": record,
+            "updated_at": updated_at,
+            "refine": {
+                "learned": refine.learned,
+                "accepted": refine.accepted.len(),
+                "replaced": refine.replaced.into_iter().collect::<Vec<_>>(),
+                "before_pairs": refine.before_pairs,
+                "after_pairs": refine.after_pairs,
+            },
+        })));
+    }
     let record = rotate_records(&body.record, &served.record)
         .ok_or_else(|| unprocessable("invalid_module_record", "記録を組み直せません"))?;
     // 入れ替える前に配っていた記録は、履歴に残してから入れ替える (消さない。Refs ippoan/alc-app#817)

@@ -26,7 +26,7 @@ use uuid::Uuid;
 use alc_core_wasm::api_error::{internal_error, not_found, unprocessable, ApiError};
 use alc_core_wasm::TenantId;
 use alc_worker_crypto::secret::{decrypt_secret, encrypt_secret};
-use vein_match::{load, PLANE_LEN};
+use vein_match::{load, PLANE_LEN, REC_LEN};
 use vein_match_search::{
     chara_verify, rank_top, shot_shifts, template_to_charas, Library, Pass, Rule, TEMPLATE_MAGIC,
 };
@@ -604,24 +604,66 @@ pub fn passing_others(
         .and_then(|b| template_to_charas(&b).ok())
         .ok_or("unreadable_record")?;
     let mut counts: HashMap<Uuid, usize> = HashMap::new();
-    let mut judged = true;
-    for chara in &charas {
-        let shot = (ShotKind::Chara, chara.to_vec());
-        let judgment = judge_top10(&gallery, Some(&shot), false);
-        judged &= judgment.error.is_none();
-        let hits: HashSet<Uuid> = judgment
-            .candidates
-            .into_iter()
-            .filter(|c| c.matched)
-            .map(|c| c.employee_id)
-            .collect();
+    for hits in others_hits(&gallery, &charas)? {
         for id in hits {
             *counts.entry(id).or_default() += 1;
         }
     }
     let mut out: Vec<(Uuid, usize)> = counts.into_iter().collect();
     out.sort_by_key(|&(id, n)| (std::cmp::Reverse(n), id));
-    judged.then_some(out).ok_or("unreadable_entry")
+    Ok(out)
+}
+
+/// 特徴量 `charas` の 1 つずつが、`gallery` の人のうち合格 ([`passes`]) で合った人 ([`passing_others`] と同じ方法。
+/// 1 つでも判定できなければ `Err`)。
+fn others_hits(
+    gallery: &Result<Gallery, &'static str>,
+    charas: &[[u8; REC_LEN]],
+) -> Result<Vec<HashSet<Uuid>>, &'static str> {
+    let mut out = Vec::with_capacity(charas.len());
+    for chara in charas {
+        let shot = (ShotKind::Chara, chara.to_vec());
+        let judgment = judge_top10(gallery, Some(&shot), false);
+        if judgment.error.is_some() {
+            return Err("unreadable_entry");
+        }
+        out.push(
+            judgment
+                .candidates
+                .into_iter()
+                .filter(|c| c.matched)
+                .map(|c| c.employee_id)
+                .collect(),
+        );
+    }
+    Ok(out)
+}
+
+/// 特徴量 `charas` の 1 つずつが、他の人の承認済みの記録 `others` のどれにも合格 ([`passes`]) で合わないか
+/// ([`passing_others`] と同じ方法で、相手の組み立ては 1 回だけ)。他の人が居なければ全部 `true`。
+/// 確かめられなければ `Err` (呼び手が「合う人は居ない」と取り違えないように)。
+pub(crate) fn clear_of_others(
+    charas: &[[u8; REC_LEN]],
+    others: &[(Uuid, String)],
+) -> Result<Vec<bool>, &'static str> {
+    if others.is_empty() {
+        return Ok(vec![true; charas.len()]);
+    }
+    let gallery = build_gallery(others);
+    if let Err(reason) = &gallery {
+        return Err(reason);
+    }
+    Ok(others_hits(&gallery, charas)?
+        .iter()
+        .map(HashSet::is_empty)
+        .collect())
+}
+
+/// 記録 `record_b64` と特徴量 `chara` の 1:1: 合格 ([`passes`]) か と、粗い比較の点数。比べられなければ `None`。
+pub(crate) fn strict_check(record_b64: &str, chara: &[u8]) -> Option<(bool, Option<u32>)> {
+    verify(record_b64, &(ShotKind::Chara, chara.to_vec()))
+        .ok()
+        .map(|(v, coarse)| (passes(&v, coarse), coarse))
 }
 
 /// 本人の記録 (その端末へ配る 1 件) との 1:1 の判定 (method = `self`)。記録が無い・読めない場合は `error`

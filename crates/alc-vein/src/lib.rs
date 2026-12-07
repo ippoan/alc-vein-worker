@@ -12,11 +12,13 @@
 //! - [`pg`]: その tokio-postgres 実装 (共通 crate `alc-worker-db` のテナントの transaction に載せる。接続は持たない)
 //! - [`routes`]: 4 本の口
 //! - [`auth_shots`]: 認証ログ (撮影と判定) の口
+//! - 覚えから選ぶ入れ替え ([`refine`]): モジュールの覚えから本人の件を選び、端末に配る記録の弱い本と入れ替える
 //! - 日報メール ([`report`]): 毎朝の「指静脈の日報」(定時実行とテスト送信の口)
 
 pub mod auth_shots;
 pub mod matcher;
 pub mod pg;
+pub mod refine;
 pub mod repo;
 pub mod report;
 pub mod routes;

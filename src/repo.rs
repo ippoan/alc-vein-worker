@@ -230,6 +230,20 @@ impl VeinTemplatesRepository for WorkerVeinTemplatesRepository {
         .await
     }
 
+    async fn append_device_record_history(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+        device_id: &str,
+        rows: Vec<(&'static str, String)>,
+    ) -> Result<(), DbError> {
+        self.timed(
+            self.inner
+                .append_device_record_history(tenant_id, employee_id, device_id, rows),
+        )
+        .await
+    }
+
     async fn list_device_records(&self, tenant_id: Uuid) -> Result<Vec<DeviceRecordRow>, DbError> {
         self.timed(self.inner.list_device_records(tenant_id)).await
     }

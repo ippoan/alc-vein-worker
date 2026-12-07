@@ -488,6 +488,22 @@ impl VeinTemplatesRepository for FakeRepo {
         Ok(updated_at)
     }
 
+    async fn append_device_record_history(
+        &self,
+        _tenant_id: Uuid,
+        employee_id: Uuid,
+        device_id: &str,
+        rows: Vec<(&'static str, String)>,
+    ) -> Result<(), DbError> {
+        self.check()?;
+        self.check_exclusion("append_device_record_history")?;
+        let mut history = self.history.lock().unwrap();
+        for (kind, record) in rows {
+            history.push((employee_id, device_id.to_string(), kind, record));
+        }
+        Ok(())
+    }
+
     async fn list_device_records(&self, _tenant_id: Uuid) -> Result<Vec<DeviceRecordRow>, DbError> {
         self.check()?;
         if self.fail_device_list.load(Ordering::SeqCst) {
@@ -2751,6 +2767,140 @@ async fn rotate_without_pick_starts_from_the_composed_record_and_compose_keeps_a
         charas_of(item["record"].as_str().unwrap()),
         vec![c(1), c(2), c(3), c(11), c(4), c(5)]
     );
+}
+
+/// 覚え込みの記録を添えて rotate (撮った 1 本は使われない)。
+async fn rotate_with_study(repo: &Arc<FakeRepo>, id: Uuid, study: &str) -> (StatusCode, Value) {
+    let body = json!({ "record": template_of_seeds(&[11]), "study_record": study });
+    rotate(repo, id, Some(b"kiosk-9"), body).await
+}
+
+#[tokio::test]
+async fn rotate_with_study_replaces_the_weakest_entry_with_an_own_one() {
+    let repo = Arc::new(FakeRepo::default());
+    let id = approved_module(
+        &repo,
+        "山田",
+        &template_of_seeds(&[8, 8, 8]),
+        Some("kiosk-1"),
+    );
+    // kiosk-9 に配っている記録 (6 本揃った自分の記録はそのまま配る)。5 本目までが同じ指、6 本目だけ合わない
+    let served = template_of_seeds(&[1, 1, 1, 1, 1, 9]);
+    add_device_record(&repo, id, "kiosk-9", &served, 200);
+    approved_module(
+        &repo,
+        "鈴木",
+        &template_of_seeds(&[8, 8, 7]),
+        Some("kiosk-1"),
+    );
+    // 覚え: 本人 (1)・他の人だけ (7)・本人にも他の人にも合う (8)・ずれた位置の本人 (1)・空
+    let study = crate::refine::synthetic_study(&[1], &[Some(1), Some(7), Some(8), Some(1), None]);
+
+    let (status, v) = rotate_with_study(&repo, id, &study).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(
+        v["refine"],
+        json!({ "learned": 5, "accepted": 2, "replaced": [5], "before_pairs": 20, "after_pairs": 30 })
+    );
+    let replaced = v["record"].as_str().unwrap().to_string();
+    assert_eq!(charas_of(&replaced), charas_of(&template_of_seeds(&[1; 6])));
+    let kinds = |repo: &FakeRepo| -> Vec<&'static str> {
+        repo.history.lock().unwrap().iter().map(|h| h.2).collect()
+    };
+    assert_eq!(
+        kinds(&repo),
+        vec!["study", "accepted", "accepted", "previous"]
+    );
+    {
+        let history = repo.history.lock().unwrap();
+        assert_eq!(
+            (&history[0].1, &history[0].3),
+            (&"kiosk-9".to_string(), &study)
+        );
+        assert_eq!(
+            charas_of(&history[1].3),
+            charas_of(&template_of_seeds(&[1]))
+        );
+        assert_eq!(history[3].3, served);
+    }
+    let (_, listed) = get_modules_as(&repo, b"kiosk-9").await;
+    assert_eq!(listed["templates"][0]["record"], replaced);
+    assert_eq!(listed["templates"][0]["updated_at"], v["updated_at"]);
+
+    // もう良くならなければ入れ替えず、配っている記録をそのまま返す (覚えと選んだ件は残す)
+    let (status, v) = rotate_with_study(&repo, id, &study).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["refine"]["replaced"], json!([]));
+    assert_eq!(
+        (&v["refine"]["before_pairs"], &v["refine"]["after_pairs"]),
+        (&json!(30), &json!(30))
+    );
+    assert_eq!(v["record"], replaced);
+    assert_eq!(v["updated_at"], listed["templates"][0]["updated_at"]);
+    assert_eq!(kinds(&repo).len(), 7);
+    assert_eq!(kinds(&repo)[4..], ["study", "accepted", "accepted"]);
+    // 撮った 1 本だけの rotate は今までどおり (覚えの応答は付かない)
+    let (status, v) = rotate(
+        &repo,
+        id,
+        Some(b"kiosk-9"),
+        json!({ "record": template_of_seeds(&[11]) }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v.get("refine"), None);
+}
+
+#[tokio::test]
+async fn rotate_with_study_checks_the_record_and_db_errors_are_500() {
+    let repo = Arc::new(FakeRepo::default());
+    let id = approved_module(&repo, "山田", &template_of_seeds(&[1, 1, 1, 1, 1, 9]), None);
+    let study = crate::refine::synthetic_study(&[1], &[Some(1)]);
+    // base64 でない・大きすぎる・覚え込みの記録として読めない
+    assert_eq!(
+        error_of(rotate_with_study(&repo, id, "***").await),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!("invalid_module_record")
+        )
+    );
+    let huge = STANDARD.encode(vec![1u8; super::MAX_STUDY_RECORD_BYTES + 1]);
+    assert_eq!(
+        error_of(rotate_with_study(&repo, id, &huge).await),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!("module_record_too_long")
+        )
+    );
+    assert_eq!(
+        error_of(rotate_with_study(&repo, id, "AAEC").await),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!("invalid_study_record")
+        )
+    );
+    assert!(repo.history.lock().unwrap().is_empty());
+    // 履歴に残せなければ 500 (入れ替えもしない)
+    repo.fail_exclusion_methods
+        .lock()
+        .unwrap()
+        .push("append_device_record_history");
+    assert_eq!(
+        rotate_with_study(&repo, id, &study).await.0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert!(repo.device_records.lock().unwrap().is_empty());
+    repo.fail_exclusion_methods.lock().unwrap().clear();
+    // 入れ替えられなければ 500
+    repo.fail_device_upsert.store(true, Ordering::SeqCst);
+    assert_eq!(
+        rotate_with_study(&repo, id, &study).await.0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    repo.fail_device_upsert.store(false, Ordering::SeqCst);
+    let (status, v) = rotate_with_study(&repo, id, &study).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["refine"]["replaced"], json!([5]));
 }
 
 #[tokio::test]
