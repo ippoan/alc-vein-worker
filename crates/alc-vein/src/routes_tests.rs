@@ -2903,6 +2903,136 @@ async fn rotate_with_study_checks_the_record_and_db_errors_are_500() {
     assert_eq!(v["refine"]["replaced"], json!([5]));
 }
 
+/// 覚えの各件を照らすだけの口 (`study-check`)。
+async fn study_check(
+    repo: &Arc<FakeRepo>,
+    id: Uuid,
+    device: Option<&[u8]>,
+    study: &str,
+) -> (StatusCode, Value) {
+    let uri = format!("/vein/templates/{id}/module/devices/study-check");
+    let headers: Vec<(&str, &[u8])> = device.map(|d| ("x-device-id", d)).into_iter().collect();
+    call_full(
+        repo,
+        None,
+        &headers,
+        "POST",
+        &uri,
+        json!({ "study_record": study }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn study_check_reports_who_each_learned_entry_matches_without_writing() {
+    let repo = Arc::new(FakeRepo::default());
+    let id = approved_module(
+        &repo,
+        "山田",
+        &template_of_seeds(&[8, 8, 8]),
+        Some("kiosk-1"),
+    );
+    let served = template_of_seeds(&[1, 1, 1, 1, 1, 9]);
+    add_device_record(&repo, id, "kiosk-9", &served, 200);
+    let other = approved_module(
+        &repo,
+        "鈴木",
+        &template_of_seeds(&[8, 8, 7]),
+        Some("kiosk-1"),
+    );
+    // 覚え: 本人 (1)・他の人だけ (7)・本人にも他の人にも合う (8)・ずれた位置の本人 (1)・空
+    let study = crate::refine::synthetic_study(&[1], &[Some(1), Some(7), Some(8), Some(1), None]);
+
+    let (status, v) = study_check(&repo, id, Some(b"kiosk-9"), &study).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(
+        v,
+        json!({
+            "learned": 5,
+            "entries": [
+                { "index": 0, "owner_pass": true, "others": [] },
+                { "index": 1, "owner_pass": false, "others": [other] },
+                { "index": 2, "owner_pass": true, "others": [other] },
+                { "index": 3, "owner_pass": true, "others": [] },
+            ],
+        })
+    );
+    // 書き換えない (履歴にも端末の記録にも書かない)
+    assert!(repo.history.lock().unwrap().is_empty());
+    {
+        let devices = repo.device_records.lock().unwrap();
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].record, served);
+    }
+
+    // 覚えの無い記録 (8156 バイトのまま) は 0 件
+    let plain = crate::refine::synthetic_study(&[1], &[]);
+    let (status, v) = study_check(&repo, id, Some(b"kiosk-9"), &plain).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v, json!({ "learned": 0, "entries": [] }));
+}
+
+#[tokio::test]
+async fn study_check_checks_the_input_and_errors() {
+    let repo = Arc::new(FakeRepo::default());
+    let id = approved_module(&repo, "山田", &template_of_seeds(&[1, 1, 1]), None);
+    let study = crate::refine::synthetic_study(&[1], &[Some(1)]);
+    // X-Device-Id 無し
+    assert_eq!(
+        error_of(study_check(&repo, id, None, &study).await),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!("device_id_required")
+        )
+    );
+    // base64 でない・覚え込みの記録として読めない
+    assert_eq!(
+        error_of(study_check(&repo, id, Some(b"kiosk-9"), "***").await),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!("invalid_module_record")
+        )
+    );
+    assert_eq!(
+        error_of(study_check(&repo, id, Some(b"kiosk-9"), "AAEC").await),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!("invalid_study_record")
+        )
+    );
+    // 承認済みの module の行が無ければ rotate と同じ 409
+    assert_eq!(
+        error_of(study_check(&repo, Uuid::new_v4(), Some(b"kiosk-9"), &study).await),
+        (StatusCode::CONFLICT, json!("no_approved_module_record"))
+    );
+    // 他の人が居なければ誰とも合わない
+    let (status, v) = study_check(&repo, id, Some(b"kiosk-9"), &study).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(
+        v["entries"],
+        json!([{ "index": 0, "owner_pass": true, "others": [] }])
+    );
+    // DB エラーは 500
+    repo.fail.store(true, Ordering::SeqCst);
+    assert_eq!(
+        study_check(&repo, id, Some(b"kiosk-9"), &study).await.0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    repo.fail.store(false, Ordering::SeqCst);
+    repo.fail_device_list.store(true, Ordering::SeqCst);
+    assert_eq!(
+        study_check(&repo, id, Some(b"kiosk-9"), &study).await.0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    repo.fail_device_list.store(false, Ordering::SeqCst);
+    // 他の人の記録が読めず見比べられなければ 500 (「誰とも合わない」と取り違えない)
+    approved_module(&repo, "鈴木", "AAEC", None);
+    assert_eq!(
+        error_of(study_check(&repo, id, Some(b"kiosk-9"), &study).await),
+        (StatusCode::INTERNAL_SERVER_ERROR, json!("others_unchecked"))
+    );
+}
+
 #[tokio::test]
 async fn rotate_db_errors_are_500() {
     let repo = Arc::new(FakeRepo::default());

@@ -21,7 +21,7 @@ use vein_match_search::{
     RECORD_MAGIC, REC_SIZE, UPDATE_MAGIC,
 };
 
-use crate::auth_shots::{clear_of_others, strict_check};
+use crate::auth_shots::{others_matching, strict_check};
 
 /// 覚えの 4〜6 件目 (k = 3, 4, 5) は、モジュールが本来の位置より 0xc バイト後ろに保存している
 /// (DLL の学習の保存と同じ癖。vein-match-search の learn.rs)。読むときに直す。
@@ -43,6 +43,72 @@ pub struct Refine {
     pub after_pairs: usize,
     /// 入れ替えた記録 (mode 1、base64)。入れ替えなければ `None`
     pub record: Option<String>,
+}
+
+/// 覚えの読める 1 件 (覚えの中の位置と件)。
+pub type Learned = (usize, [u8; ENTRY]);
+
+/// 覚えの 1 件の判定 ([`judge_entries`])。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryJudge {
+    /// 覚えの中の位置 (0 始まり。空の件・読めない件は飛ばすので番号は飛ぶことがある)
+    pub index: usize,
+    /// 本人の承認済みの記録の本の 1 本以上と、合格の線で合う
+    pub owner_pass: bool,
+    /// 同じ合格の線で合った他の乗務員 (id の昇順。誰とも合わなければ空)
+    pub others: Vec<Uuid>,
+}
+
+/// 覚えの各件の判定 ([`judge_entries`])。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StudyJudge {
+    /// 覚えの見出しの件数 (空の件も数える)
+    pub learned: usize,
+    /// 読める件の判定 (覚えの順)。読める件の特徴量と組で持つ
+    pub entries: Vec<(EntryJudge, [u8; ENTRY])>,
+    /// 他の人と見比べられたか (相手の記録が読めない等で見比べられなければ `false`、各件の `others` は空)
+    pub others_checked: bool,
+}
+
+/// 覚え込みの記録 `study` (base64) の各件が、本人 (`own` = 本人の承認済みの記録) と他の乗務員 (`others` = 他の人の
+/// 承認済みの記録) のどちらと合格の線で合うか。[`refine`] の「いい件」の選び方と同じ判定 (書き換えはしない)。
+/// 記録として読めなければ `None`。
+pub fn judge_entries(study: &str, own: &[&str], others: &[(Uuid, String)]) -> Option<StudyJudge> {
+    let (learned, candidates) = study_entries(&STANDARD.decode(study).ok()?)?;
+    let own_singles: Vec<String> = own
+        .iter()
+        .filter_map(|r| record_entries(r))
+        .flat_map(|r| singles(&r.charas()))
+        .flatten()
+        .collect();
+    let charas: Vec<[u8; REC_LEN]> = candidates.iter().map(|(_, e)| chara_of(e)).collect();
+    let (matching, others_checked) = match others_matching(&charas, others) {
+        Ok(m) => (m, true),
+        Err(_) => (vec![vec![]; charas.len()], false),
+    };
+    let entries = candidates
+        .iter()
+        .zip(&charas)
+        .zip(matching)
+        .map(|(((index, e), c), others)| {
+            let owner_pass = own_singles
+                .iter()
+                .any(|s| strict_check(s, c).is_some_and(|(p, _)| p));
+            (
+                EntryJudge {
+                    index: *index,
+                    owner_pass,
+                    others,
+                },
+                *e,
+            )
+        })
+        .collect();
+    Some(StudyJudge {
+        learned,
+        entries,
+        others_checked,
+    })
 }
 
 /// 記録の見出し (0x40) と件。
@@ -89,9 +155,9 @@ fn record_entries(b64: &str) -> Option<Entries> {
     Some(Entries { head, entries })
 }
 
-/// 覚え込みの記録の覚えの件数 (見出しの +0xd) と、読める件 (覚えの順)。覚えが無ければ (0, 空)。
+/// 覚え込みの記録の覚えの件数 (見出しの +0xd) と、読める件 (覚えの中の位置と組、覚えの順)。覚えが無ければ (0, 空)。
 /// 記録として読めなければ `None`。
-pub fn study_entries(study: &[u8]) -> Option<(usize, Vec<[u8; ENTRY]>)> {
+pub fn study_entries(study: &[u8]) -> Option<(usize, Vec<Learned>)> {
     let (_, plain) = parse_template(study).ok()?;
     if plain.len() < REC_SIZE || u16::from_le_bytes([plain[0], plain[1]]) != RECORD_MAGIC {
         return None;
@@ -108,7 +174,7 @@ pub fn study_entries(study: &[u8]) -> Option<(usize, Vec<[u8; ENTRY]>)> {
             let end = (off + ENTRY).min(upd.len());
             let mut e = [0u8; ENTRY];
             e[..end.saturating_sub(off)].copy_from_slice(upd.get(off..end)?);
-            usable(&e).then_some(e)
+            usable(&e).then_some((k, e))
         })
         .collect();
     Some((learned, entries))
@@ -184,36 +250,14 @@ pub fn refine(
     others: &[(Uuid, String)],
 ) -> Option<Refine> {
     let served = record_entries(served)?;
-    let (learned, candidates) = study_entries(&STANDARD.decode(study).ok()?)?;
-
-    let own_singles: Vec<String> = own
-        .iter()
-        .filter_map(|r| record_entries(r))
-        .flat_map(|r| singles(&r.charas()))
-        .flatten()
-        .collect();
-    let own_ok: Vec<bool> = candidates
-        .iter()
-        .map(|e| {
-            let c = chara_of(e);
-            own_singles
-                .iter()
-                .any(|s| strict_check(s, &c).is_some_and(|(p, _)| p))
-        })
-        .collect();
-    let mine: Vec<[u8; ENTRY]> = candidates
-        .iter()
-        .zip(&own_ok)
-        .filter(|(_, ok)| **ok)
-        .map(|(e, _)| *e)
-        .collect();
-    let mine_charas: Vec<[u8; REC_LEN]> = mine.iter().map(chara_of).collect();
-    let clear = clear_of_others(&mine_charas, others).unwrap_or_else(|_| vec![false; mine.len()]);
-    let accepted: Vec<[u8; ENTRY]> = mine
-        .iter()
-        .zip(&clear)
-        .filter(|(_, ok)| **ok)
-        .map(|(e, _)| *e)
+    let judged = judge_entries(study, own, others)?;
+    let learned = judged.learned;
+    // 本人と合い、他の人と見比べられて誰とも合わない件だけ
+    let accepted: Vec<[u8; ENTRY]> = judged
+        .entries
+        .into_iter()
+        .filter(|(j, _)| j.owner_pass && j.others.is_empty() && judged.others_checked)
+        .map(|(_, e)| e)
         .collect();
 
     let charas = served.charas();
@@ -311,7 +355,11 @@ mod tests {
         let study = synthetic_study(&[1, 2], &[Some(3), None, Some(4), Some(5), None, Some(6)]);
         let (learned, entries) = study_entries(&STANDARD.decode(&study).unwrap()).unwrap();
         assert_eq!(learned, 6);
-        let got: Vec<[u8; REC_LEN]> = entries.iter().map(chara_of).collect();
+        assert_eq!(
+            entries.iter().map(|(k, _)| *k).collect::<Vec<_>>(),
+            [0, 2, 3, 5]
+        );
+        let got: Vec<[u8; REC_LEN]> = entries.iter().map(|(_, e)| chara_of(e)).collect();
         let want: Vec<[u8; REC_LEN]> = [3, 4, 5, 6]
             .iter()
             .map(|s| seeds_of(&record(&[*s]))[0])
@@ -353,6 +401,37 @@ mod tests {
             seeds_of(r.record.as_deref().unwrap()),
             seeds_of(&record(&[1; 6]))
         );
+    }
+
+    #[test]
+    fn judge_entries_tell_the_owner_and_the_others_apart() {
+        let other = Uuid::new_v4();
+        let others = [(other, record(&[8, 8, 7]))];
+        let study = synthetic_study(&[1], &[Some(1), Some(7), Some(8), None]);
+        let j = judge_entries(&study, &[&record(&[8, 8, 8]), &record(&[1, 9])], &others).unwrap();
+        assert_eq!((j.learned, j.others_checked), (4, true));
+        let got: Vec<(usize, bool, Vec<Uuid>)> = j
+            .entries
+            .into_iter()
+            .map(|(e, _)| (e.index, e.owner_pass, e.others))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (0, true, vec![]),
+                (1, false, vec![other]),
+                (2, true, vec![other])
+            ]
+        );
+        // 他の人と見比べられなければ、見比べられなかったと返す
+        let broken = [(other, "AAEC".to_owned())];
+        let j = judge_entries(&study, &[], &broken).unwrap();
+        assert!(!j.others_checked);
+        assert!(j
+            .entries
+            .iter()
+            .all(|(e, _)| !e.owner_pass && e.others.is_empty()));
+        assert_eq!(judge_entries("***", &[], &[]), None);
     }
 
     #[test]
