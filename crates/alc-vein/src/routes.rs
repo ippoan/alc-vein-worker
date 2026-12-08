@@ -293,8 +293,10 @@ async fn record_consent(
 
 #[derive(Deserialize)]
 struct RotateBody {
-    /// 照合が通った直後にその端末で撮った記録 (先頭の 1 件だけを使う)
-    record: String,
+    /// 照合が通った直後にその端末で撮った記録 (先頭の 1 件だけを使う)。`study_record` が在れば省略してよい
+    /// (省略したときは覚えから選ぶ経路だけ。Refs ippoan/alc-app#813)。どちらも無ければ 400 `record_required`
+    #[serde(default)]
+    record: Option<String>,
     /// 端末が今どちらの組み方で取っているか (`own` なら [`pick_for_device`]、無ければ [`compose_for_device`])
     pick: Option<String>,
     /// モジュールの覚え込みの記録 (`VEIN SYNC READ <id> STUDY`、base64)。在れば撮った 1 本ではなく、覚えから本人の件を
@@ -1184,7 +1186,9 @@ pub(crate) fn serve_for_device(
 /// 先頭から [`MAXREG`] - 1 件を続ける (= 末尾の一番古い 1 件が落ちる。6 件に満たなければ落とさず増える)。
 /// 通るたびに呼ばれ、その端末の記録はだんだんその端末で撮った件に入れ替わる。
 /// `X-Device-Id` 必須 (422 `device_id_required`)。承認済みの module の行が無ければ 409 `no_approved_module_record`。
-/// 撮った記録・配っている記録が読めなければ 422 `invalid_module_record`。返すのは組んだ記録と版
+/// 撮った記録・配っている記録が読めなければ 422 `invalid_module_record`。返すのは組んだ記録と版。
+/// `study_record` が在れば覚えから選ぶ経路 ([`crate::refine`]) だけを通り、`record` は省略してよい。
+/// `record` も `study_record` も無ければ 400 `record_required` (Refs ippoan/alc-app#813)
 async fn rotate_device_record(
     State(state): State<VeinState>,
     Extension(TenantId(tenant_id)): Extension<TenantId>,
@@ -1199,7 +1203,16 @@ async fn rotate_device_record(
         ));
     };
     let pick_own = parse_pick(body.pick.as_deref())?;
-    validate_module_record(&body.record)?;
+    match &body.record {
+        Some(record) => validate_module_record(record)?,
+        None if body.study_record.is_none() => {
+            return Err(bad_request(
+                "record_required",
+                "record か study_record のどちらかを送ってください",
+            ))
+        }
+        None => {}
+    }
     if let Some(study) = &body.study_record {
         validate_record(study, MAX_STUDY_RECORD_BYTES)?;
     }
@@ -1300,7 +1313,11 @@ async fn rotate_device_record(
             },
         })));
     }
-    let record = rotate_records(&body.record, &served.record)
+    // ここへ来るのは study_record が無いときだけで、record は在る (上の検査)
+    let record = body
+        .record
+        .as_deref()
+        .and_then(|fresh| rotate_records(fresh, &served.record))
         .ok_or_else(|| unprocessable("invalid_module_record", "記録を組み直せません"))?;
     // 入れ替える前に配っていた記録は、履歴に残してから入れ替える (消さない。Refs ippoan/alc-app#817)
     let updated_at = state
@@ -1599,7 +1616,7 @@ struct CollisionBody {
     enrolling_capture: Option<String>,
 }
 
-fn bad_request(code: &str, message: &str) -> ApiError {
+pub(crate) fn bad_request(code: &str, message: &str) -> ApiError {
     (
         StatusCode::BAD_REQUEST,
         Json(json!({ "error": code, "message": message })),

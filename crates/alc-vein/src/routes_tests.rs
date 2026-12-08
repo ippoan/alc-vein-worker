@@ -2923,6 +2923,41 @@ async fn rotate_with_study_checks_the_record_and_db_errors_are_500() {
     assert_eq!(v["refine"]["replaced"], json!([5]));
 }
 
+#[tokio::test]
+async fn rotate_with_study_may_omit_the_record_but_not_both() {
+    let repo = Arc::new(FakeRepo::default());
+    let id = approved_module(
+        &repo,
+        "山田",
+        &template_of_seeds(&[8, 8, 8]),
+        Some("kiosk-1"),
+    );
+    let served = template_of_seeds(&[1, 1, 1, 1, 1, 9]);
+    add_device_record(&repo, id, "kiosk-9", &served, 200);
+    let study = crate::refine::synthetic_study(&[1], &[Some(1), Some(1)]);
+    // record も study_record も無い → 400 (入れ替えもしない)
+    assert_eq!(
+        error_of(rotate(&repo, id, Some(b"kiosk-9"), json!({})).await),
+        (StatusCode::BAD_REQUEST, json!("record_required"))
+    );
+    assert!(repo.history.lock().unwrap().is_empty());
+    // record を省いて study_record だけ → 覚えから選ぶ経路だけ (撮った 1 本で入れ替える経路は通らない)
+    let (status, v) = rotate(
+        &repo,
+        id,
+        Some(b"kiosk-9"),
+        json!({ "study_record": study }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["refine"]["learned"], 2);
+    assert_eq!(v["refine"]["replaced"], json!([5]));
+    assert_eq!(
+        charas_of(v["record"].as_str().unwrap()),
+        charas_of(&template_of_seeds(&[1; 6]))
+    );
+}
+
 /// 覚えの各件を照らすだけの口 (`study-check`)。
 async fn study_check(
     repo: &Arc<FakeRepo>,
@@ -3536,6 +3571,94 @@ async fn auth_shot_rejects_bad_input_with_422_and_stores_nothing() {
             (status, v["error"].as_str()),
             (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid_shot")),
             "{shot:.20}"
+        );
+    }
+    assert!(repo.shots.lock().unwrap().is_empty());
+}
+
+/// 覚え込みの記録の件 `index` を撮影として送る認証ログの本文 (`shot` の代わり)。
+fn study_shot_body(employee_id: Uuid, study: &str, index: usize) -> Value {
+    let mut body = shot_body(employee_id, "");
+    let o = body.as_object_mut().unwrap();
+    o.remove("shot");
+    o.insert("study_record".into(), json!(study));
+    o.insert("study_index".into(), json!(index));
+    body
+}
+
+#[tokio::test]
+async fn auth_shot_from_a_study_entry_is_stored_and_judged_like_a_shot() {
+    let repo = Arc::new(FakeRepo::default());
+    let id = enrolled_7(&repo);
+    // 覚え: 他の指 (99)・空・本人 (7)・ずれた位置 (4 件目) の本人 (7)
+    let study = crate::refine::synthetic_study(&[5], &[Some(99), None, Some(7), Some(7)]);
+    for (index, result) in [(2, "match"), (3, "match"), (0, "nomatch")] {
+        let (status, v) = post_shot(&repo, study_shot_body(id, &study, index)).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(v["judgment"]["result"], result, "{index}");
+        assert_eq!(v["judgment_top10"]["method"], "top10");
+    }
+    // 件から組んだ 1 本撮りの記録を、shot と同じ形 (record) で暗号化して保存する。判定し直しも同じものを読む
+    {
+        let shots = repo.shots.lock().unwrap();
+        assert_eq!(shots.len(), 3);
+        let stored =
+            alc_worker_crypto::secret::decrypt_secret(&shots[0].0.shot_encrypted, TEST_KEY)
+                .unwrap();
+        assert_eq!(stored, crate::refine::study_shot(&study, 2).unwrap());
+        assert_eq!(shots[0].0.shot_kind, "record");
+        assert_eq!(charas_of(&stored), charas_of(&record_shot(7)));
+    }
+    // 同じ 1 本を shot で送ったときと同じ判定になる
+    let (_, by_shot) = post_shot(&repo, shot_body(id, &record_shot(7))).await;
+    let (_, by_study) = post_shot(&repo, study_shot_body(id, &study, 2)).await;
+    assert_eq!(
+        by_shot["judgment"]["candidates"][0]["scores"],
+        by_study["judgment"]["candidates"][0]["scores"]
+    );
+    assert_eq!(by_study["judgment"]["candidates"][0]["matched"], true);
+}
+
+#[tokio::test]
+async fn auth_shot_needs_exactly_one_of_shot_and_study_entry_with_400() {
+    let repo = Arc::new(FakeRepo::default());
+    let id = enrolled_7(&repo);
+    let study = crate::refine::synthetic_study(&[5], &[Some(7), None]);
+    let with = |patch: &[(&str, Value)], drop_shot: bool| {
+        let mut b = shot_body(id, &record_shot(7));
+        let o = b.as_object_mut().unwrap();
+        if drop_shot {
+            o.remove("shot");
+        }
+        for (k, v) in patch {
+            o.insert((*k).into(), v.clone());
+        }
+        b
+    };
+    let both = with(
+        &[("study_record", json!(study)), ("study_index", json!(0))],
+        false,
+    );
+    let neither = with(&[], true);
+    let only_record = with(&[("study_record", json!(study))], true);
+    let only_index = with(&[("study_index", json!(0))], true);
+    for body in [both, neither, only_record, only_index] {
+        assert_eq!(
+            error_of(post_shot(&repo, body).await),
+            (StatusCode::BAD_REQUEST, json!("shot_or_study_required"))
+        );
+    }
+    // 件数以上・空の件 → 範囲外。覚え込みの記録として読めない → invalid_study_record
+    for index in [1, 2, 9] {
+        assert_eq!(
+            error_of(post_shot(&repo, study_shot_body(id, &study, index)).await),
+            (StatusCode::BAD_REQUEST, json!("study_index_out_of_range"))
+        );
+    }
+    for bad in ["***", "AAEC"] {
+        assert_eq!(
+            error_of(post_shot(&repo, study_shot_body(id, bad, 0)).await),
+            (StatusCode::BAD_REQUEST, json!("invalid_study_record"))
         );
     }
     assert!(repo.shots.lock().unwrap().is_empty());

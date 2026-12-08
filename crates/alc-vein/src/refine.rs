@@ -197,6 +197,24 @@ pub fn study_entries(study: &[u8]) -> Option<(usize, Vec<Learned>)> {
     Some((learned, entries))
 }
 
+/// 覚え込みの記録 `study` (base64) の覚えの件 `index` (0 始まり。`VEIN SYNC READ <id> STUDY` の件の位置) を、
+/// 1 件だけの記録 (base64。認証ログの `shot` と同じ、生のテンプレートの 1 本撮りの記録) に組む。見出しは覚え込みの記録の
+/// 登録部のもの、件の切り出しは [`study_entries`]、組み立ては [`refine`] の「いい件」と同じ [`assemble`]
+/// (Refs ippoan/alc-app#813: 素の `VEIN IDENTIFY` は照合の撮影を当たった枠の覚えの位置 k に書く)。
+/// 記録として読めなければ `Err("invalid_study_record")`、`index` が覚えの件数以上・その件が空か読めなければ
+/// `Err("study_index_out_of_range")`。
+pub fn study_shot(study: &str, index: usize) -> Result<String, &'static str> {
+    const INVALID: &str = "invalid_study_record";
+    let head = record_entries(study).ok_or(INVALID)?.head;
+    let (_, entries) =
+        study_entries(&STANDARD.decode(study).map_err(|_| INVALID)?).ok_or(INVALID)?;
+    let (_, entry) = entries
+        .iter()
+        .find(|(k, _)| *k == index)
+        .ok_or("study_index_out_of_range")?;
+    assemble(&head, std::slice::from_ref(entry)).ok_or(INVALID)
+}
+
 /// 見出し `head` と件 `entries` を、mode 1 (AES のみ) の記録 (base64) に組む。件数と和は組み直す。
 fn assemble(head: &[u8; 0x40], entries: &[[u8; ENTRY]]) -> Option<String> {
     let mut plain = vec![0u8; REC_SIZE];
@@ -518,6 +536,27 @@ mod tests {
             Some((0, vec![]))
         );
         assert_eq!(study_entries(b"not a record"), None);
+    }
+
+    #[test]
+    fn study_shot_makes_a_single_entry_record_of_the_learned_entry() {
+        let study = synthetic_study(&[1, 2], &[Some(3), None, Some(4), Some(5)]);
+        for (index, seed) in [(0, 3), (2, 4), (3, 5)] {
+            let shot = study_shot(&study, index).unwrap();
+            assert!(STANDARD
+                .decode(&shot)
+                .unwrap()
+                .starts_with(&vein_match_search::TEMPLATE_MAGIC.to_le_bytes()));
+            assert_eq!(seeds_of(&shot), seeds_of(&record(&[seed])));
+        }
+        assert_eq!(study_shot(&study, 1), Err("study_index_out_of_range"));
+        assert_eq!(study_shot(&study, 4), Err("study_index_out_of_range"));
+        assert_eq!(
+            study_shot(&synthetic_study(&[1], &[]), 0),
+            Err("study_index_out_of_range")
+        );
+        assert_eq!(study_shot("***", 0), Err("invalid_study_record"));
+        assert_eq!(study_shot("AAEC", 0), Err("invalid_study_record"));
     }
 
     #[test]

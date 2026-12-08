@@ -2,7 +2,9 @@
 //! ここが撮影を `chara_verify` にかけて結果を残す。本番の判定はモジュールのままで、ここは記録するだけ。
 //! 閾値や計算を直したら、残した撮影で判定し直せる (判定の表に行を足す。前の判定は消さない)。
 //!
-//! - `POST /vein/auth-shots` (端末の鍵。`X-Device-Id` 必須) → 撮影を暗号化して保存し、本人の記録との 1:1 の判定も残す
+//! - `POST /vein/auth-shots` (端末の鍵。`X-Device-Id` 必須) → 撮影を暗号化して保存し、本人の記録との 1:1 の判定も残す。
+//!   撮影は `shot` か、覚え込みの記録の件 (`study_record` + `study_index`。サーバーが `shot` と同じ 1 本撮りの記録に組む。
+//!   Refs ippoan/alc-app#813) のちょうど片方 ([`shot_of`])
 //! - `POST /vein/auth-shots/rejudge` `{"since"?}` (開発者だけ) → 保存した撮影を復号して今の計算で判定し直す
 //! - `GET /vein/auth-shots?limit=` (開発者だけ) → 新しい順に状態と最新の判定 (撮影は返さない)
 //!
@@ -34,7 +36,8 @@ use vein_match_search::{
 use crate::matcher::MAX_TEMPLATES;
 use crate::repo::{DeviceRecordRow, RecordTrimRow, VeinTemplateRow, FORMAT_MODULE};
 use crate::routes::{
-    forbidden, parse_pick, registered_device_id, serve_for_device, MAX_MODULE_RECORD_BYTES,
+    bad_request, forbidden, parse_pick, registered_device_id, serve_for_device,
+    MAX_MODULE_RECORD_BYTES,
 };
 use crate::VeinState;
 
@@ -358,8 +361,16 @@ struct ModuleBody {
 #[derive(Deserialize)]
 struct ShotBody {
     employee_id: Uuid,
-    /// base64。ファームの 1 本撮りの記録 (生のテンプレート) か 0xbdbd の特徴量
-    shot: String,
+    /// base64。ファームの 1 本撮りの記録 (生のテンプレート) か 0xbdbd の特徴量。
+    /// `study_record` + `study_index` とちょうど片方 ([`shot_of`])
+    #[serde(default)]
+    shot: Option<String>,
+    /// 照合の後に覚えごと読んだ覚え込みの記録 (`VEIN SYNC READ <id> STUDY`、base64)。`study_index` と組で送る
+    #[serde(default)]
+    study_record: Option<String>,
+    /// 素の `VEIN IDENTIFY` が照合の撮影を書いた覚えの位置 (0 始まり。Refs ippoan/alc-app#813)
+    #[serde(default)]
+    study_index: Option<usize>,
     module: ModuleBody,
     firmware: Option<String>,
     captured_at: DateTime<Utc>,
@@ -406,6 +417,26 @@ fn classify_shot(b64: &str) -> Option<(ShotKind, Vec<u8>)> {
         Some((ShotKind::Chara, bytes))
     } else {
         None
+    }
+}
+
+/// 認証ログの撮影 (base64)。`shot` か、覚え込みの記録の件 (`study_record` + `study_index`。
+/// [`crate::refine::study_shot`] で `shot` と同じ 1 本撮りの記録に組む) のちょうど片方。両方・どちらも無い・
+/// `study_*` の片方だけは 400 `shot_or_study_required`。覚え込みの記録が読めなければ 400 `invalid_study_record`、
+/// 件が無ければ 400 `study_index_out_of_range`。
+fn shot_of(
+    shot: Option<String>,
+    study_record: Option<String>,
+    study_index: Option<usize>,
+) -> Result<String, ApiError> {
+    match (shot, study_record, study_index) {
+        (Some(shot), None, None) => Ok(shot),
+        (None, Some(study), Some(index)) => crate::refine::study_shot(&study, index)
+            .map_err(|reason| bad_request(reason, "study_record の study_index の件を組めません")),
+        _ => Err(bad_request(
+            "shot_or_study_required",
+            "shot か、study_record と study_index の組の、ちょうど片方を送ってください",
+        )),
     }
 }
 
@@ -974,7 +1005,8 @@ async fn post_auth_shot(
     };
     let pick_own = parse_pick(body.pick.as_deref())?;
     validate_module(&body.module, body.firmware.as_deref())?;
-    let shot = classify_shot(&body.shot).ok_or_else(|| {
+    let shot_b64 = shot_of(body.shot, body.study_record, body.study_index)?;
+    let shot = classify_shot(&shot_b64).ok_or_else(|| {
         unprocessable(
             "invalid_shot",
             "shot は base64 の生のテンプレートか 0xbdbd の特徴量で送ってください",
@@ -1033,7 +1065,7 @@ async fn post_auth_shot(
         module_fv_employee_id: body.module.fv_employee_id,
         module_fp_employee_id: body.module.fp_employee_id,
         shot_kind: shot.0.as_str(),
-        shot_encrypted: encrypt_secret(&body.shot, key)
+        shot_encrypted: encrypt_secret(&shot_b64, key)
             .map_err(|e| internal_error("vein auth_shot encrypt", e))?,
         enroll_encrypted: served
             .as_deref()
