@@ -2001,8 +2001,8 @@ struct TrimCandidatesQuery {
     employee_id: Uuid,
     /// 配る端末
     device_id: String,
-    /// 重複した登録しようとした人 (A)
-    partner_id: Uuid,
+    /// 重複した登録しようとした人 (A)。省略すると相手の材料は探さず、B の本ごとの「他の本との点数」だけを出す
+    partner_id: Option<Uuid>,
     /// 端末の組み方 (`own` = [`pick_for_device`]。無ければ [`compose_for_device`])
     pick: Option<String>,
 }
@@ -2012,7 +2012,10 @@ struct TrimCandidatesQuery {
 /// 「A (`partner_id`) の材料との点数」を出す。A の材料は A の承認済みの module の記録 (`partner_source: "record"`)、
 /// 無ければ重複の通知で撮った A の 1 本 (`"capture"`)、どちらも無ければ `null` (`partner` も null)。
 /// `record_kind` は元の記録の組み方 (`composed` = 混ぜた / `own`・`other` = `pick=own` で選んだ / `stored` = 預かったまま)。
-/// B の記録が無ければ 404 `no_approved_module_record`、本に分けられなければ 422 `unreadable_record`、A == B は 400 `same_employee`
+/// `partner_id` を省略したときは A の材料を探さず (`enrolling_capture` も呼ばない)、`partner_source` は `null`、各本の
+/// `partner` は null・`suggested` は false になる (B の本どうしの点数 `self` だけで、似ていない本を管理者が選ぶ)。
+/// B の記録が無ければ 404 `no_approved_module_record`、本に分けられなければ 422 `unreadable_record`、
+/// A == B は 400 `same_employee` (`partner_id` を指定したときだけ)
 async fn record_trim_candidates(
     State(state): State<VeinState>,
     Extension(TenantId(tenant_id)): Extension<TenantId>,
@@ -2023,7 +2026,7 @@ async fn record_trim_candidates(
     let pick_own = parse_pick(query.pick.as_deref())?;
     check_device_id(&query.device_id)?;
     let (employee_id, partner_id) = (query.employee_id, query.partner_id);
-    if employee_id == partner_id {
+    if partner_id == Some(employee_id) {
         return Err(bad_request(
             "same_employee",
             "本を抜く人と重複した相手が同じです",
@@ -2039,16 +2042,19 @@ async fn record_trim_candidates(
         .map_err(|e| internal_error("vein record_trim_candidates record_trims_on_device", e))?
         .into_iter()
         .find(|t| t.employee_id == employee_id);
-    let (partner_source, partner) = match bases.iter().find(|b| b.employee_id == partner_id) {
-        Some(b) => (Some("record"), Some(b.template.clone())),
-        None => {
-            let capture = state
-                .templates
-                .enrolling_capture(tenant_id, partner_id, employee_id, &device_id)
-                .await
-                .map_err(|e| internal_error("vein enrolling_capture", e))?;
-            (capture.is_some().then_some("capture"), capture)
-        }
+    let (partner_source, partner) = match partner_id {
+        None => (None, None),
+        Some(partner_id) => match bases.iter().find(|b| b.employee_id == partner_id) {
+            Some(b) => (Some("record"), Some(b.template.clone())),
+            None => {
+                let capture = state
+                    .templates
+                    .enrolling_capture(tenant_id, partner_id, employee_id, &device_id)
+                    .await
+                    .map_err(|e| internal_error("vein enrolling_capture", e))?;
+                (capture.is_some().then_some("capture"), capture)
+            }
+        },
     };
     let templates = crate::auth_shots::entry_scores(&served.record, partner.as_deref())
         .ok_or_else(unreadable_record)?;
