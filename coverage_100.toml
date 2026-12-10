@@ -41,3 +41,7 @@ path = "crates/alc-vein/src/report_events.rs"
 # 同じ端末で指静脈の不一致が続いたときの、日報を待たない知らせ (判定の SQL・文面・送信。Refs ippoan/alc-app#813)
 [[files]]
 path = "crates/alc-vein/src/mismatch_alert.rs"
+
+# 不一致が続いたときの電話 (Twilio の POST の組み立て・TwiML。Refs ippoan/alc-app#813)
+[[files]]
+path = "crates/alc-vein/src/call.rs"

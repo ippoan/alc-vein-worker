@@ -248,6 +248,23 @@ bash scripts/fetch-migrations.sh
 wrangler deploy --env staging    # docker で container/ を build して push する
 ```
 
+## 不一致が続いたときの電話 (Twilio、Refs ippoan/alc-app#813)
+
+同じ端末で指静脈の不一致が 10 分以内に 2 回以上 (`crates/alc-vein/src/mismatch_alert.rs`、メールを送る判定と同じ。2 回目以降は毎回)
+のとき、メールの後に Twilio の REST API (`POST .../Accounts/{AccountSid}/Calls.json`) で管理者の電話へ 1 本発信する。
+読み上げるのは端末名と回数だけで、氏名は読まない (`crates/alc-vein/src/call.rs`、HTTP は `src/twilio.rs`)。
+
+設定は Worker の secret / 変数だけ (`wrangler.toml` に値を書かない)。どれか 1 つでも無ければ発信しない (staging は無いので掛からない):
+
+| 名前 | 種類 | 意味 |
+|---|---|---|
+| `TWILIO_ACCOUNT_SID` | secret | Twilio のアカウント SID (Basic 認証のユーザー名 + URL) |
+| `TWILIO_AUTH_TOKEN` | secret | Twilio の Auth Token (Basic 認証のパスワード) |
+| `TWILIO_FROM` | secret | 発信元の番号 (Twilio で取得した E.164 形式) |
+| `VEIN_ALERT_CALL_TO` | secret | 発信先 = 管理者の電話番号 (E.164 形式) |
+
+発信の失敗 (2xx 以外・10 秒のタイムアウト) はログ 1 行 (`vein: mismatch call failed: <段>`) だけで、受け口もメールも普段どおり。リトライしない。
+
 ## ビルド
 
 ```bash

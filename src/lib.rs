@@ -18,11 +18,13 @@ mod device_labels;
 mod mail;
 mod repo;
 mod tcp;
+mod twilio;
 mod vein_db;
 
 use std::sync::Arc;
 
 use alc_core_wasm::require_tenant_header;
+use alc_vein::call::{CallConfig, CallService};
 use alc_vein::repo::VeinTemplatesRepository;
 use alc_vein::report;
 use alc_vein::{auth_shots, routes::tenant_router, VeinState};
@@ -37,6 +39,7 @@ use worker::{
 
 use crate::mail::EmailSender;
 use crate::repo::WorkerVeinTemplatesRepository;
+use crate::twilio::TwilioPoster;
 
 pub use crate::vein_db::VeinDb;
 
@@ -98,6 +101,30 @@ fn device_labels(env: &Env) -> Option<report::SharedDeviceLabels> {
     Some(Arc::new(device_labels::AuthDeviceLabels::new(fetcher)))
 }
 
+/// 不一致が続いたときの電話 (Twilio) の設定: Worker の secret / 変数 (値は wrangler.toml に書かない。README)。
+/// どれか 1 つでも無ければ発信しない (`None`)
+const TWILIO_ACCOUNT_SID: &str = "TWILIO_ACCOUNT_SID";
+const TWILIO_AUTH_TOKEN: &str = "TWILIO_AUTH_TOKEN";
+const TWILIO_FROM: &str = "TWILIO_FROM";
+const VEIN_ALERT_CALL_TO: &str = "VEIN_ALERT_CALL_TO";
+
+/// 発信の口を作る。secret / 変数が揃わなければ `None` (staging など。ログは判定のあとの 1 行だけ)
+fn call_service(env: &Env) -> Option<CallService> {
+    let get = |name: &str| {
+        env.secret(name)
+            .map(|v| v.to_string())
+            .or_else(|_| env.var(name).map(|v| v.to_string()))
+            .ok()
+    };
+    let config = CallConfig::from_parts(
+        get(TWILIO_ACCOUNT_SID),
+        get(TWILIO_AUTH_TOKEN),
+        get(TWILIO_FROM),
+        get(VEIN_ALERT_CALL_TO),
+    )?;
+    Some(CallService::new(config, Arc::new(TwilioPoster)))
+}
+
 #[event(fetch)]
 async fn fetch(req: HttpRequest, env: Env, _ctx: Context) -> Result<Response<Body>> {
     // 鍵が要る口 (撮影を書く・判定し直す) のときだけ取る。他の口の待ち時間を増やさない
@@ -131,6 +158,7 @@ async fn fetch(req: HttpRequest, env: Env, _ctx: Context) -> Result<Response<Bod
         auth_shot_key,
         mailer: report_mailer(&env),
         labels: device_labels(&env),
+        call: call_service(&env),
     };
     let internal = db_role::internal_router(repo.clone());
     let mut resp = match router(state, internal).call(req).await {

@@ -17,6 +17,7 @@
 //! - 日報の照合・覚えの確かめの節 ([`report_events`]): 端末が送る照合 1 回ごとの記録 (`POST /vein/match-events`) の集計と文面
 
 pub mod auth_shots;
+pub mod call;
 pub mod matcher;
 pub mod mismatch_alert;
 pub mod pg;
@@ -43,4 +44,6 @@ pub struct VeinState {
     /// 日報・重複の知らせに出す端末名の引き手 (Worker では auth-worker の `DeviceLabelsEntrypoint` の RPC。本番だけ)。
     /// 無ければ代わりの名 ([`report::device_name`])
     pub labels: Option<report::SharedDeviceLabels>,
+    /// 不一致が続いたときの電話の発信 (Twilio。Worker の secret / 変数が全部揃ったときだけ)。無ければ発信しない
+    pub call: Option<call::CallService>,
 }

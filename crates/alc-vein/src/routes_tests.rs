@@ -75,6 +75,8 @@ struct FakeRepo {
     mailer: Mutex<Option<crate::report::SharedMailer>>,
     /// 端末名の引き手 (無ければ代わりの名)
     labels: Mutex<Option<crate::report::SharedDeviceLabels>>,
+    /// 不一致が続いたときの電話の発信
+    call: Mutex<Option<crate::call::CallService>>,
     /// 保存した照合の記録 (端末ごとの `POST /vein/match-events`)
     match_events: Mutex<Vec<(Uuid, NewMatchEvent)>>,
     /// 保存した覚えの確かめの記録
@@ -1180,6 +1182,7 @@ async fn call_full(
         auth_shot_key: (!repo.no_key.load(Ordering::SeqCst)).then(|| TEST_KEY.to_string()),
         mailer: repo.mailer.lock().unwrap().clone(),
         labels: repo.labels.lock().unwrap().clone(),
+        call: repo.call.lock().unwrap().clone(),
     };
     let mut app = tenant_router()
         .with_state(state)
@@ -4754,6 +4757,161 @@ async fn auth_shot_keeps_the_layer_columns_and_lists_them() {
     assert!(without["module_rule"].is_null() && without["module_fv_score"].is_null());
 }
 
+// ---- 不一致が続いたときの電話 (call) ----
+
+use crate::call::{CallConfig, CallError, CallService, FormRequest, Poster, SharedPoster};
+
+/// 送った POST を覚える偽の送り手。`fail` なら失敗を返す (送った記録は残す)
+#[derive(Default)]
+struct FakePoster {
+    sent: Mutex<Vec<FormRequest>>,
+    fail: bool,
+}
+
+impl Poster for FakePoster {
+    fn post<'a>(
+        &'a self,
+        req: &'a FormRequest,
+    ) -> futures_util::future::BoxFuture<'a, Result<(), CallError>> {
+        Box::pin(async move {
+            self.sent.lock().unwrap().push(req.clone());
+            if self.fail {
+                Err(CallError("status"))
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
+/// 架空の設定
+fn fake_config() -> CallConfig {
+    CallConfig::from_parts(
+        Some(" ACtest0000 ".into()),
+        Some("token-test".into()),
+        Some("+10000000001".into()),
+        Some("+10000000002".into()),
+    )
+    .unwrap()
+}
+
+fn fake_call(poster: &Arc<FakePoster>) -> CallService {
+    let shared: SharedPoster = poster.clone();
+    CallService::new(fake_config(), shared)
+}
+
+#[test]
+fn call_config_needs_all_four_values() {
+    let v = |s: &str| Some(s.to_owned());
+    assert!(CallConfig::from_parts(v("a"), v("b"), v("c"), v("d")).is_some());
+    for missing in 0..4 {
+        let mut p = [v("a"), v("b"), v("c"), v("d")];
+        p[missing] = None;
+        let [a, b, c, d] = p;
+        assert!(CallConfig::from_parts(a, b, c, d).is_none());
+        let mut p = [v("a"), v("b"), v("c"), v("d")];
+        p[missing] = v("  ");
+        let [a, b, c, d] = p;
+        assert!(CallConfig::from_parts(a, b, c, d).is_none());
+    }
+    assert_eq!(format!("{:?}", fake_config()), "CallConfig(..)");
+}
+
+#[test]
+fn call_request_has_basic_auth_and_an_encoded_form() {
+    let req = crate::call::request(&fake_config(), "<Response>a b&c</Response>");
+    assert_eq!(
+        req.url,
+        "https://api.twilio.com/2010-04-01/Accounts/ACtest0000/Calls.json"
+    );
+    // "ACtest0000:token-test" の base64
+    assert_eq!(req.authorization, "Basic QUN0ZXN0MDAwMDp0b2tlbi10ZXN0");
+    assert_eq!(
+        req.body,
+        "To=%2B10000000002&From=%2B10000000001&Twiml=%3CResponse%3Ea%20b%26c%3C%2FResponse%3E"
+    );
+    // 日本語は UTF-8 の %XX、記号 `-._~` はそのまま
+    let req = crate::call::request(&fake_config(), "あ-._~");
+    assert!(req.body.ends_with("Twiml=%E3%81%82-._~"));
+}
+
+#[test]
+fn call_twiml_escapes_the_device_name_and_has_no_person_name() {
+    let t = crate::call::twiml("事務所\n<一階> & \"a\" 'b'", 10, 3);
+    assert_eq!(
+        t,
+        "<Response><Say language=\"ja-JP\">指静脈の不一致が続いています。端末 事務所 &lt;一階&gt; &amp; &quot;a&quot; &apos;b&apos;。10分以内に 3 回です。</Say></Response>"
+    );
+}
+
+/// 電話を載せた repo (宛先 1 つ・メールの送り手つき)
+fn call_repo(poster: &Arc<FakePoster>) -> (Arc<FakeRepo>, Arc<FakeMailer>) {
+    let (repo, mailer) = alert_repo();
+    *repo.call.lock().unwrap() = Some(fake_call(poster));
+    (repo, mailer)
+}
+
+#[tokio::test]
+async fn mismatch_call_is_placed_once_for_each_mail_and_never_names_a_person() {
+    let poster = Arc::new(FakePoster::default());
+    let (repo, mailer) = call_repo(&poster);
+    let id = repo.add_employee("山田 太郎");
+    post_nomatch_event(&repo, "kiosk-1", "2026-11-09T01:00:00Z", Some(id)).await;
+    assert!(poster.sent.lock().unwrap().is_empty());
+    post_nomatch_event(&repo, "kiosk-1", "2026-11-09T01:05:00Z", Some(id)).await;
+    post_nomatch_event(&repo, "kiosk-1", "2026-11-09T01:08:00Z", Some(id)).await;
+    assert_eq!(mailer.sent.lock().unwrap().len(), 2);
+    let sent = poster.sent.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    let expected = crate::call::request(
+        &fake_config(),
+        "<Response><Say language=\"ja-JP\">指静脈の不一致が続いています。端末 kiosk-1。10分以内に 2 回です。</Say></Response>",
+    );
+    assert_eq!(sent[0], expected);
+    assert!(sent[1].body.contains("%E3%81%AB%203%20%E5%9B%9E")); // 「に 3 回」
+    for r in sent.iter() {
+        assert!(!r.body.contains("%E5%B1%B1%E7%94%B0")); // 山田
+    }
+}
+
+#[tokio::test]
+async fn mismatch_call_is_skipped_without_config_and_failure_keeps_mail_and_endpoint() {
+    // 設定が無い (電話なし): メールは普段どおり
+    let (repo, mailer) = alert_repo();
+    for at in ["2026-11-09T01:00:00Z", "2026-11-09T01:01:00Z"] {
+        assert_eq!(
+            post_nomatch_event(&repo, "kiosk-1", at, None).await,
+            StatusCode::CREATED
+        );
+    }
+    assert_eq!(mailer.sent.lock().unwrap().len(), 1);
+    // 発信の失敗: 受け口は成功・メールは送れている
+    let poster = Arc::new(FakePoster {
+        fail: true,
+        ..Default::default()
+    });
+    let (repo, mailer) = call_repo(&poster);
+    for at in ["2026-11-09T01:00:00Z", "2026-11-09T01:01:00Z"] {
+        assert_eq!(
+            post_nomatch_event(&repo, "kiosk-1", at, None).await,
+            StatusCode::CREATED
+        );
+    }
+    assert_eq!(mailer.sent.lock().unwrap().len(), 1);
+    assert_eq!(poster.sent.lock().unwrap().len(), 1);
+    // 送り手 (メール) が無くても電話は掛かる。宛先が無ければ (= 判定が静か) 掛けない
+    let poster = Arc::new(FakePoster::default());
+    let (repo, _) = call_repo(&poster);
+    *repo.mailer.lock().unwrap() = None;
+    for at in ["2026-11-09T01:00:00Z", "2026-11-09T01:01:00Z"] {
+        post_nomatch_event(&repo, "kiosk-1", at, None).await;
+    }
+    assert_eq!(poster.sent.lock().unwrap().len(), 1);
+    repo.recipients.lock().unwrap().clear();
+    post_nomatch_event(&repo, "kiosk-1", "2026-11-09T01:02:00Z", None).await;
+    assert_eq!(poster.sent.lock().unwrap().len(), 1);
+}
+
 // ---- 日報メール (report) ----
 
 use crate::report::{
@@ -5166,6 +5324,7 @@ async fn daily_report_send_marks_the_subject_and_counts() {
         auth_shot_key: None,
         mailer: repo.mailer.lock().unwrap().clone(),
         labels: repo.labels.lock().unwrap().clone(),
+        call: repo.call.lock().unwrap().clone(),
     };
     let app = tenant_router()
         .with_state(state)

@@ -10,6 +10,7 @@
 //! 古い版の画面) ときだけ判定する。宛先は日報と同じ ([`crate::pg::recipients`])。
 //!
 //! 送るのは保存の後で、失敗は受け口に出さない (撮影・照合の記録の保存が本筋)。送り手か宛先が無ければ何もしない。
+//! 同じ判定のとき、メールの後に Twilio で電話を 1 本かける ([`crate::call`]。設定が無ければ発信しない)。
 
 use chrono::{DateTime, Utc};
 use tokio_postgres::types::Type;
@@ -163,7 +164,8 @@ pub fn compose(device_name: &str, hits: &[Hit]) -> (String, String) {
     (subject(&name), body)
 }
 
-/// 保存の後に呼ぶ。送り手が無ければ DB も引かない。判定の失敗・送信の失敗はログ 1 行だけで、受け口の応答に出さない
+/// 保存の後に呼ぶ。送り手 (メール・電話) が 1 つも無ければ DB も引かない。判定の失敗・送信の失敗はログ 1 行だけで、
+/// 受け口の応答に出さない。メールを送った後に、電話を 1 本かける
 pub async fn notify(
     state: &VeinState,
     source: Source,
@@ -171,9 +173,9 @@ pub async fn notify(
     device_id: &str,
     anchor: DateTime<Utc>,
 ) {
-    let Some(mailer) = state.mailer.clone() else {
+    if state.mailer.is_none() && state.call.is_none() {
         return;
-    };
+    }
     let decision = match state
         .templates
         .mismatch_decision(tenant_id, source, device_id, anchor, Utc::now())
@@ -193,7 +195,20 @@ pub async fn notify(
         None => None,
     };
     let name = device_name(device_id, names.as_ref());
-    let (subject, body) = compose(&name, &hits);
-    let log = |m: &str| tracing::error!("{m}");
-    deliver(&mailer, emails, &subject, &body, &log).await;
+    if let Some(mailer) = &state.mailer {
+        let (subject, body) = compose(&name, &hits);
+        let log = |m: &str| tracing::error!("{m}");
+        deliver(mailer, emails, &subject, &body, &log).await;
+    }
+    match &state.call {
+        Some(call) => {
+            if let Err(e) = call
+                .place(&crate::call::twiml(&name, WINDOW_MINUTES, hits.len()))
+                .await
+            {
+                tracing::error!("vein: mismatch call failed: {}", e.0);
+            }
+        }
+        None => tracing::info!("vein: mismatch call skipped: not configured"),
+    }
 }

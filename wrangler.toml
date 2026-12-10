@@ -63,6 +63,9 @@ name = "ALERT_EMAIL"
 [vars]
 NOTIFY_EMAIL_FROM = "alc-alert@ippoan.org"
 
+# 不一致が続いたときの電話 (alc_vein::call、src/twilio.rs): Worker の secret TWILIO_ACCOUNT_SID / TWILIO_AUTH_TOKEN / TWILIO_FROM /
+# VEIN_ALERT_CALL_TO (意味は README)。値はここに書かない (wrangler secret で入れる)。1 つでも無ければ発信しない
+
 # 日報の端末名 (src/device_labels.rs): auth-worker の named entrypoint DeviceLabelsEntrypoint の RPC。共有の秘密を持たずに呼べる口なので本番だけに置く (Refs ippoan/alc-vein-worker#53)
 # env.staging / env.local には置かない (binding は env に継承されない。そこでは端末名は代わりの名 = ID の頭 8 文字)
 # ★ この表は [build] より後・[env.staging] より前に置く (scripts/check-exposure-test.sh の陰性対照)
