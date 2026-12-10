@@ -32,7 +32,7 @@ use crate::repo::{
     RecordTrimRow, VeinTemplateRow, VeinTemplatesRepository, FORMAT_MODULE, HISTORY_PREVIOUS,
 };
 use crate::report::{self, Enrolled, Facts, Mismatch, Other, Owner, REPORT_GROUP};
-use crate::report_events::{self, MatchEvent, StudyEvent};
+use crate::report_events::{self, MatchEvent, ShotLog, StudyEvent};
 
 impl TxOutput for VeinTemplateRow {}
 impl TxOutput for ApprovalItem {}
@@ -1220,6 +1220,15 @@ pub async fn report_facts(
         .query_typed_one(report::sql::SHOT_COUNT, &window)
         .await?
         .get(0);
+    let shot_log = tx
+        .query_typed(report_events::sql::SHOT_LOG, &window)
+        .await?
+        .iter()
+        .map(|r| ShotLog {
+            at: r.get(0),
+            device_id: r.get(1),
+        })
+        .collect();
     let mismatches = tx
         .query_typed(report::sql::MISMATCHES, &window)
         .await?
@@ -1287,6 +1296,7 @@ pub async fn report_facts(
         enrolled,
         others,
         shots,
+        shot_log,
         mismatches,
         match_events,
         study_events,
