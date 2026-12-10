@@ -1106,6 +1106,16 @@ async fn post_auth_shot(
     if !saved {
         return Err(not_found("employee_not_found"));
     }
+    if record.module_result == "NOMATCH" {
+        crate::mismatch_alert::notify(
+            &state,
+            crate::mismatch_alert::Source::AuthShots,
+            tenant_id,
+            &record.device_id,
+            record.captured_at,
+        )
+        .await;
+    }
     Ok(Json(json!({
         "id": record.id,
         "judgment": judgment,

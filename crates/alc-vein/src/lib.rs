@@ -18,6 +18,7 @@
 
 pub mod auth_shots;
 pub mod matcher;
+pub mod mismatch_alert;
 pub mod pg;
 pub mod refine;
 pub mod repo;

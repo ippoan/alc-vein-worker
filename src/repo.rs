@@ -335,6 +335,21 @@ impl VeinTemplatesRepository for WorkerVeinTemplatesRepository {
             .await
     }
 
+    async fn mismatch_decision(
+        &self,
+        tenant_id: Uuid,
+        source: alc_vein::mismatch_alert::Source,
+        device_id: &str,
+        anchor: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<alc_vein::mismatch_alert::Decision, DbError> {
+        self.timed(
+            self.inner
+                .mismatch_decision(tenant_id, source, device_id, anchor, now),
+        )
+        .await
+    }
+
     async fn insert_study_check_event(
         &self,
         tenant_id: Uuid,

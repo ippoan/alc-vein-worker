@@ -1597,6 +1597,16 @@ async fn post_match_event(
         .insert_match_event(tenant_id, &event)
         .await
         .map_err(|e| internal_error("vein insert_match_event", e))?;
+    if event.result == "NOMATCH" {
+        crate::mismatch_alert::notify(
+            &state,
+            crate::mismatch_alert::Source::MatchEvents,
+            tenant_id,
+            &event.device_id,
+            event.captured_at,
+        )
+        .await;
+    }
     Ok((StatusCode::CREATED, Json(json!({}))))
 }
 

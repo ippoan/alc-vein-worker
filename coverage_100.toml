@@ -37,3 +37,7 @@ path = "crates/alc-vein/src/report.rs"
 # 日報の「前日の照合」「前日の覚えの確かめ」の節 (端末が送る照合 1 回ごとの記録の集計と文面。Refs ippoan/alc-app#813)
 [[files]]
 path = "crates/alc-vein/src/report_events.rs"
+
+# 同じ端末で指静脈の不一致が続いたときの、日報を待たない知らせ (判定の SQL・文面・送信。Refs ippoan/alc-app#813)
+[[files]]
+path = "crates/alc-vein/src/mismatch_alert.rs"

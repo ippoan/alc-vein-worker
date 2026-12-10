@@ -43,6 +43,7 @@ impl TxOutput for DeviceRecordStateRow {}
 impl TxOutput for StoredShot {}
 impl TxOutput for AuthShotStatus {}
 impl TxOutput for CollisionNotice {}
+impl TxOutput for crate::mismatch_alert::Decision {}
 impl TxOutput for DeviceExclusionItem {}
 impl TxOutput for BiometricConsentItem {}
 impl TxOutput for ConsentExclusionItem {}
@@ -1712,6 +1713,27 @@ impl VeinTemplatesRepository for PgVeinTemplates {
         client
             .tenant_tx(tenant_id, move |tx| {
                 Box::pin(async move { insert_match_event(tx, tenant_id, &event).await })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn mismatch_decision(
+        &self,
+        tenant_id: Uuid,
+        source: crate::mismatch_alert::Source,
+        device_id: &str,
+        anchor: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<crate::mismatch_alert::Decision, DbError> {
+        let device_id = device_id.to_owned();
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move {
+                    crate::mismatch_alert::lookup(tx, tenant_id, source, &device_id, anchor, now)
+                        .await
+                })
             })
             .await
             .map_err(db_err)

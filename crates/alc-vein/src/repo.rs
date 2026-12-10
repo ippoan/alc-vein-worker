@@ -852,6 +852,16 @@ pub trait VeinTemplatesRepository: Send + Sync {
         event: &NewMatchEvent,
     ) -> Result<(), DbError>;
 
+    /// 受けた不一致のあと、同じ端末の直近 10 分の不一致で知らせを送るか ([`crate::mismatch_alert`])。
+    async fn mismatch_decision(
+        &self,
+        tenant_id: Uuid,
+        source: crate::mismatch_alert::Source,
+        device_id: &str,
+        anchor: DateTime<Utc>,
+        now: DateTime<Utc>,
+    ) -> Result<crate::mismatch_alert::Decision, DbError>;
+
     /// 覚えの確かめ 1 回を 1 行足す。
     async fn insert_study_check_event(
         &self,
