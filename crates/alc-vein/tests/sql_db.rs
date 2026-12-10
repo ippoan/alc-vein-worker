@@ -2199,6 +2199,9 @@ async fn report_facts_read_recipients_enrollments_and_layer_mismatches() {
     assert_eq!(others, vec!["山田", "鈴木"]);
     // 認証ログ: 窓の中の 4 件のうち、食い違いは 1 件
     assert_eq!(facts.shots, 4);
+    // 端末ごとの欄用の認証ログ (時刻と端末。件数は shots と同じ)
+    assert_eq!(facts.shot_log.len(), 4);
+    assert!(facts.shot_log.iter().all(|s| s.device_id == "kiosk-1"));
     assert_eq!(facts.mismatches.len(), 1);
     let m = &facts.mismatches[0];
     assert_eq!((m.fv_slot, m.fp_slot, m.fv_score), (12, 34, Some(41)));

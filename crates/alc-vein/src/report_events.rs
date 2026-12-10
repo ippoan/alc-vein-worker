@@ -42,6 +42,12 @@ pub mod sql {
          WHERE m.tenant_id = $1 AND m.captured_at >= $2 AND m.captured_at < $3 \
          ORDER BY m.captured_at, m.id";
 
+    /// 前日の認証ログの時刻と端末 (古い順)。`device_id` は `vein_match_events` と同じ書式 (どちらも `X-Device-Id`)。
+    /// $1 tenant_id / $2 始め / $3 終わり (created_at) → created_at, device_id。
+    pub const SHOT_LOG: &str = "SELECT created_at, device_id FROM vein_auth_shots \
+         WHERE tenant_id = $1 AND created_at >= $2 AND created_at < $3 \
+         ORDER BY created_at, id";
+
     /// 前日の覚えの確かめ (古い順)。$1 tenant_id / $2 始め / $3 終わり (created_at) → created_at, device_id, slot,
     /// employee_id, その名前, keep, owner_failed, others_matched, kept。
     pub const STUDY_EVENTS: &str =
@@ -81,6 +87,13 @@ pub struct MatchEvent {
     pub frames: Option<i32>,
     pub ident_ms: Option<i32>,
     pub error: Option<String>,
+}
+
+/// 前日の認証ログ 1 件 (撮影をサーバーへ送った回。不一致も入るが、撮影が取れなかった照合は入らない)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShotLog {
+    pub at: DateTime<Utc>,
+    pub device_id: String,
 }
 
 /// 前日の覚えの確かめ 1 回
@@ -367,42 +380,105 @@ fn build_rounds(
     out
 }
 
+/// 端末ごとの認証ログの時刻 (時刻順)
+fn shots_by_device(shots: &[ShotLog]) -> BTreeMap<&str, Vec<DateTime<Utc>>> {
+    let mut map: BTreeMap<&str, Vec<DateTime<Utc>>> = BTreeMap::new();
+    for s in shots {
+        map.entry(s.device_id.as_str()).or_default().push(s.at);
+    }
+    for list in map.values_mut() {
+        list.sort();
+    }
+    map
+}
+
+/// 端末の最初の照合の記録より前の認証ログ (照合の記録が無い端末は全部)。`(件数, 最初, 最後)`
+fn unrecorded(
+    events: Option<&Vec<&MatchEvent>>,
+    shots: Option<&Vec<DateTime<Utc>>>,
+) -> Option<(usize, DateTime<Utc>, DateTime<Utc>)> {
+    let first = events.and_then(|l| l.first()).map(|e| e.at);
+    let list: Vec<DateTime<Utc>> = shots?
+        .iter()
+        .copied()
+        .filter(|t| first.is_none_or(|f| *t < f))
+        .collect();
+    Some((list.len(), *list.first()?, *list.last()?))
+}
+
+/// 全端末の「照合の記録が無い認証ログ」の件数の合計
+fn unrecorded_total(
+    devices: &BTreeMap<&str, Vec<&MatchEvent>>,
+    shots: &BTreeMap<&str, Vec<DateTime<Utc>>>,
+) -> usize {
+    shots
+        .keys()
+        .filter_map(|d| unrecorded(devices.get(d), shots.get(d)))
+        .map(|u| u.0)
+        .sum()
+}
+
 fn device_section(
     labels: Option<&HashMap<String, String>>,
     devices: &BTreeMap<&str, Vec<&MatchEvent>>,
+    shots: &BTreeMap<&str, Vec<DateTime<Utc>>>,
 ) -> String {
+    let mut ids: Vec<&str> = devices.keys().chain(shots.keys()).copied().collect();
+    ids.sort_unstable();
+    ids.dedup();
     let mut s = String::new();
-    for (device_id, list) in devices {
-        let c = count_device(list);
-        let mut layers = format!(
-            "静脈の層が候補なし (FV=0) {}・候補はあったが点数不足 {}",
-            c.fv_none, c.fv_low
-        );
-        if c.fv_unknown > 0 {
-            layers.push_str(&format!("・層の記録なし {}", c.fv_unknown));
+    for device_id in ids {
+        let name = single_line(&device_name(device_id, labels));
+        let shot_count = shots.get(device_id).map_or(0, Vec::len);
+        let shot_note = if shot_count > 0 {
+            format!(" / 認証ログ {shot_count} 回")
+        } else {
+            String::new()
+        };
+        if let Some(list) = devices.get(device_id) {
+            let c = count_device(list);
+            let mut layers = format!(
+                "静脈の層が候補なし (FV=0) {}・候補はあったが点数不足 {}",
+                c.fv_none, c.fv_low
+            );
+            if c.fv_unknown > 0 {
+                layers.push_str(&format!("・層の記録なし {}", c.fv_unknown));
+            }
+            s.push_str(&format!(
+                "・{name}: 照合 {} 回 = 成功 {} / 不一致 {} (うち {layers}) / エラー {}{shot_note}\n",
+                c.total, c.success, c.nomatch, c.error
+            ));
+            s.push_str(&format!(
+                "  内訳: 1:1 {} 回 (成功 {})・1:N {} 回 (成功 {})\n",
+                c.verify, c.verify_ok, c.identify, c.identify_ok
+            ));
+            s.push_str(&format!(
+                "  指紋互換の層だけの当たり (via FP で不一致) {} 回\n",
+                c.fp_only
+            ));
+        } else {
+            s.push_str(&format!("・{name}: 照合 0 回{shot_note}\n"));
         }
-        s.push_str(&format!(
-            "・{}: 照合 {} 回 = 成功 {} / 不一致 {} (うち {layers}) / エラー {}\n",
-            single_line(&device_name(device_id, labels)),
-            c.total,
-            c.success,
-            c.nomatch,
-            c.error
-        ));
-        s.push_str(&format!(
-            "  内訳: 1:1 {} 回 (成功 {})・1:N {} 回 (成功 {})\n",
-            c.verify, c.verify_ok, c.identify, c.identify_ok
-        ));
-        s.push_str(&format!(
-            "  指紋互換の層だけの当たり (via FP で不一致) {} 回\n",
-            c.fp_only
-        ));
+        if let Some((m, from, to)) = unrecorded(devices.get(device_id), shots.get(device_id)) {
+            let hm = |t: DateTime<Utc>| t.with_timezone(&jst()).format("%H:%M").to_string();
+            s.push_str(&format!(
+                "  照合の記録が無い認証ログ {m} 回 ({}〜{}。照合の記録を送らない古い版の画面だった時間)\n",
+                hm(from),
+                hm(to)
+            ));
+        }
     }
     s
 }
 
-fn flow_section(rounds: &[Round]) -> String {
-    let mut s = format!("点呼 {} 回 (同じ端末で前の照合から {ROUND_GAP_SECS} 秒以内の照合を 1 回にまとめています)\n", rounds.len());
+fn flow_section(rounds: &[Round], unrecorded: usize) -> String {
+    let mut s = String::new();
+    if unrecorded > 0 {
+        s.push_str(&format!(
+            "照合の記録が無い認証ログ {unrecorded} 回はここに入っていません (端末ごとの欄を参照)\n"
+        ));
+    }
+    s.push_str(&format!("点呼 {} 回 (同じ端末で前の照合から {ROUND_GAP_SECS} 秒以内の照合を 1 回にまとめています)\n", rounds.len()));
     for r in rounds.iter().take(ROUND_LIST_MAX) {
         s.push_str(&r.line);
         s.push('\n');
@@ -548,18 +624,33 @@ fn study_section(labels: Option<&HashMap<String, String>>, events: &[StudyEvent]
 /// 覚えの確かめが 0 件なら最後の節は「前日の覚えの確かめはありません」(照合も 0 件なら「前日の照合はありません」)
 pub fn sections(facts: &Facts, labels: Option<&HashMap<String, String>>) -> String {
     let mut out = String::new();
+    let devices = by_device(&facts.match_events);
+    let shots = shots_by_device(&facts.shot_log);
+    let unrecorded = unrecorded_total(&devices, &shots);
     if facts.match_events.is_empty() {
         for title in [DEVICE_TITLE, FLOW_TITLE, PERSON_TITLE] {
-            out.push_str(&format!("\n{title}\n前日の照合はありません\n"));
+            out.push_str(&format!("\n{title}\n"));
+            if title == DEVICE_TITLE && !shots.is_empty() {
+                out.push_str(&device_section(labels, &devices, &shots));
+                continue;
+            }
+            if title == FLOW_TITLE && unrecorded > 0 {
+                out.push_str(&format!(
+                    "照合の記録が無い認証ログ {unrecorded} 回はここに入っていません (端末ごとの欄を参照)\n"
+                ));
+            }
+            out.push_str("前日の照合はありません\n");
         }
     } else {
-        let devices = by_device(&facts.match_events);
         let rounds = build_rounds(labels, &devices);
         out.push_str(&format!(
             "\n{DEVICE_TITLE}\n{}",
-            device_section(labels, &devices)
+            device_section(labels, &devices, &shots)
         ));
-        out.push_str(&format!("\n{FLOW_TITLE}\n{}", flow_section(&rounds)));
+        out.push_str(&format!(
+            "\n{FLOW_TITLE}\n{}",
+            flow_section(&rounds, unrecorded)
+        ));
         out.push_str(&format!("\n{PERSON_TITLE}\n{}", person_section(&rounds)));
     }
     out.push_str(&format!("\n{STUDY_TITLE}\n"));
@@ -573,7 +664,7 @@ pub fn sections(facts: &Facts, labels: Option<&HashMap<String, String>>) -> Stri
     out
 }
 
-/// 「この日報の見方」に足す、照合の節の読み方 (照合が 1 件以上ある日だけ載せる)
+/// 「この日報の見方」に足す、照合の節の読み方 (照合か認証ログが 1 件以上ある日だけ載せる)
 pub fn how_to_read() -> &'static str {
     "・点呼: 同じ端末で、前の照合から 60 秒以内に続いた照合を 1 回の点呼にまとめています。\n\
      ・FV=0: 静脈の層 (指の血管の模様) が、登録のどれも候補に挙げなかった不一致です。\
@@ -583,7 +674,10 @@ pub fn how_to_read() -> &'static str {
      ・Gray: その回の最後の撮影の明るさ。暗すぎ・明るすぎの撮影は特徴が取れません。\
      XG: 特徴データを作った値 (小さいほど撮影が悪い)。枚: 撮影した枚数。秒: モジュールの照合にかかった時間です。\n\
      ・覚えの確かめ: 登録の覚えの各件を、持ち主の登録と他の人の登録に照らした結果です。\
-     「悪い件」は、持ち主に合格しない件と、他の人とも合う件の延べ数です。「うち消す処理」は、悪い件を外して残す処理でした。\n"
+     「悪い件」は、持ち主に合格しない件と、他の人とも合う件の延べ数です。「うち消す処理」は、悪い件を外して残す処理でした。\n\
+     ・認証ログと照合の記録: 認証ログは撮影をサーバーへ送った回で、不一致も入りますが、撮影が取れなかった照合 (時間切れなど) は入りません。\
+     照合の記録は照合 1 回ごとの記録で、端末の画面が送ります。数え方が違うので、2 つの件数は一致しません。\
+     端末が照合の記録を送り始める前 (古い版の画面) の認証ログは、「照合の記録が無い認証ログ」として別に数えています。\n"
 }
 
 #[cfg(test)]
@@ -987,6 +1081,125 @@ mod tests {
     fn how_to_read_explains_the_new_terms() {
         let text = how_to_read();
         for needle in ["FV=0", "覚え→N番", "Gray", "XG", "60 秒以内"] {
+            assert!(text.contains(needle));
+        }
+    }
+
+    fn shot(time: &str, device: &str) -> ShotLog {
+        ShotLog {
+            at: at(time),
+            device_id: device.into(),
+        }
+    }
+
+    /// 端末 `device` の認証ログ。日本時間の 9:36 から 10 分おきに `n` 回 (UTC に直した時刻)
+    fn shots_from_0936(device: &str, n: i64) -> Vec<ShotLog> {
+        let start = at("2026-12-10T00:36:00Z");
+        (0..n)
+            .map(|i| ShotLog {
+                at: start + chrono::Duration::minutes(i * 25),
+                device_id: device.into(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn shots_before_the_first_match_record_are_counted_apart() {
+        // 12/10 の形: 認証ログ 20 回 (9:36〜17:10 JST) が全部、最初の照合の記録 (22:42 JST) より前、照合は 1 回
+        let dev = "alarm:0011223344556677";
+        let mut shots = shots_from_0936(dev, 19);
+        shots.push(shot("2026-12-10T08:10:00Z", dev)); // 17:10 JST
+        let f = Facts {
+            shots: 20,
+            shot_log: shots,
+            match_events: vec![ok("2026-12-10T13:42:00Z", dev, 10, Uuid::new_v4(), "山田")],
+            ..Default::default()
+        };
+        let text = sections(&f, None);
+        let device = text.split("\n【前日の照合の流れ").next().unwrap();
+        assert!(device.contains("照合 1 回 = 成功 1 / 不一致 0"), "{device}");
+        assert!(device.contains("エラー 0 / 認証ログ 20 回\n"), "{device}");
+        assert!(device.contains(
+            "  照合の記録が無い認証ログ 20 回 (09:36〜17:10。照合の記録を送らない古い版の画面だった時間)\n"
+        ));
+        assert!(text.contains(
+            "\n【前日の照合の流れ (点呼ごと)】\n照合の記録が無い認証ログ 20 回はここに入っていません (端末ごとの欄を参照)\n点呼 1 回"
+        ));
+        println!("{text}");
+    }
+
+    #[test]
+    fn only_shots_before_the_first_record_of_each_device_count() {
+        // a: 照合の記録の前 2 回・後 1 回。b: 全部後ろ (M=0 で行は出ない)。c: 照合の記録が無い (全部)
+        let f = Facts {
+            shot_log: vec![
+                shot("2026-12-10T01:00:00Z", "a"),
+                shot("2026-12-10T02:00:00Z", "a"),
+                shot("2026-12-10T04:00:00Z", "a"),
+                shot("2026-12-10T05:00:00Z", "b"),
+                shot("2026-12-10T06:00:00Z", "c"),
+                shot("2026-12-10T07:00:00Z", "c"),
+            ],
+            match_events: vec![
+                base("2026-12-10T03:00:00Z", "a"),
+                base("2026-12-10T04:30:00Z", "b"),
+            ],
+            ..Default::default()
+        };
+        let text = sections(&f, None);
+        assert!(text.contains("/ 認証ログ 3 回\n"));
+        assert!(text.contains("・c: 照合 0 回 / 認証ログ 2 回\n"));
+        // a は 10:00〜11:00 JST の 2 回、c は 15:00〜16:00 JST の 2 回、b は無し
+        assert!(text.contains("照合の記録が無い認証ログ 2 回 (10:00〜11:00。"));
+        assert!(text.contains("照合の記録が無い認証ログ 2 回 (15:00〜16:00。"));
+        assert_eq!(text.matches("照合の記録が無い認証ログ 2 回 (").count(), 2);
+        // 流れの欄は合計 4 回
+        assert!(text.contains("照合の記録が無い認証ログ 4 回はここに入っていません"));
+    }
+
+    #[test]
+    fn shots_without_any_match_record_still_list_the_device() {
+        let f = Facts {
+            shot_log: vec![
+                shot("2026-12-10T01:00:00Z", "kiosk-1"),
+                shot("2026-12-10T02:30:00Z", "kiosk-1"),
+            ],
+            ..Default::default()
+        };
+        let text = sections(&f, None);
+        assert!(text.contains(
+            "\n【前日の照合 (端末ごと)】\n・kiosk-1: 照合 0 回 / 認証ログ 2 回\n  照合の記録が無い認証ログ 2 回 (10:00〜11:30。"
+        ));
+        assert!(text.contains(
+            "\n【前日の照合の流れ (点呼ごと)】\n照合の記録が無い認証ログ 2 回はここに入っていません (端末ごとの欄を参照)\n前日の照合はありません\n"
+        ));
+        assert!(text.contains("\n【前日の人ごとの成否】\n前日の照合はありません\n"));
+        // 端末の行があるので、端末ごとの欄は「前日の照合はありません」ではない
+        assert!(!text.contains("【前日の照合 (端末ごと)】\n前日の照合はありません"));
+    }
+
+    #[test]
+    fn no_unrecorded_shots_leaves_the_flow_heading_alone() {
+        // 認証ログが全部、照合の記録より後ろ
+        let f = Facts {
+            shot_log: vec![shot("2026-12-10T05:00:00Z", "a")],
+            match_events: vec![base("2026-12-10T03:00:00Z", "a")],
+            ..Default::default()
+        };
+        let text = sections(&f, None);
+        assert!(text.contains("/ 認証ログ 1 回\n"));
+        assert!(!text.contains("照合の記録が無い"));
+        assert!(text.contains("\n【前日の照合の流れ (点呼ごと)】\n点呼 1 回"));
+    }
+
+    #[test]
+    fn how_to_read_explains_shot_log_versus_match_records() {
+        let text = how_to_read();
+        for needle in [
+            "認証ログは撮影をサーバーへ送った回",
+            "撮影が取れなかった照合",
+            "一致しません",
+        ] {
             assert!(text.contains(needle));
         }
     }

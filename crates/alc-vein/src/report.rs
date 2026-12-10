@@ -50,7 +50,7 @@ use uuid::Uuid;
 
 use crate::auth_shots::{near_others, STRICT_COARSE_MAX, STRICT_S2_MIN};
 use crate::repo::VeinTemplatesRepository;
-use crate::report_events::{MatchEvent, StudyEvent};
+use crate::report_events::{MatchEvent, ShotLog, StudyEvent};
 use crate::VeinState;
 
 /// 宛先のグループの名前 (テナントごとに notify の画面 (nuxt-notify) で作る。`notify_groups` は (tenant_id, name) が UNIQUE。
@@ -228,6 +228,8 @@ pub struct Facts {
     pub others: Vec<Other>,
     /// 前日の認証ログの件数 (0 = 認証ログが無い)
     pub shots: i64,
+    /// 前日の認証ログの時刻と端末 (端末ごとの欄で、照合の記録と並べる。[`crate::report_events`])
+    pub shot_log: Vec<ShotLog>,
     pub mismatches: Vec<Mismatch>,
     /// 前日の照合 1 回ごとの記録 (端末が送ったもの。[`crate::report_events`])
     pub match_events: Vec<MatchEvent>,
@@ -478,11 +480,9 @@ pub fn compose(
 
     body.push_str(&crate::report_events::sections(facts, labels));
 
-    if analysis.compared > 0 || !facts.match_events.is_empty() {
-        body.push_str(&how_to_read(
-            analysis.compared > 0,
-            !facts.match_events.is_empty(),
-        ));
+    let matched = !facts.match_events.is_empty() || !facts.shot_log.is_empty();
+    if analysis.compared > 0 || matched {
+        body.push_str(&how_to_read(analysis.compared > 0, matched));
     }
     body.push_str(&ai_references());
     (subject, body)
@@ -1331,5 +1331,19 @@ mod tests {
             s.line(),
             "vein: report: tenants 3 skipped 1 lookup_failed 1 sent 4 failed 2"
         );
+    }
+
+    #[test]
+    fn how_to_read_appears_with_only_shots() {
+        let facts = Facts {
+            shots: 1,
+            shot_log: vec![ShotLog {
+                at: at("2026-12-10T01:00:00Z"),
+                device_id: "kiosk-1".into(),
+            }],
+            ..Default::default()
+        };
+        let (_, body) = compose(day(), &facts, &analyze(&facts), None);
+        assert!(has(&body, "・認証ログと照合の記録:"));
     }
 }
