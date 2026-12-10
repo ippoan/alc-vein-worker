@@ -6069,6 +6069,25 @@ async fn candidates_score_each_entry_against_the_others_and_the_partner() {
         .map(|e| &e["suggested"])
         .collect();
     assert_eq!(suggested, vec![&json!(false), &json!(false), &json!(true)]);
+    // 合否の内訳: 相手に合格した本は chara_verify が通り (規則あり)、粗い比較の点数が線の内側にある
+    let p = &v["templates"][2]["partner"];
+    assert_eq!(p["verified"], true, "{v}");
+    assert!(p["rule"].is_string(), "{v}");
+    assert!(p["coarse"].as_u64().unwrap() <= u64::from(auth_shots::STRICT_COARSE_MAX));
+    // 合格しない本は、規則が無い (null) か、線の外にある。点数・粗い比較・shift の形は固定
+    let p = &v["templates"][0]["partner"];
+    assert!(p["coarse"].is_u64() && p["verified"].is_boolean(), "{v}");
+    for e in v["templates"].as_array().unwrap() {
+        assert!(e["self"]["coarse"].is_u64(), "{v}");
+        assert!(e["self"]["verified"].is_boolean(), "{v}");
+        let shift = &e["self_shift"];
+        for k in ["entry", "dx", "dy", "overlap", "overlap0"] {
+            assert!(shift[k].is_i64() || shift[k].is_u64(), "{k} {v}");
+        }
+    }
+    assert!(
+        v["templates"][2]["self"]["rule"].is_null() || v["templates"][2]["self"]["pass"] == false
+    );
 
     // A の承認済みの記録があれば、そちらを使う
     repo.rows.lock().unwrap().push(VeinTemplateRow {
@@ -6093,6 +6112,7 @@ async fn candidates_score_each_entry_against_the_others_and_the_partner() {
     )
     .await;
     assert_eq!(v["templates"][0]["self"], Value::Null, "{v}");
+    assert_eq!(v["templates"][0]["self_shift"], Value::Null, "{v}");
 }
 
 #[tokio::test]
