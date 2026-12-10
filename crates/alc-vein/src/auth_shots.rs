@@ -245,6 +245,15 @@ impl Verified {
         pass: None,
     };
 
+    /// 通した規則の名前 (`A` / `B` / `C`)。通らなければ `None`
+    fn rule_name(self) -> Option<&'static str> {
+        self.pass.map(|p| match p.rule {
+            Rule::A => "A",
+            Rule::B => "B",
+            Rule::C => "C",
+        })
+    }
+
     fn candidate(self, employee_id: Uuid, coarse: Option<u32>, rank: Option<u32>) -> Candidate {
         Candidate {
             employee_id,
@@ -252,14 +261,7 @@ impl Verified {
             scores: self.scores,
             coarse,
             rank,
-            rule: self.pass.map(|p| {
-                match p.rule {
-                    Rule::A => "A",
-                    Rule::B => "B",
-                    Rule::C => "C",
-                }
-                .to_owned()
-            }),
+            rule: self.rule_name().map(str::to_owned),
             change: self.pass.is_some_and(|p| p.change),
             shift: None,
         }
@@ -551,6 +553,12 @@ pub fn count_passing_entries(new_b64: &str, approved_b64: &str) -> Option<(usize
 pub struct EntryScore {
     pub scores: [u8; 3],
     pub pass: bool,
+    /// 粗い比較の点数 (`verify` が返す値そのまま。出ないときは `None`)。`pass` が落ちた理由を数える材料
+    pub coarse: Option<u32>,
+    /// `chara_verify` が通したか (規則は問わない。これだけでは `pass` にならない)
+    pub verified: bool,
+    /// `chara_verify` が通した規則 (`A` / `B` / `C`)。通らなければ `None`
+    pub rule: Option<&'static str>,
 }
 
 /// 記録の 1 本 (`GET /vein/record-trims/candidates` の 1 件。Refs ippoan/alc-app#745)。
@@ -562,6 +570,9 @@ pub struct EntryScores {
     /// 他の本が無い・どれとも比べられないときは `None`
     #[serde(rename = "self")]
     pub self_best: Option<EntryScore>,
+    /// `self_best` の相手の本 (単独の記録にしたもの) に対する、この本の位置のずれ (置き方の診断。判定には使わない)。
+    /// `entry` は相手の単独の記録の中の件の通し番号。`self_best` が無い・ずれを出せないときは `None`
+    pub self_shift: Option<ShotShift>,
     /// 相手 (重複した登録しようとした人) の材料との点数。材料が無い・比べられないときは `None`
     pub partner: Option<EntryScore>,
     /// 抜く候補: 相手に合格し、同じ記録の他の本のどれにも合格しない (閾値は [`passes`] のまま。新しい線は作らない)
@@ -590,19 +601,28 @@ pub fn entry_scores(record_b64: &str, partner_b64: Option<&str>) -> Option<Vec<E
                 verify(record, &shot).ok().map(|(v, coarse)| EntryScore {
                     scores: v.scores,
                     pass: passes(&v, coarse),
+                    coarse,
+                    verified: v.verified,
+                    rule: v.rule_name(),
                 })
             };
-            let self_best = singles
+            let best = singles
                 .iter()
                 .enumerate()
                 .filter(|(j, _)| *j != i)
-                .filter_map(|(_, single)| single.as_deref().and_then(score))
-                .max_by_key(|e| (e.pass, e.scores.iter().map(|&x| u32::from(x)).sum::<u32>()));
+                .filter_map(|(_, single)| {
+                    let single = single.as_deref()?;
+                    score(single).map(|e| (e, single))
+                })
+                .max_by_key(|(e, _)| (e.pass, e.scores.iter().map(|&x| u32::from(x)).sum::<u32>()));
+            let self_best = best.map(|(e, _)| e);
+            let self_shift = best.and_then(|(_, single)| best_shot_shift(single, &shot));
             let partner = partner_b64.and_then(score);
             let suggested = partner.is_some_and(|p| p.pass) && !self_best.is_some_and(|e| e.pass);
             EntryScores {
                 index: i,
                 self_best,
+                self_shift,
                 partner,
                 suggested,
             }
@@ -1383,6 +1403,47 @@ mod tests {
         assert_eq!(near[0]["hits"], 2);
         let hits = near[0]["hits"].as_u64().unwrap();
         assert!(hits <= near[0]["total"].as_u64().unwrap());
+    }
+
+    #[test]
+    fn entry_scores_break_down_the_pass_and_name_the_best_shift() {
+        let mixed = template_of_seeds(&[99, 99, 7]);
+        let out = entry_scores(&mixed, Some(&template_of_seeds(&[7, 7, 7]))).unwrap();
+        assert_eq!(out.len(), 3);
+        for e in &out {
+            let s = e.self_best.unwrap();
+            // pass の内訳: 通った本は chara_verify が通り、規則と粗い比較の点数が付き、線の内側にある
+            assert_eq!(s.pass, s.verified && s.rule.is_some() && passes_line(&s));
+            assert_eq!(s.verified, s.rule.is_some());
+            assert!(s.coarse.is_some());
+            // 合格を先に選ぶので、合う本が在る 99 の 2 本は合格の方が self_best
+            assert!(e.self_shift.is_some());
+        }
+        // 99 の 2 本は互いに合格 (規則あり)、紛れた 7 は合格しない
+        assert!(out[0].self_best.unwrap().pass && out[0].self_best.unwrap().rule.is_some());
+        assert!(!out[2].self_best.unwrap().pass);
+        // 相手 (7 の記録) にも同じ内訳が付く。7 の本は合格する
+        let p = out[2].partner.unwrap();
+        assert!(p.pass && p.verified && p.rule.is_some());
+        assert!(p.coarse.unwrap() <= STRICT_COARSE_MAX && p.scores[2] >= STRICT_S2_MIN);
+
+        // 1 本だけの記録は比べる他の本が無く、ずれも出せない
+        let one = entry_scores(&template_of_seeds(&[99]), None).unwrap();
+        assert_eq!(
+            (one[0].self_best, one[0].self_shift, one[0].partner),
+            (None, None, None)
+        );
+        // 応答の形: 無いものは null (self_best / partner と同じ流儀)
+        let v = serde_json::to_value(&one[0]).unwrap();
+        assert_eq!(v["self_shift"], serde_json::Value::Null);
+        let v = serde_json::to_value(&out[0]).unwrap();
+        assert!(v["self"]["coarse"].is_u64() && v["self"]["verified"].is_boolean());
+        assert!(v["self"]["rule"].is_string());
+        assert!(v["self_shift"]["overlap"].is_u64());
+    }
+
+    fn passes_line(s: &EntryScore) -> bool {
+        s.scores[2] >= STRICT_S2_MIN && s.coarse.is_some_and(|c| c <= STRICT_COARSE_MAX)
     }
 
     #[test]
