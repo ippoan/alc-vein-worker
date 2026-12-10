@@ -34,8 +34,9 @@ use alc_vein::auth_shots::{AuthShotStatus, Judgment, NewAuthShot, StoredShot};
 use alc_vein::pg::PgVeinTemplates;
 use alc_vein::repo::{
     ApprovalItem, ApproveByEmployee, BiometricConsentItem, CollisionNotice, ConsentExclusionItem,
-    DeviceApproval, DeviceExclusionItem, DeviceRecordRow, DeviceRecordStateRow, PendingModuleItem,
-    RecordTrimItem, RecordTrimRow, VeinTemplateRow, VeinTemplatesRepository,
+    DeviceApproval, DeviceExclusionItem, DeviceRecordRow, DeviceRecordStateRow, NewMatchEvent,
+    NewStudyCheckEvent, PendingModuleItem, RecordTrimItem, RecordTrimRow, VeinTemplateRow,
+    VeinTemplatesRepository,
 };
 use alc_vein::report::Facts;
 use alc_worker_db::PgClient;
@@ -323,6 +324,28 @@ impl VeinTemplatesRepository for WorkerVeinTemplatesRepository {
 
     async fn purge_auth_shots(&self) -> Result<i64, DbError> {
         self.timed(self.inner.purge_auth_shots()).await
+    }
+
+    async fn insert_match_event(
+        &self,
+        tenant_id: Uuid,
+        event: &NewMatchEvent,
+    ) -> Result<(), DbError> {
+        self.timed(self.inner.insert_match_event(tenant_id, event))
+            .await
+    }
+
+    async fn insert_study_check_event(
+        &self,
+        tenant_id: Uuid,
+        event: &NewStudyCheckEvent,
+    ) -> Result<(), DbError> {
+        self.timed(self.inner.insert_study_check_event(tenant_id, event))
+            .await
+    }
+
+    async fn purge_match_events(&self) -> Result<i64, DbError> {
+        self.timed(self.inner.purge_match_events()).await
     }
 
     async fn report_tenants(&self) -> Result<Vec<Uuid>, DbError> {

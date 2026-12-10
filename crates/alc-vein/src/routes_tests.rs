@@ -24,9 +24,9 @@ use crate::auth_shots::{
 use crate::matcher::{self, synth, MAX_TEMPLATES};
 use crate::repo::{
     ApprovalItem, ApproveByEmployee, BiometricConsentItem, CollisionNotice, ConsentExclusionItem,
-    DeviceApproval, DeviceExclusionItem, DeviceRecordRow, DeviceRecordStateRow, PendingModuleItem,
-    RecordTrimItem, RecordTrimRow, VeinTemplateRow, VeinTemplatesRepository, FORMAT_MODULE,
-    HISTORY_PREVIOUS,
+    DeviceApproval, DeviceExclusionItem, DeviceRecordRow, DeviceRecordStateRow, NewMatchEvent,
+    NewStudyCheckEvent, PendingModuleItem, RecordTrimItem, RecordTrimRow, VeinTemplateRow,
+    VeinTemplatesRepository, FORMAT_MODULE, HISTORY_PREVIOUS,
 };
 use crate::VeinState;
 
@@ -74,6 +74,10 @@ struct FakeRepo {
     mailer: Mutex<Option<crate::report::SharedMailer>>,
     /// 端末名の引き手 (無ければ代わりの名)
     labels: Mutex<Option<crate::report::SharedDeviceLabels>>,
+    /// 保存した照合の記録 (端末ごとの `POST /vein/match-events`)
+    match_events: Mutex<Vec<(Uuid, NewMatchEvent)>>,
+    /// 保存した覚えの確かめの記録
+    study_events: Mutex<Vec<(Uuid, NewStudyCheckEvent)>>,
     /// 日報の対象のテナント
     report_tenants: Mutex<Vec<Uuid>>,
     /// 日報の材料 (テナントごと。無ければ空の材料 = 宛先なし)
@@ -673,6 +677,37 @@ impl VeinTemplatesRepository for FakeRepo {
 
     async fn purge_auth_shots(&self) -> Result<i64, DbError> {
         self.check_shots("purge_auth_shots")?;
+        Ok(0)
+    }
+
+    async fn insert_match_event(
+        &self,
+        tenant_id: Uuid,
+        event: &NewMatchEvent,
+    ) -> Result<(), DbError> {
+        self.check_shots("insert_match_event")?;
+        self.match_events
+            .lock()
+            .unwrap()
+            .push((tenant_id, event.clone()));
+        Ok(())
+    }
+
+    async fn insert_study_check_event(
+        &self,
+        tenant_id: Uuid,
+        event: &NewStudyCheckEvent,
+    ) -> Result<(), DbError> {
+        self.check_shots("insert_study_check_event")?;
+        self.study_events
+            .lock()
+            .unwrap()
+            .push((tenant_id, event.clone()));
+        Ok(())
+    }
+
+    async fn purge_match_events(&self) -> Result<i64, DbError> {
+        self.check_shots("purge_match_events")?;
         Ok(0)
     }
 
@@ -6516,4 +6551,356 @@ async fn auth_shot_is_judged_against_the_trimmed_record_of_that_device() {
         .push("record_trims_on_device");
     let (status, _) = post_shot(&repo, shot_body(b, &record_shot(99))).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+// ---- 照合 1 回ごとの記録 (`POST /vein/match-events`) と覚えの確かめの記録 (日報の分析用。Refs ippoan/alc-app#813) ----
+
+/// 端末の token つきで `POST /vein/match-events`。
+async fn post_match_event(
+    repo: &Arc<FakeRepo>,
+    device: Option<&[u8]>,
+    body: Value,
+) -> (StatusCode, Value) {
+    let headers: Vec<(&str, &[u8])> = device.map(|d| ("x-device-id", d)).into_iter().collect();
+    call_full(repo, None, &headers, "POST", "/vein/match-events", body).await
+}
+
+#[tokio::test]
+async fn match_event_is_saved_with_every_field() {
+    let repo = Arc::new(FakeRepo::default());
+    let (expected, slot_owner) = (Uuid::new_v4(), Uuid::new_v4());
+    let body = json!({
+        "mode": "verify",
+        "expected_employee_id": expected,
+        "result": "IDENTIFIED",
+        "slot": 10,
+        "slot_employee_id": slot_owner,
+        "via": "FV",
+        "rule": "A",
+        "score": 66,
+        "threshold": 68,
+        "thresholds": [55, 55, 75],
+        "fv_slot": 10,
+        "fp_slot": 0,
+        "fv_score": 70,
+        "learned_slot": 10,
+        "gray": 61,
+        "ir": 20,
+        "frames": 4,
+        "xg": 1018,
+        "ident_ms": 200,
+        "error": "none",
+        "firmware": "v1.2.3",
+        "captured_at": "2026-11-09T01:02:03Z",
+        "unknown_field": "無視する",
+    });
+    let (status, v) = post_match_event(&repo, Some(b"kiosk-1"), body).await;
+    assert_eq!((status, v), (StatusCode::CREATED, json!({})));
+    let saved = repo.match_events.lock().unwrap().clone();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].0, Uuid::nil());
+    assert_eq!(
+        saved[0].1,
+        NewMatchEvent {
+            device_id: "kiosk-1".into(),
+            firmware: Some("v1.2.3".into()),
+            mode: "verify".into(),
+            expected_employee_id: Some(expected),
+            result: "IDENTIFIED".into(),
+            slot: Some(10),
+            slot_employee_id: Some(slot_owner),
+            via: Some("FV".into()),
+            rule: Some("A".into()),
+            score: Some(66),
+            threshold: Some(68),
+            thresholds: Some(vec![55, 55, 75]),
+            fv_slot: Some(10),
+            fp_slot: Some(0),
+            fv_score: Some(70),
+            learned_slot: Some(10),
+            gray: Some(61),
+            ir: Some(20),
+            frames: Some(4),
+            xg: Some(1018),
+            ident_ms: Some(200),
+            error: Some("none".into()),
+            captured_at: "2026-11-09T01:02:03Z".parse().unwrap(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn match_event_needs_only_the_required_fields() {
+    let repo = Arc::new(FakeRepo::default());
+    for (mode, result) in [("identify", "NOMATCH"), ("verify", "ERROR")] {
+        let body = json!({ "mode": mode, "result": result, "captured_at": "2026-11-09T01:02:03Z" });
+        let (status, v) = post_match_event(&repo, Some(b"kiosk-1"), body).await;
+        assert_eq!((status, v), (StatusCode::CREATED, json!({})));
+    }
+    let saved = repo.match_events.lock().unwrap();
+    assert_eq!(saved.len(), 2);
+    assert_eq!(saved[0].1.thresholds, None);
+    assert_eq!(saved[0].1.slot, None);
+    assert_eq!(saved[1].1.mode, "verify");
+}
+
+#[tokio::test]
+async fn match_event_checks_the_input() {
+    let repo = Arc::new(FakeRepo::default());
+    let ok = || json!({ "mode": "identify", "result": "NOMATCH", "captured_at": "2026-11-09T01:02:03Z" });
+    // 端末の token が無い・形が違う
+    assert_eq!(
+        error_of(post_match_event(&repo, None, ok()).await),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!("device_id_required")
+        )
+    );
+    assert_eq!(
+        error_of(post_match_event(&repo, Some(b"bad id"), ok()).await),
+        (StatusCode::UNPROCESSABLE_ENTITY, json!("invalid_device_id"))
+    );
+    let long = "x".repeat(65);
+    let multibyte_64 = "あ".repeat(64);
+    let bad: Vec<(&str, Value)> = vec![
+        ("mode", json!("other")),
+        ("result", json!("MATCH")),
+        ("via", json!("XX")),
+        ("thresholds", json!([1, 2, 3, 4, 5, 6])),
+        ("thresholds", json!([1, -1])),
+        ("thresholds", json!([100_001])),
+        ("rule", json!(long)),
+        ("error", json!(long)),
+        ("firmware", json!(long)),
+        ("slot", json!(-1)),
+        ("score", json!(100_001)),
+        ("threshold", json!(-5)),
+        ("fv_slot", json!(-1)),
+        ("fp_slot", json!(-1)),
+        ("fv_score", json!(-1)),
+        ("learned_slot", json!(-1)),
+        ("gray", json!(-1)),
+        ("ir", json!(-1)),
+        ("frames", json!(-1)),
+        ("xg", json!(-1)),
+        ("ident_ms", json!(100_001)),
+    ];
+    for (key, value) in bad {
+        let mut body = ok();
+        body[key] = value.clone();
+        assert_eq!(
+            error_of(post_match_event(&repo, Some(b"kiosk-1"), body).await),
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!("invalid_match_event")
+            ),
+            "{key} = {value}"
+        );
+    }
+    assert!(repo.match_events.lock().unwrap().is_empty());
+    // 境目: 0 と 100000・5 個の thresholds・64 文字 (文字数で数える) は通る
+    let mut body = ok();
+    body["slot"] = json!(0);
+    body["xg"] = json!(100_000);
+    body["thresholds"] = json!([1, 2, 3, 4, 5]);
+    body["rule"] = json!(multibyte_64);
+    body["via"] = json!("FP");
+    assert_eq!(
+        post_match_event(&repo, Some(b"kiosk-1"), body).await.0,
+        StatusCode::CREATED
+    );
+    // captured_at が RFC3339 でなければ 422 (本文を読めない)
+    let mut body = ok();
+    body["captured_at"] = json!("yesterday");
+    assert_eq!(
+        post_match_event(&repo, Some(b"kiosk-1"), body).await.0,
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    // DB の失敗は 500
+    repo.fail_shot_methods
+        .lock()
+        .unwrap()
+        .push("insert_match_event");
+    assert_eq!(
+        post_match_event(&repo, Some(b"kiosk-1"), ok()).await.0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+}
+
+#[tokio::test]
+async fn study_check_writes_one_event_per_judgment_and_counts_the_entries() {
+    let repo = Arc::new(FakeRepo::default());
+    let id = approved_module(
+        &repo,
+        "山田",
+        &template_of_seeds(&[8, 8, 8]),
+        Some("kiosk-1"),
+    );
+    add_device_record(
+        &repo,
+        id,
+        "kiosk-9",
+        &template_of_seeds(&[1, 1, 1, 1, 1, 9]),
+        200,
+    );
+    approved_module(
+        &repo,
+        "鈴木",
+        &template_of_seeds(&[8, 8, 7]),
+        Some("kiosk-1"),
+    );
+    // 覚え: 本人 (1)・他の人だけ (7)・本人にも他の人にも合う (8)・ずれた位置の本人 (1)・空
+    let study = crate::refine::synthetic_study(&[1], &[Some(1), Some(7), Some(8), Some(1), None]);
+    // 確かめるだけ (slot 無し)
+    let (status, v) = study_check(&repo, id, Some(b"kiosk-9"), &study).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    // 消す処理 (slot あり)
+    let body = json!({ "study_record": study, "keep": true, "slot": 10 });
+    let (status, kept) = study_check_body(&repo, id, Some(b"kiosk-9"), body).await;
+    assert_eq!(status, StatusCode::OK, "{kept}");
+    // 範囲外の slot は残さない (確かめは止めない)
+    for slot in [9, 101, -1] {
+        let body = json!({ "study_record": study, "slot": slot });
+        assert_eq!(
+            study_check_body(&repo, id, Some(b"kiosk-9"), body).await.0,
+            StatusCode::OK
+        );
+    }
+    let body = json!({ "study_record": study, "slot": 100 });
+    assert_eq!(
+        study_check_body(&repo, id, Some(b"kiosk-9"), body).await.0,
+        StatusCode::OK
+    );
+
+    let events = repo.study_events.lock().unwrap().clone();
+    assert_eq!(events.len(), 6);
+    let learned = v["learned"].as_i64().unwrap() as i32;
+    let first = &events[0].1;
+    assert_eq!(
+        first,
+        &NewStudyCheckEvent {
+            device_id: "kiosk-9".into(),
+            slot: None,
+            employee_id: id,
+            keep: false,
+            learned,
+            // 本人に合格して他の誰とも合わない件 (0 と 3)・持ち主に合格しない件 (7)・他の人とも合う件 (7 と 8)
+            passed: 2,
+            owner_failed: 1,
+            others_matched: 2,
+            kept: None,
+        }
+    );
+    // 消す処理は返した件数を持つ
+    assert_eq!(events[1].1.slot, Some(10));
+    assert!(events[1].1.keep);
+    assert_eq!(
+        events[1].1.kept,
+        Some(kept["kept"].as_i64().unwrap() as i32)
+    );
+    let slots: Vec<Option<i32>> = events.iter().skip(2).map(|e| e.1.slot).collect();
+    assert_eq!(slots, vec![None, None, None, Some(100)]);
+
+    // 記録の書き込みが失敗しても確かめの応答は変わらない
+    repo.fail_shot_methods
+        .lock()
+        .unwrap()
+        .push("insert_study_check_event");
+    let (status, again) = study_check(&repo, id, Some(b"kiosk-9"), &study).await;
+    assert_eq!((status, &again), (StatusCode::OK, &v));
+    assert_eq!(repo.study_events.lock().unwrap().len(), 6);
+}
+
+#[tokio::test]
+async fn purge_match_events_is_part_of_the_repo_contract() {
+    let repo = FakeRepo::default();
+    assert_eq!(repo.purge_match_events().await.unwrap(), 0);
+    repo.fail_shot_methods
+        .lock()
+        .unwrap()
+        .push("purge_match_events");
+    assert!(repo.purge_match_events().await.is_err());
+}
+
+#[tokio::test]
+async fn report_run_looks_up_device_names_for_match_and_study_events_and_writes_the_sections() {
+    let repo = FakeRepo::default();
+    let (matched, studied, quiet) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+    *repo.report_tenants.lock().unwrap() = vec![matched, studied, quiet];
+    let event = crate::report_events::MatchEvent {
+        at: "2026-11-08T22:12:00Z".parse().unwrap(),
+        device_id: "kiosk-1".into(),
+        mode: "identify".into(),
+        expected_id: None,
+        expected_name: None,
+        result: "NOMATCH".into(),
+        slot: None,
+        slot_id: None,
+        slot_name: None,
+        via: None,
+        rule: None,
+        score: None,
+        threshold: None,
+        fv_slot: Some(0),
+        fp_slot: None,
+        fv_score: None,
+        learned_slot: None,
+        gray: Some(58),
+        xg: None,
+        frames: None,
+        ident_ms: None,
+        error: None,
+    };
+    let mut facts = facts_for(&["a@example.com"]);
+    facts.match_events = vec![event];
+    repo.report_facts.lock().unwrap().push((matched, facts));
+    let mut facts = facts_for(&["a@example.com"]);
+    facts.study_events = vec![crate::report_events::StudyEvent {
+        at: "2026-11-08T22:12:00Z".parse().unwrap(),
+        device_id: "kiosk-1".into(),
+        slot: Some(10),
+        employee_id: Uuid::new_v4(),
+        name: Some("山田".into()),
+        keep: true,
+        owner_failed: 1,
+        others_matched: 0,
+        kept: Some(3),
+    }];
+    repo.report_facts.lock().unwrap().push((studied, facts));
+    repo.report_facts
+        .lock()
+        .unwrap()
+        .push((quiet, facts_for(&["a@example.com"])));
+    let labels = Arc::new(FakeLabels {
+        names: Some(vec![("kiosk-1", "事務所")]),
+        ..Default::default()
+    });
+    let shared_labels: SharedDeviceLabels = labels.clone();
+    let mailer = Arc::new(FakeMailer::default());
+    let shared: SharedMailer = mailer.clone();
+    let (_, log) = logger();
+    let summary = report::run(&repo, Some(shared), Some(shared_labels), &log, now())
+        .await
+        .unwrap();
+    assert_eq!(summary.sent, 3);
+    // 照合か覚えの確かめの行があるテナントだけ、1 回ずつ引く
+    assert_eq!(*labels.calls.lock().unwrap(), vec![matched, studied]);
+    let sent = mailer.sent.lock().unwrap();
+    // 警告には数えない
+    assert!(sent[0].body.contains("警告はありません"));
+    assert!(sent[0]
+        .body
+        .contains("・事務所: 照合 1 回 = 成功 0 / 不一致 1 (うち 静脈の層が候補なし (FV=0) 1・"));
+    assert!(sent[0]
+        .body
+        .contains("07:12 事務所 1:N: 不一致 (FV=0 / Gray 58)\n"));
+    assert!(sent[0].body.contains("【この日報の見方】\n・点呼:"));
+    assert!(sent[1].body.contains(
+        "【前日の覚えの確かめ】\n事務所\n・山田さん (10番): 確かめ 1 回 (うち消す処理 1)"
+    ));
+    // 照合が無い日は見方に照合の読み方を載せない
+    assert!(!sent[1].body.contains("【この日報の見方】"));
+    assert!(sent[2]
+        .body
+        .contains("【前日の人ごとの成否】\n前日の照合はありません\n"));
 }

@@ -164,7 +164,7 @@ async fn fetch(req: HttpRequest, env: Env, _ctx: Context) -> Result<Response<Bod
 /// 定時実行 (wrangler.toml の `[triggers]`、本番だけ)。cron の文字列で分ける。DB の経路は fetch と同じ [`db::connect`]
 /// - [`report::DAILY_CRON`] (毎朝 7:00 日本時間): 「指静脈の日報」メールを、宛先のあるテナントへ送る。ログは件数だけ
 /// - それ以外 (毎日 3:00 日本時間): 90 日より古い認証ログの撮影を消す (`vein_auth_shots_purge`。判定は CASCADE で消える)。
-///   ログは消した件数だけ
+///   続けて 90 日より古い照合・覚えの確かめの記録も消す (`vein_match_events_purge`)。ログは消した件数だけ
 #[event(scheduled)]
 async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
     let client = match db::connect(&env).await {
@@ -191,5 +191,9 @@ async fn scheduled(event: ScheduledEvent, env: Env, _ctx: ScheduleContext) {
     // 失敗は repo がログに残す
     if let Ok(purged) = repo.purge_auth_shots().await {
         console_log!("vein: purged {purged} auth shots");
+    }
+    // 照合・覚えの確かめの記録 (90 日)。失敗は repo がログに残す。止めずにログだけ
+    if let Ok(purged) = repo.purge_match_events().await {
+        console_log!("vein: purged {purged} match events");
     }
 }
