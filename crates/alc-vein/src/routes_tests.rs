@@ -22,6 +22,7 @@ use crate::auth_shots::{
     self, AuthShotStatus, Judgment, NewAuthShot, StoredJudgment, StoredShot, REJUDGE_LIMIT,
 };
 use crate::matcher::{self, synth, MAX_TEMPLATES};
+use crate::mismatch_alert::{Decision, Hit, Source};
 use crate::repo::{
     ApprovalItem, ApproveByEmployee, BiometricConsentItem, CollisionNotice, ConsentExclusionItem,
     DeviceApproval, DeviceExclusionItem, DeviceRecordRow, DeviceRecordStateRow, NewMatchEvent,
@@ -691,6 +692,52 @@ impl VeinTemplatesRepository for FakeRepo {
             .unwrap()
             .push((tenant_id, event.clone()));
         Ok(())
+    }
+
+    async fn mismatch_decision(
+        &self,
+        tenant_id: Uuid,
+        source: Source,
+        device_id: &str,
+        anchor: DateTime<Utc>,
+        _now: DateTime<Utc>,
+    ) -> Result<Decision, DbError> {
+        self.check_shots("mismatch_decision")?;
+        // 本物は SQL (tests/sql_db.rs)。fake は保存した記録から同じ窓で数える (fake に 24 時間は過ぎない)
+        let from = anchor - chrono::Duration::minutes(10);
+        let events = self.match_events.lock().unwrap();
+        let mut found: Vec<(DateTime<Utc>, Option<Uuid>)> = match source {
+            Source::MatchEvents => events
+                .iter()
+                .filter(|(t, e)| {
+                    *t == tenant_id && e.device_id == device_id && e.result == "NOMATCH"
+                })
+                .map(|(_, e)| (e.captured_at, e.expected_employee_id))
+                .collect(),
+            Source::AuthShots => self
+                .shots
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(s, _)| s.device_id == device_id && s.module_result == "NOMATCH")
+                .map(|(s, _)| (s.captured_at, Some(s.employee_id)))
+                .collect(),
+        };
+        found.retain(|(at, _)| *at >= from && *at <= anchor);
+        found.sort();
+        let sends_events = events.iter().any(|(_, e)| e.device_id == device_id);
+        let emails = self.recipients.lock().unwrap().clone();
+        if found.len() < 2 || (source == Source::AuthShots && sends_events) || emails.is_empty() {
+            return Ok(Decision::Quiet);
+        }
+        let hits = found
+            .into_iter()
+            .map(|(at, id)| Hit {
+                at,
+                name: id.map(|id| self.name_of(id)).filter(|n| !n.is_empty()),
+            })
+            .collect();
+        Ok(Decision::Send { hits, emails })
     }
 
     async fn insert_study_check_event(
@@ -6963,4 +7010,187 @@ async fn report_run_looks_up_device_names_for_match_and_study_events_and_writes_
     assert!(sent[2]
         .body
         .contains("【前日の人ごとの成否】\n前日の照合はありません\n"));
+}
+
+/// 不一致の照合の記録を送る (1:1 なら `expected` が本人)。`at` は端末で結果を受けた時刻
+async fn post_nomatch_event(
+    repo: &Arc<FakeRepo>,
+    device: &str,
+    at: &str,
+    expected: Option<Uuid>,
+) -> StatusCode {
+    let body = json!({
+        "mode": if expected.is_some() { "verify" } else { "identify" },
+        "expected_employee_id": expected,
+        "result": "NOMATCH",
+        "captured_at": at,
+    });
+    post_match_event(repo, Some(device.as_bytes()), body)
+        .await
+        .0
+}
+
+/// 宛先 1 つと送り手を載せた repo (送った mail は返す mailer から読む)
+fn alert_repo() -> (Arc<FakeRepo>, Arc<FakeMailer>) {
+    let repo = Arc::new(FakeRepo::default());
+    let mailer = Arc::new(FakeMailer::default());
+    let shared: SharedMailer = mailer.clone();
+    *repo.mailer.lock().unwrap() = Some(shared);
+    *repo.recipients.lock().unwrap() = vec!["a@example.com".into()];
+    (repo, mailer)
+}
+
+#[tokio::test]
+async fn mismatch_alert_mails_from_the_second_nomatch_within_ten_minutes_and_every_time_after() {
+    let (repo, mailer) = alert_repo();
+    let yamada = repo.add_employee("山田 太郎");
+    // 1 回目は送らない
+    assert_eq!(
+        post_nomatch_event(&repo, "kiosk-1", "2026-11-09T01:00:00Z", Some(yamada)).await,
+        StatusCode::CREATED
+    );
+    assert!(mailer.sent.lock().unwrap().is_empty());
+    // 別の端末の不一致は数えない。照合できた回・照合が終わらなかった回も数えない
+    post_nomatch_event(&repo, "kiosk-2", "2026-11-09T01:05:00Z", None).await;
+    for result in ["IDENTIFIED", "ERROR"] {
+        let body =
+            json!({ "mode": "identify", "result": result, "captured_at": "2026-11-09T01:06:00Z" });
+        post_match_event(&repo, Some(b"kiosk-1"), body).await;
+    }
+    assert!(mailer.sent.lock().unwrap().is_empty());
+    // 10 分以内の 2 回目 (JST 10:05:00 = UTC 01:05:00) で 1 通。1:N は誰か分からない
+    post_nomatch_event(&repo, "kiosk-1", "2026-11-09T01:05:00Z", None).await;
+    {
+        let sent = mailer.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].to, "a@example.com");
+        assert_eq!(sent[0].subject, "指静脈の不一致が続いています (kiosk-1)");
+        assert_eq!(
+            sent[0].body,
+            "端末 kiosk-1 で、指静脈の不一致が 10 分以内に 2 回ありました。\n\n\
+             ・10:00:00 山田 太郎 さん\n\
+             ・10:05:00 誰か分からない (1:N)\n\n\
+             詳しくは翌朝の日報に載ります。\n"
+        );
+    }
+    // 3 回目以降も毎回送る (窓は 3 回を数える)
+    post_nomatch_event(&repo, "kiosk-1", "2026-11-09T01:08:00Z", Some(yamada)).await;
+    {
+        let sent = mailer.sent.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert!(sent[1].body.contains("10 分以内に 3 回ありました"));
+        assert!(sent[1].body.contains("・10:08:00 山田 太郎 さん\n"));
+    }
+    // 11 分空いた不一致は、窓に前の記録が入らないので送らない (10:08 の 10 分より前 = 10:18:01 より後ろ)
+    post_nomatch_event(&repo, "kiosk-1", "2026-11-09T01:19:00Z", Some(yamada)).await;
+    assert_eq!(mailer.sent.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn mismatch_alert_uses_the_device_name_and_one_line_names() {
+    let (repo, mailer) = alert_repo();
+    let id = repo.add_employee("山田\n太郎");
+    let labels: SharedDeviceLabels = Arc::new(FakeLabels {
+        names: Some(vec![("kiosk-1", "事務所\n一階")]),
+        ..Default::default()
+    });
+    *repo.labels.lock().unwrap() = Some(labels);
+    post_nomatch_event(&repo, "kiosk-1", "2026-11-09T01:00:00Z", Some(id)).await;
+    post_nomatch_event(&repo, "kiosk-1", "2026-11-09T01:01:00Z", Some(id)).await;
+    let sent = mailer.sent.lock().unwrap();
+    assert_eq!(
+        sent[0].subject,
+        "指静脈の不一致が続いています (事務所 一階)"
+    );
+    assert!(sent[0].body.starts_with("端末 事務所 一階 で、"));
+    assert!(sent[0].body.contains("・10:00:00 山田 太郎 さん\n"));
+}
+
+#[tokio::test]
+async fn mismatch_alert_never_fails_the_endpoint() {
+    // 送り手が無い・宛先が無い: 保存して成功 (送らない)
+    let repo = Arc::new(FakeRepo::default());
+    for at in ["2026-11-09T01:00:00Z", "2026-11-09T01:01:00Z"] {
+        assert_eq!(
+            post_nomatch_event(&repo, "kiosk-1", at, None).await,
+            StatusCode::CREATED
+        );
+    }
+    assert_eq!(repo.match_events.lock().unwrap().len(), 2);
+    let (repo, mailer) = alert_repo();
+    repo.recipients.lock().unwrap().clear();
+    for at in ["2026-11-09T01:00:00Z", "2026-11-09T01:01:00Z"] {
+        assert_eq!(
+            post_nomatch_event(&repo, "kiosk-1", at, None).await,
+            StatusCode::CREATED
+        );
+    }
+    assert!(mailer.sent.lock().unwrap().is_empty());
+    // 判定が DB エラー・メールの失敗: 保存して成功
+    let (repo, _) = alert_repo();
+    let failing: SharedMailer = Arc::new(FakeMailer {
+        fail_to: Some("a@example.com"),
+        ..Default::default()
+    });
+    *repo.mailer.lock().unwrap() = Some(failing);
+    for at in ["2026-11-09T01:00:00Z", "2026-11-09T01:01:00Z"] {
+        assert_eq!(
+            post_nomatch_event(&repo, "kiosk-1", at, None).await,
+            StatusCode::CREATED
+        );
+    }
+    repo.fail_shot_methods
+        .lock()
+        .unwrap()
+        .push("mismatch_decision");
+    assert_eq!(
+        post_nomatch_event(&repo, "kiosk-1", "2026-11-09T01:02:00Z", None).await,
+        StatusCode::CREATED
+    );
+    assert_eq!(repo.match_events.lock().unwrap().len(), 3);
+}
+
+/// 認証ログの不一致を送る (本人 = `id`)
+async fn post_nomatch_shot(repo: &Arc<FakeRepo>, id: Uuid, at: &str) -> StatusCode {
+    let mut body = shot_body(id, &chara_shot(7));
+    body["module"] = json!({ "result": "NOMATCH", "hit": "none" });
+    body["captured_at"] = json!(at);
+    post_shot(repo, body).await.0
+}
+
+#[tokio::test]
+async fn mismatch_alert_from_auth_shots_only_for_devices_that_send_no_match_events() {
+    let (repo, mailer) = alert_repo();
+    let id = enrolled_7(&repo);
+    // 照合の記録を送らない端末 (kiosk-1): 認証ログの不一致で数える
+    assert_eq!(
+        post_nomatch_shot(&repo, id, "2026-11-09T01:00:00Z").await,
+        StatusCode::OK
+    );
+    assert!(mailer.sent.lock().unwrap().is_empty());
+    // 照合できた回は数えない
+    let body = shot_body(id, &chara_shot(7));
+    assert_eq!(post_shot(&repo, body).await.0, StatusCode::OK);
+    assert!(mailer.sent.lock().unwrap().is_empty());
+    post_nomatch_shot(&repo, id, "2026-11-09T01:03:00Z").await;
+    {
+        let sent = mailer.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].subject, "指静脈の不一致が続いています (kiosk-1)");
+        assert_eq!(
+            sent[0].body,
+            "端末 kiosk-1 で、指静脈の不一致が 10 分以内に 2 回ありました。\n\n\
+             ・10:00:00 山田 さん\n\
+             ・10:03:00 山田 さん\n\n\
+             詳しくは翌朝の日報に載ります。\n"
+        );
+    }
+    // 11 分空けば送らない
+    post_nomatch_shot(&repo, id, "2026-11-09T01:20:00Z").await;
+    assert_eq!(mailer.sent.lock().unwrap().len(), 1);
+    // 照合の記録を送る端末の認証ログでは送らない (照合の記録の口が送る)
+    let body = json!({ "mode": "identify", "result": "IDENTIFIED", "captured_at": "2026-11-09T01:21:00Z" });
+    post_match_event(&repo, Some(b"kiosk-1"), body).await;
+    post_nomatch_shot(&repo, id, "2026-11-09T01:22:00Z").await;
+    assert_eq!(mailer.sent.lock().unwrap().len(), 1);
 }

@@ -3093,3 +3093,216 @@ async fn match_events_feed_the_report_and_are_purged_after_90_days() {
     assert_eq!(left, (4, 2));
     su.close().await;
 }
+
+/// 日報の宛先 (グループ `REPORT_GROUP` のメンバー 1 人) をテナントに足す
+async fn add_report_recipient(su: &tokio_postgres::Client, tenant_id: Uuid) {
+    let recipient: Uuid = su
+        .query_one(
+            "INSERT INTO alc_api.notify_recipients (tenant_id, name, provider, lineworks_user_id, email) \
+             VALUES ($1, 'r', 'lineworks', 'lw', 'r@example.com') RETURNING id",
+            &[&tenant_id],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    let group: Uuid = su
+        .query_one(
+            "INSERT INTO alc_api.notify_groups (tenant_id, name) VALUES ($1, $2) RETURNING id",
+            &[&tenant_id, &alc_vein::report::REPORT_GROUP],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    su.execute(
+        "INSERT INTO alc_api.notify_recipient_groups (group_id, recipient_id) VALUES ($1, $2)",
+        &[&group, &recipient],
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mismatch_decision_counts_the_same_source_on_the_same_device_within_ten_minutes() {
+    use alc_vein::mismatch_alert::{Decision, Hit, Source};
+    use alc_vein::repo::NewMatchEvent;
+    let db = Embedded::start().await;
+    let mut prep = db.client(APP_ROLE).await;
+    let a = tenant(&mut prep.inner, "Mismatch A").await;
+    let b = tenant(&mut prep.inner, "Mismatch B").await;
+    let yamada = employee(&mut prep.inner, a, "山田").await;
+    prep.close().await;
+    let su = db.superuser().await;
+    // 宛先があるのは A だけ
+    add_report_recipient(&su.inner, a).await;
+    // kiosk-4 は 2 日前に照合の記録を送ったきり (接続は 1 本だけなので、repo を開く前に入れる)
+    su.inner
+        .execute(
+            "INSERT INTO alc_api.vein_match_events (tenant_id, device_id, mode, result, captured_at, created_at) \
+             VALUES ($1, 'kiosk-4', 'identify', 'NOMATCH', now(), now() - interval '2 days')",
+            &[&a],
+        )
+        .await
+        .unwrap();
+    su.close().await;
+
+    let t0: chrono::DateTime<chrono::Utc> = "2026-11-09T01:00:00Z".parse().unwrap();
+    let min = chrono::Duration::minutes;
+    let event = |device: &str, at, expected| NewMatchEvent {
+        device_id: device.into(),
+        firmware: None,
+        mode: if expected { "verify" } else { "identify" }.into(),
+        expected_employee_id: expected.then_some(yamada),
+        result: "NOMATCH".into(),
+        slot: None,
+        slot_employee_id: None,
+        via: None,
+        rule: None,
+        score: None,
+        threshold: None,
+        thresholds: None,
+        fv_slot: None,
+        fp_slot: None,
+        fv_score: None,
+        learned_slot: None,
+        gray: None,
+        ir: None,
+        frames: None,
+        xg: None,
+        ident_ms: None,
+        error: None,
+        captured_at: at,
+    };
+    let repo = db.repo(APP_ROLE).await;
+    let r = &repo.inner;
+    let now = chrono::Utc::now();
+    let decide = |tenant, source, device: &'static str, anchor| {
+        let r = &r;
+        async move {
+            r.mismatch_decision(tenant, source, device, anchor, now)
+                .await
+                .unwrap()
+        }
+    };
+    let quiet = Decision::Quiet;
+
+    // 照合の記録: 1 回目は送らない
+    r.insert_match_event(a, &event("kiosk-1", t0, true))
+        .await
+        .unwrap();
+    assert_eq!(decide(a, Source::MatchEvents, "kiosk-1", t0).await, quiet);
+    // 別の端末・別のテナントの不一致は数えない
+    r.insert_match_event(a, &event("kiosk-2", t0 + min(5), false))
+        .await
+        .unwrap();
+    r.insert_match_event(b, &event("kiosk-1", t0 + min(5), false))
+        .await
+        .unwrap();
+    assert_eq!(
+        decide(a, Source::MatchEvents, "kiosk-1", t0 + min(5)).await,
+        quiet
+    );
+    // 10 分以内の 2 回目 (1:N) で送る。古い順、本人が分かる回は氏名・分からない回は None
+    r.insert_match_event(a, &event("kiosk-1", t0 + min(5), false))
+        .await
+        .unwrap();
+    let sent = Decision::Send {
+        hits: vec![
+            Hit {
+                at: t0,
+                name: Some("山田".into()),
+            },
+            Hit {
+                at: t0 + min(5),
+                name: None,
+            },
+        ],
+        emails: vec!["r@example.com".into()],
+    };
+    assert_eq!(
+        decide(a, Source::MatchEvents, "kiosk-1", t0 + min(5)).await,
+        sent
+    );
+    // 起点より後の不一致は数えない (起点 = t0 なら窓に 1 件)
+    assert_eq!(decide(a, Source::MatchEvents, "kiosk-1", t0).await, quiet);
+    // ちょうど 10 分は窓の中、10 分を超えた古い記録は入らない
+    assert!(matches!(
+        decide(a, Source::MatchEvents, "kiosk-1", t0 + min(10)).await,
+        Decision::Send { hits, .. } if hits.len() == 2
+    ));
+    assert_eq!(
+        decide(a, Source::MatchEvents, "kiosk-1", t0 + min(11)).await,
+        quiet
+    );
+    // 11 分空いた不一致は、前の記録が窓に入らず送らない
+    r.insert_match_event(a, &event("kiosk-1", t0 + min(16), false))
+        .await
+        .unwrap();
+    assert_eq!(
+        decide(a, Source::MatchEvents, "kiosk-1", t0 + min(16)).await,
+        quiet
+    );
+    // 宛先が無いテナントは送らない
+    r.insert_match_event(b, &event("kiosk-1", t0 + min(6), false))
+        .await
+        .unwrap();
+    assert_eq!(
+        decide(b, Source::MatchEvents, "kiosk-1", t0 + min(6)).await,
+        quiet
+    );
+
+    // 認証ログ: 照合の記録を送らない端末 (kiosk-3) は認証ログの不一致で数える。照合の記録は数えない
+    let shot = |device: &str, at| NewAuthShot {
+        module_result: "NOMATCH".into(),
+        module_slot: None,
+        module_hit: "none".into(),
+        captured_at: at,
+        ..auth_shot(yamada, device)
+    };
+    r.insert_auth_shot(a, &shot("kiosk-3", t0), &[])
+        .await
+        .unwrap();
+    assert_eq!(decide(a, Source::AuthShots, "kiosk-3", t0).await, quiet);
+    r.insert_auth_shot(a, &shot("kiosk-3", t0 + min(3)), &[])
+        .await
+        .unwrap();
+    assert_eq!(
+        decide(a, Source::AuthShots, "kiosk-3", t0 + min(3)).await,
+        Decision::Send {
+            hits: vec![
+                Hit {
+                    at: t0,
+                    name: Some("山田".into())
+                },
+                Hit {
+                    at: t0 + min(3),
+                    name: Some("山田".into())
+                },
+            ],
+            emails: vec!["r@example.com".into()]
+        }
+    );
+    // 照合の記録の不一致は認証ログの数に入らない (kiosk-1 は認証ログが 0 件)
+    assert_eq!(
+        decide(a, Source::AuthShots, "kiosk-1", t0 + min(5)).await,
+        quiet
+    );
+    // 直近 24 時間に照合の記録が 1 件でも届いた端末の認証ログでは送らない
+    r.insert_match_event(a, &event("kiosk-3", t0 + min(4), true))
+        .await
+        .unwrap();
+    assert_eq!(
+        decide(a, Source::AuthShots, "kiosk-3", t0 + min(3)).await,
+        quiet
+    );
+    // 24 時間より前に届いた照合の記録だけなら、古い版の画面として認証ログで数える
+    r.insert_auth_shot(a, &shot("kiosk-4", t0), &[])
+        .await
+        .unwrap();
+    r.insert_auth_shot(a, &shot("kiosk-4", t0 + min(1)), &[])
+        .await
+        .unwrap();
+    assert!(matches!(
+        decide(a, Source::AuthShots, "kiosk-4", t0 + min(1)).await,
+        Decision::Send { .. }
+    ));
+}
