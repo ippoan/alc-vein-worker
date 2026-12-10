@@ -6096,6 +6096,46 @@ async fn candidates_score_each_entry_against_the_others_and_the_partner() {
 }
 
 #[tokio::test]
+async fn candidates_without_partner_score_only_against_own_entries() {
+    let repo = Arc::new(FakeRepo::default());
+    let (b_record, _) = mixed_b_and_a();
+    let b = approved_module(&repo, "鈴木", &b_record, Some("kiosk-1"));
+    // 相手の材料 (重複の通知で撮った 1 本) があっても、partner_id を省くと探さない
+    let a = repo.add_employee("山田");
+    *repo.mailer.lock().unwrap() = Some(Arc::new(FakeMailer::default()));
+    *repo.recipients.lock().unwrap() = vec!["a@example.com".into()];
+    let mut body = collision(a, b);
+    body["enrolling_capture"] = json!(template_of_seeds(&[7]));
+    assert_eq!(
+        post_collision(&repo, Some(b"kiosk-1"), body).await.0,
+        StatusCode::OK
+    );
+
+    let (status, v) = candidates(&repo, &format!("employee_id={b}&device_id=kiosk-1")).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["partner_source"], Value::Null, "{v}");
+    let entries = v["templates"].as_array().unwrap();
+    assert_eq!(entries.len(), 3, "{v}");
+    for (i, e) in entries.iter().enumerate() {
+        assert_eq!(
+            (&e["index"], &e["partner"], &e["suggested"]),
+            (&json!(i), &Value::Null, &json!(false))
+        );
+    }
+    // 他の本との点数は partner_id 指定のときと同じ (紛れた 7 の本だけ合格しない)
+    let self_pass: Vec<&Value> = entries.iter().map(|e| &e["self"]["pass"]).collect();
+    assert_eq!(self_pass, vec![&json!(true), &json!(true), &json!(false)]);
+
+    // 相手が自分自身の 400 は partner_id を指定したときだけ
+    let (status, v) = candidates(
+        &repo,
+        &format!("employee_id={b}&device_id=kiosk-1&partner_id={b}"),
+    )
+    .await;
+    assert_eq!(error_of((status, v)).0, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn candidates_follow_the_way_the_device_is_served() {
     let repo = Arc::new(FakeRepo::default());
     let base = template_of_seeds(&[99, 99, 99]);
