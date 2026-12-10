@@ -33,3 +33,7 @@ path = "crates/alc-vein/src/auth_shots.rs"
 # 毎朝の「指静脈の日報」メール (前日の登録の見比べ・照合の食い違い・宛先・文面・送信のループ・テスト送信の口。Refs ippoan/alc-app-s3#352)
 [[files]]
 path = "crates/alc-vein/src/report.rs"
+
+# 日報の「前日の照合」「前日の覚えの確かめ」の節 (端末が送る照合 1 回ごとの記録の集計と文面。Refs ippoan/alc-app#813)
+[[files]]
+path = "crates/alc-vein/src/report_events.rs"

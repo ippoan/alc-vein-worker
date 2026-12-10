@@ -14,6 +14,7 @@
 //! - [`auth_shots`]: 認証ログ (撮影と判定) の口
 //! - 覚えから選ぶ入れ替え ([`refine`]): モジュールの覚えから本人の件を選び、端末に配る記録の弱い本と入れ替える
 //! - 日報メール ([`report`]): 毎朝の「指静脈の日報」(定時実行とテスト送信の口)
+//! - 日報の照合・覚えの確かめの節 ([`report_events`]): 端末が送る照合 1 回ごとの記録 (`POST /vein/match-events`) の集計と文面
 
 pub mod auth_shots;
 pub mod matcher;
@@ -21,6 +22,7 @@ pub mod pg;
 pub mod refine;
 pub mod repo;
 pub mod report;
+pub mod report_events;
 pub mod routes;
 
 use std::sync::Arc;

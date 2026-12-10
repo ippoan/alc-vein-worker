@@ -67,8 +67,9 @@ use vein_match_search::MAXREG;
 use crate::matcher::{self, CharaError, MAX_TEMPLATES};
 use crate::repo::{
     ApproveByEmployee, BiometricConsentItem, CollisionNotice, DeviceApproval, DeviceRecordRow,
-    ModuleRecordItem, RecordTrimRow, VeinTemplateItem, VeinTemplateRow, FORMAT_CHARA,
-    FORMAT_MODULE, HISTORY_ACCEPTED, HISTORY_STUDY, KEPT_HISTORY_LIMIT,
+    ModuleRecordItem, NewMatchEvent, NewStudyCheckEvent, RecordTrimRow, VeinTemplateItem,
+    VeinTemplateRow, FORMAT_CHARA, FORMAT_MODULE, HISTORY_ACCEPTED, HISTORY_STUDY,
+    KEPT_HISTORY_LIMIT,
 };
 use crate::VeinState;
 
@@ -126,6 +127,7 @@ pub fn tenant_router() -> Router<VeinState> {
             put(upsert_template).delete(delete_template),
         )
         .route("/vein/identify", post(identify))
+        .route("/vein/match-events", post(post_match_event))
         .route("/vein/devices/approval-check", get(approval_check))
         .route("/vein/enroll-collisions", post(notify_enroll_collision))
         .route("/vein/consents", get(list_biometric_consents))
@@ -313,6 +315,9 @@ struct StudyCheckBody {
     keep: bool,
     /// `keep` のとき、端末が今どちらの組み方で取っているか (`own` なら [`pick_for_device`]、無ければ [`compose_for_device`])
     pick: Option<String>,
+    /// 確かめた枠 (10〜100。日報の覚えの確かめに載せる。古い画面は送らない)
+    #[serde(default)]
+    slot: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -1413,6 +1418,7 @@ async fn study_check(
         "learned": judged.learned,
         "entries": entries,
     });
+    let mut kept_count = None;
     if body.keep {
         let pick_own = parse_pick(body.pick.as_deref())?;
         // 端末に配っている記録 (GET /vein/module-templates と同じ組み方。本を抜いた記録が効いていればそれ)
@@ -1454,8 +1460,172 @@ async fn study_check(
         }
         out["kept_study"] = json!(kept.study);
         out["kept"] = json!(kept.kept);
+        kept_count = Some(kept.kept);
+    }
+    // 判定できたら 1 行残す (日報の覚えの確かめ)。書けなくても照合の後の手入れは止めない (ログは 1 行だけ)
+    let event = study_check_event(&judged, &body, requester, employee_id, kept_count);
+    if state
+        .templates
+        .insert_study_check_event(tenant_id, &event)
+        .await
+        .is_err()
+    {
+        tracing::error!("vein study-check event not saved");
     }
     Ok(Json(out))
+}
+
+/// `POST /vein/match-events` の本文。未知の項目は無視する
+#[derive(Deserialize)]
+struct MatchEventBody {
+    mode: String,
+    expected_employee_id: Option<Uuid>,
+    result: String,
+    slot: Option<i64>,
+    slot_employee_id: Option<Uuid>,
+    via: Option<String>,
+    rule: Option<String>,
+    score: Option<i64>,
+    threshold: Option<i64>,
+    thresholds: Option<Vec<i64>>,
+    fv_slot: Option<i64>,
+    fp_slot: Option<i64>,
+    fv_score: Option<i64>,
+    learned_slot: Option<i64>,
+    gray: Option<i64>,
+    ir: Option<i64>,
+    frames: Option<i64>,
+    xg: Option<i64>,
+    ident_ms: Option<i64>,
+    error: Option<String>,
+    firmware: Option<String>,
+    captured_at: DateTime<Utc>,
+}
+
+/// 照合の記録の整数の上限 (0〜この値)
+const MATCH_EVENT_INT_MAX: i64 = 100_000;
+/// `thresholds` の個数の上限
+const MATCH_EVENT_THRESHOLDS_MAX: usize = 5;
+/// `rule`・`error`・`firmware` の文字数の上限
+const MATCH_EVENT_TEXT_MAX: usize = 64;
+
+fn match_event_invalid() -> ApiError {
+    unprocessable(
+        "invalid_match_event",
+        "mode / result / via / 整数 (0〜100000) / thresholds (5 個まで) / rule・error・firmware (64 文字まで) が正しくありません",
+    )
+}
+
+/// 0〜[`MATCH_EVENT_INT_MAX`] の整数だけ受ける (範囲外は 422)
+fn match_event_int(v: Option<i64>) -> Result<Option<i32>, ApiError> {
+    match v {
+        None => Ok(None),
+        Some(n) if (0..=MATCH_EVENT_INT_MAX).contains(&n) => Ok(Some(n as i32)),
+        Some(_) => Err(match_event_invalid()),
+    }
+}
+
+/// 64 文字までの文字列だけ受ける (超えたら 422)
+fn match_event_text(v: Option<String>) -> Result<Option<String>, ApiError> {
+    match v {
+        Some(s) if s.chars().count() > MATCH_EVENT_TEXT_MAX => Err(match_event_invalid()),
+        other => Ok(other),
+    }
+}
+
+/// 端末が結果を受けるたびに送る照合 1 回の記録 (日報の分析用)。`X-Device-Id` 必須 (422 `device_id_required`)。
+/// mode は `verify` / `identify`、result は `IDENTIFIED` / `NOMATCH` / `ERROR`、via は `FV` / `FP` だけ。整数は 0〜100000、
+/// thresholds は 5 個まで、rule・error・firmware は 64 文字まで (超えたら 422 `invalid_match_event`)。乗務員の存在は確かめない。
+/// 1 行足して 201 `{}`
+async fn post_match_event(
+    State(state): State<VeinState>,
+    Extension(TenantId(tenant_id)): Extension<TenantId>,
+    headers: HeaderMap,
+    Json(body): Json<MatchEventBody>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let Some(device_id) = registered_device_id(&headers)? else {
+        return Err(unprocessable(
+            "device_id_required",
+            "X-Device-Id (端末の token) が要ります",
+        ));
+    };
+    let words_ok = matches!(body.mode.as_str(), "verify" | "identify")
+        && matches!(body.result.as_str(), "IDENTIFIED" | "NOMATCH" | "ERROR")
+        && body.via.as_deref().is_none_or(|v| matches!(v, "FV" | "FP"))
+        && body
+            .thresholds
+            .as_ref()
+            .is_none_or(|t| t.len() <= MATCH_EVENT_THRESHOLDS_MAX);
+    if !words_ok {
+        return Err(match_event_invalid());
+    }
+    let thresholds = body
+        .thresholds
+        .map(|t| {
+            t.into_iter()
+                .map(|n| match_event_int(Some(n)).map(|n| n.unwrap_or_default()))
+                .collect::<Result<Vec<i32>, ApiError>>()
+        })
+        .transpose()?;
+    let event = NewMatchEvent {
+        device_id,
+        firmware: match_event_text(body.firmware)?,
+        mode: body.mode,
+        expected_employee_id: body.expected_employee_id,
+        result: body.result,
+        slot: match_event_int(body.slot)?,
+        slot_employee_id: body.slot_employee_id,
+        via: body.via,
+        rule: match_event_text(body.rule)?,
+        score: match_event_int(body.score)?,
+        threshold: match_event_int(body.threshold)?,
+        thresholds,
+        fv_slot: match_event_int(body.fv_slot)?,
+        fp_slot: match_event_int(body.fp_slot)?,
+        fv_score: match_event_int(body.fv_score)?,
+        learned_slot: match_event_int(body.learned_slot)?,
+        gray: match_event_int(body.gray)?,
+        ir: match_event_int(body.ir)?,
+        frames: match_event_int(body.frames)?,
+        xg: match_event_int(body.xg)?,
+        ident_ms: match_event_int(body.ident_ms)?,
+        error: match_event_text(body.error)?,
+        captured_at: body.captured_at,
+    };
+    state
+        .templates
+        .insert_match_event(tenant_id, &event)
+        .await
+        .map_err(|e| internal_error("vein insert_match_event", e))?;
+    Ok((StatusCode::CREATED, Json(json!({}))))
+}
+
+/// study-check の判定 1 回の記録。learned = 件数、passed = 持ち主に合格して他の誰とも合わない件、owner_failed = 持ち主に
+/// 合格しない件、others_matched = 他の人とも合う件、kept = 返した件数 (返さなければ `None`)。`slot` は 10〜100 だけ残す
+fn study_check_event(
+    judged: &crate::refine::StudyJudge,
+    body: &StudyCheckBody,
+    device_id: String,
+    employee_id: Uuid,
+    kept: Option<usize>,
+) -> NewStudyCheckEvent {
+    let count = |f: &dyn Fn(&crate::refine::EntryJudge) -> bool| {
+        judged.entries.iter().filter(|(j, _)| f(j)).count() as i32
+    };
+    NewStudyCheckEvent {
+        device_id,
+        slot: body
+            .slot
+            .filter(|s| (10..=100).contains(s))
+            .map(|s| s as i32),
+        employee_id,
+        keep: body.keep,
+        learned: judged.learned as i32,
+        passed: count(&|j| j.owner_pass && j.others.is_empty()),
+        owner_failed: count(&|j| !j.owner_pass),
+        others_matched: count(&|j| !j.others.is_empty()),
+        kept: kept.map(|k| k as i32),
+    }
 }
 
 /// 撮った記録 `fresh` の先頭 1 件 + 配っている記録 `served` の先頭 [`MAXREG`] - 1 件 (base64)。読めなければ `None`

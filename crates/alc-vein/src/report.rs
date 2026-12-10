@@ -5,7 +5,7 @@
 //! **警告が無い日も送る** (「警告はありません」)。指の管理は各テナントの責任なので、宛先はテナントのグループだけ。
 //! グループが無い・メンバーが 0 のテナントは何もしない。画面に出したり未承認にしたりはしない (メールだけ)。
 //!
-//! 中身は 2 つ:
+//! 中身は 3 つ (1・2 が警告で、3 は数えない):
 //!
 //! 1. **前日の登録の見比べ** — 前日に登録・更新された module の記録 (初回の記録 `vein_templates` と端末ごとの記録
 //!    `vein_device_records`。`updated_at` で判断。承認待ちも含む) ごとに、同じテナントの**他の人の承認済みの記録**と
@@ -14,6 +14,9 @@
 //!    別の枠を当てた回 (`module_fv_slot` と `module_fp_slot` が両方 0 でなく違う)。認証ログは一部のテナントにしか無い。
 //!    枠の持ち主は PC が対応表で引いて送った乗務員 (`module_fv_employee_id`・`module_fp_employee_id`) の名前で書き、
 //!    持ち主を送らない古い端末の回だけ枠の番号で書く。
+//!
+//! 3. **前日の照合と覚えの確かめ** — 端末が送る照合 1 回ごとの記録 (`vein_match_events`) と study-check の記録
+//!    (`vein_study_check_events`) の集計と流れ ([`crate::report_events`]。警告には数えない。Refs ippoan/alc-app#813)。
 //!
 //! 定時実行 (wrangler.toml の `[triggers]`。本番だけ [`DAILY_CRON`]) が [`run`] を呼ぶ。テスト送信
 //! (`POST /vein/daily-report-test`。admin だけ) は [`test_send`]: 同じ宛先へ前日の実際の日報を件名に「[テスト] 」を付けて送る。
@@ -47,6 +50,7 @@ use uuid::Uuid;
 
 use crate::auth_shots::{near_others, STRICT_COARSE_MAX, STRICT_S2_MIN};
 use crate::repo::VeinTemplatesRepository;
+use crate::report_events::{MatchEvent, StudyEvent};
 use crate::VeinState;
 
 /// 宛先のグループの名前 (テナントごとに notify の画面 (nuxt-notify) で作る。`notify_groups` は (tenant_id, name) が UNIQUE。
@@ -225,6 +229,10 @@ pub struct Facts {
     /// 前日の認証ログの件数 (0 = 認証ログが無い)
     pub shots: i64,
     pub mismatches: Vec<Mismatch>,
+    /// 前日の照合 1 回ごとの記録 (端末が送ったもの。[`crate::report_events`])
+    pub match_events: Vec<MatchEvent>,
+    /// 前日の覚えの確かめ
+    pub study_events: Vec<StudyEvent>,
 }
 
 impl TxOutput for Facts {}
@@ -279,7 +287,7 @@ fn today(now: DateTime<Utc>) -> NaiveDate {
     now.with_timezone(&jst()).date_naive()
 }
 
-fn jst() -> FixedOffset {
+pub(crate) fn jst() -> FixedOffset {
     FixedOffset::east_opt(9 * 3600).expect("+09:00")
 }
 
@@ -289,7 +297,7 @@ pub fn from_millis(ms: f64) -> Option<DateTime<Utc>> {
 }
 
 /// 名前や値に改行が入っても本文の行が崩れないようにする
-fn single_line(s: &str) -> String {
+pub(crate) fn single_line(s: &str) -> String {
     s.replace(['\r', '\n'], " ")
 }
 
@@ -468,18 +476,35 @@ pub fn compose(
         }
     }
 
-    if analysis.compared > 0 {
-        body.push_str(&how_to_read());
+    body.push_str(&crate::report_events::sections(facts, labels));
+
+    if analysis.compared > 0 || !facts.match_events.is_empty() {
+        body.push_str(&how_to_read(
+            analysis.compared > 0,
+            !facts.match_events.is_empty(),
+        ));
     }
     body.push_str(&ai_references());
     (subject, body)
 }
 
-/// 「この日報の見方」節 (登録の見比べが 1 件以上ある日だけ載せる)
-fn how_to_read() -> String {
+/// 「この日報の見方」節 (登録の見比べか照合が 1 件以上ある日だけ載せる。`compared` = 見比べた記録がある、
+/// `matched` = 前日の照合がある)
+fn how_to_read(compared: bool, matched: bool) -> String {
+    let mut s = String::from("\n【この日報の見方】\n");
+    if compared {
+        s.push_str(&compare_notes());
+    }
+    if matched {
+        s.push_str(crate::report_events::how_to_read());
+    }
+    s
+}
+
+/// 「この日報の見方」の、登録の見比べの読み方
+fn compare_notes() -> String {
     format!(
-        "\n【この日報の見方】\n\
-         ・記録 1 つは、同じ指を撮った最大 6 枚です。「6 枚中 N 枚」は、そのうち相手の登録に合格した枚数です。\n\
+        "・記録 1 つは、同じ指を撮った最大 6 枚です。「6 枚中 N 枚」は、そのうち相手の登録に合格した枚数です。\n\
          ・点数 s0/s1/s2 は、合格した枚のうち相手に一番近い 1 枚の値です。\n\
          ・照合モジュールが「同じ指」とみなす規則 (t1 = {t1}, t2 = {t2}):\n\
          \u{20}\u{20}A: s0 と s1 が {t1} 以上、かつ s2 が {t2} 以上の組が 3 回\n\
@@ -584,7 +609,8 @@ pub fn device_name(device_id: &str, labels: Option<&HashMap<String, String>>) ->
     }
 }
 
-/// 日報の端末名を引く。見比べた記録 (先頭の [`COMPARE_MAX`] 件) に端末の id のあるものが 1 件以上あるときだけ、1 回だけ引く
+/// 日報の端末名を引く。見比べた記録 (先頭の [`COMPARE_MAX`] 件) に端末の id のあるものが 1 件以上あるとき、または
+/// 前日の照合・覚えの確かめの行があるときだけ、1 回だけ引く
 pub async fn report_labels(
     labels: Option<&SharedDeviceLabels>,
     tenant_id: Uuid,
@@ -594,7 +620,9 @@ pub async fn report_labels(
         .enrolled
         .iter()
         .take(COMPARE_MAX)
-        .any(|e| e.device_id.is_some());
+        .any(|e| e.device_id.is_some())
+        || !facts.match_events.is_empty()
+        || !facts.study_events.is_empty();
     if !needed {
         return None;
     }
@@ -944,7 +972,11 @@ mod tests {
         let expected = format!(
             "指静脈の日報 (11/9)\n警告はありません\n\n\
              【前日の登録の見比べ】\n前日に登録・更新された記録はありません\n\n\
-             【前日の照合で 2 つの見方が割れた回】\n対象の記録なし (前日の認証ログがありません)\n{}",
+             【前日の照合で 2 つの見方が割れた回】\n対象の記録なし (前日の認証ログがありません)\n\n\
+             【前日の照合 (端末ごと)】\n前日の照合はありません\n\n\
+             【前日の照合の流れ (点呼ごと)】\n前日の照合はありません\n\n\
+             【前日の人ごとの成否】\n前日の照合はありません\n\n\
+             【前日の覚えの確かめ】\n前日の照合はありません\n{}",
             ai_references()
         );
         assert_eq!(body, expected);

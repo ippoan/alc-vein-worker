@@ -28,10 +28,11 @@ use crate::auth_shots::{
 use crate::repo::{
     sql, ApprovalItem, ApproveByEmployee, BiometricConsentItem, CollisionNotice,
     ConsentExclusionItem, DeviceApproval, DeviceExclusionItem, DeviceRecordRow,
-    DeviceRecordStateRow, PendingModuleItem, RecordTrimItem, RecordTrimRow, VeinTemplateRow,
-    VeinTemplatesRepository, FORMAT_MODULE, HISTORY_PREVIOUS,
+    DeviceRecordStateRow, NewMatchEvent, NewStudyCheckEvent, PendingModuleItem, RecordTrimItem,
+    RecordTrimRow, VeinTemplateRow, VeinTemplatesRepository, FORMAT_MODULE, HISTORY_PREVIOUS,
 };
 use crate::report::{self, Enrolled, Facts, Mismatch, Other, Owner, REPORT_GROUP};
+use crate::report_events::{self, MatchEvent, StudyEvent};
 
 impl TxOutput for VeinTemplateRow {}
 impl TxOutput for ApprovalItem {}
@@ -670,6 +671,76 @@ pub async fn purge_auth_shots(tx: &TenantTx<'_>) -> Result<i64, tokio_postgres::
     Ok(row.get(0))
 }
 
+/// [`sql::INSERT_MATCH_EVENT`]。
+pub async fn insert_match_event(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    e: &NewMatchEvent,
+) -> Result<(), tokio_postgres::Error> {
+    tx.execute_typed(
+        sql::INSERT_MATCH_EVENT,
+        &[
+            (&tenant_id, Type::UUID),
+            (&e.device_id, Type::TEXT),
+            (&e.firmware, Type::TEXT),
+            (&e.mode, Type::TEXT),
+            (&e.expected_employee_id, Type::UUID),
+            (&e.result, Type::TEXT),
+            (&e.slot, Type::INT4),
+            (&e.slot_employee_id, Type::UUID),
+            (&e.via, Type::TEXT),
+            (&e.rule, Type::TEXT),
+            (&e.score, Type::INT4),
+            (&e.threshold, Type::INT4),
+            (&e.thresholds, Type::INT4_ARRAY),
+            (&e.fv_slot, Type::INT4),
+            (&e.fp_slot, Type::INT4),
+            (&e.fv_score, Type::INT4),
+            (&e.learned_slot, Type::INT4),
+            (&e.gray, Type::INT4),
+            (&e.ir, Type::INT4),
+            (&e.frames, Type::INT4),
+            (&e.xg, Type::INT4),
+            (&e.ident_ms, Type::INT4),
+            (&e.error, Type::TEXT),
+            (&e.captured_at, Type::TIMESTAMPTZ),
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+/// [`sql::INSERT_STUDY_CHECK_EVENT`]。
+pub async fn insert_study_check_event(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    e: &NewStudyCheckEvent,
+) -> Result<(), tokio_postgres::Error> {
+    tx.execute_typed(
+        sql::INSERT_STUDY_CHECK_EVENT,
+        &[
+            (&tenant_id, Type::UUID),
+            (&e.device_id, Type::TEXT),
+            (&e.slot, Type::INT4),
+            (&e.employee_id, Type::UUID),
+            (&e.keep, Type::BOOL),
+            (&e.learned, Type::INT4),
+            (&e.passed, Type::INT4),
+            (&e.owner_failed, Type::INT4),
+            (&e.others_matched, Type::INT4),
+            (&e.kept, Type::INT4),
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+/// [`sql::PURGE_MATCH_EVENTS`]。消した行数 (2 表の合計)。
+pub async fn purge_match_events(tx: &TenantTx<'_>) -> Result<i64, tokio_postgres::Error> {
+    let row = tx.query_typed_one(sql::PURGE_MATCH_EVENTS, &[]).await?;
+    Ok(row.get(0))
+}
+
 /// [`report::sql::TENANTS`]。
 pub async fn report_tenants(tx: &TenantTx<'_>) -> Result<Vec<Uuid>, tokio_postgres::Error> {
     let rows = tx.query_typed(report::sql::TENANTS, &[]).await?;
@@ -1166,12 +1237,59 @@ pub async fn report_facts(
             fp_owner: Owner::of(r.get(8), r.get(11), r.get(12)),
         })
         .collect();
+    let match_events = tx
+        .query_typed(report_events::sql::MATCH_EVENTS, &window)
+        .await?
+        .iter()
+        .map(|r| MatchEvent {
+            at: r.get(0),
+            device_id: r.get(1),
+            mode: r.get(2),
+            expected_id: r.get(3),
+            expected_name: r.get(4),
+            result: r.get(5),
+            slot: r.get(6),
+            slot_id: r.get(7),
+            slot_name: r.get(8),
+            via: r.get(9),
+            rule: r.get(10),
+            score: r.get(11),
+            threshold: r.get(12),
+            fv_slot: r.get(13),
+            fp_slot: r.get(14),
+            fv_score: r.get(15),
+            learned_slot: r.get(16),
+            gray: r.get(17),
+            xg: r.get(18),
+            frames: r.get(19),
+            ident_ms: r.get(20),
+            error: r.get(21),
+        })
+        .collect();
+    let study_events = tx
+        .query_typed(report_events::sql::STUDY_EVENTS, &window)
+        .await?
+        .iter()
+        .map(|r| StudyEvent {
+            at: r.get(0),
+            device_id: r.get(1),
+            slot: r.get(2),
+            employee_id: r.get(3),
+            name: r.get(4),
+            keep: r.get(5),
+            owner_failed: r.get(6),
+            others_matched: r.get(7),
+            kept: r.get(8),
+        })
+        .collect();
     Ok(Facts {
         emails,
         enrolled,
         others,
         shots,
         mismatches,
+        match_events,
+        study_events,
     })
 }
 
@@ -1569,6 +1687,47 @@ impl VeinTemplatesRepository for PgVeinTemplates {
         client
             .tenant_tx(Uuid::nil(), |tx| {
                 Box::pin(async move { purge_auth_shots(tx).await })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn insert_match_event(
+        &self,
+        tenant_id: Uuid,
+        event: &NewMatchEvent,
+    ) -> Result<(), DbError> {
+        let event = event.clone();
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move { insert_match_event(tx, tenant_id, &event).await })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn insert_study_check_event(
+        &self,
+        tenant_id: Uuid,
+        event: &NewStudyCheckEvent,
+    ) -> Result<(), DbError> {
+        let event = event.clone();
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move { insert_study_check_event(tx, tenant_id, &event).await })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    /// テナントをまたぐ定時の掃除。テナントは nil で、消すのは SECURITY DEFINER の関数
+    async fn purge_match_events(&self) -> Result<i64, DbError> {
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(Uuid::nil(), |tx| {
+                Box::pin(async move { purge_match_events(tx).await })
             })
             .await
             .map_err(db_err)

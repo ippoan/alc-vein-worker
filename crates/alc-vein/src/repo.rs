@@ -13,6 +13,54 @@ use alc_core_wasm::DbError;
 use crate::auth_shots::{AuthShotStatus, Judgment, NewAuthShot, StoredShot};
 use crate::report::Facts;
 
+/// 端末が送る照合 1 回 (`POST /vein/match-events`。表は alc-migrations 239 の `vein_match_events`)。
+/// 生体データは持たない (モジュールが出した番号・点数・撮影の明るさの値だけ)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewMatchEvent {
+    pub device_id: String,
+    pub firmware: Option<String>,
+    /// `verify` (1:1) / `identify` (1:N)
+    pub mode: String,
+    pub expected_employee_id: Option<Uuid>,
+    /// `IDENTIFIED` / `NOMATCH` / `ERROR`
+    pub result: String,
+    pub slot: Option<i32>,
+    pub slot_employee_id: Option<Uuid>,
+    /// `FV` / `FP`
+    pub via: Option<String>,
+    pub rule: Option<String>,
+    pub score: Option<i32>,
+    pub threshold: Option<i32>,
+    pub thresholds: Option<Vec<i32>>,
+    /// 0 = 静脈の層が候補を出さなかった
+    pub fv_slot: Option<i32>,
+    pub fp_slot: Option<i32>,
+    pub fv_score: Option<i32>,
+    pub learned_slot: Option<i32>,
+    pub gray: Option<i32>,
+    pub ir: Option<i32>,
+    pub frames: Option<i32>,
+    pub xg: Option<i32>,
+    pub ident_ms: Option<i32>,
+    pub error: Option<String>,
+    pub captured_at: DateTime<Utc>,
+}
+
+/// 覚えの確かめ 1 回 (表は alc-migrations 239 の `vein_study_check_events`。各件の中身は持たない)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewStudyCheckEvent {
+    pub device_id: String,
+    pub slot: Option<i32>,
+    pub employee_id: Uuid,
+    pub keep: bool,
+    pub learned: i32,
+    pub passed: i32,
+    pub owner_failed: i32,
+    pub others_matched: i32,
+    /// `keep` のとき返した件数
+    pub kept: Option<i32>,
+}
+
 /// 照合に使う 1 行 (乗務員名つき。削除済みの乗務員は含めない)。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VeinTemplateRow {
@@ -471,6 +519,28 @@ pub mod sql {
     /// 90 日より古い撮影を消す (テナントをまたぐ。SECURITY DEFINER の関数。判定は CASCADE で消える)。消した行数を返す。
     pub const PURGE_AUTH_SHOTS: &str = "SELECT alc_api.vein_auth_shots_purge()";
 
+    /// 照合 1 回を 1 行足す (端末の `POST /vein/match-events`。乗務員は確かめない。表は alc-migrations 239)。
+    /// $1 tenant_id / $2 device_id / $3 firmware / $4 mode / $5 expected_employee_id / $6 result / $7 slot /
+    /// $8 slot_employee_id / $9 via / $10 rule / $11 score / $12 threshold / $13 thresholds / $14 fv_slot /
+    /// $15 fp_slot / $16 fv_score / $17 learned_slot / $18 gray / $19 ir / $20 frames / $21 xg / $22 ident_ms /
+    /// $23 error / $24 captured_at。
+    pub const INSERT_MATCH_EVENT: &str = r#"INSERT INTO alc_api.vein_match_events
+        (tenant_id, device_id, firmware, mode, expected_employee_id, result, slot, slot_employee_id, via, rule,
+         score, threshold, thresholds, fv_slot, fp_slot, fv_score, learned_slot, gray, ir, frames, xg, ident_ms,
+         error, captured_at)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22,
+            $23, $24)"#;
+
+    /// 覚えの確かめ 1 回を 1 行足す (study-check が判定したたびに)。
+    /// $1 tenant_id / $2 device_id / $3 slot / $4 employee_id / $5 keep / $6 learned / $7 passed / $8 owner_failed /
+    /// $9 others_matched / $10 kept。
+    pub const INSERT_STUDY_CHECK_EVENT: &str = r#"INSERT INTO alc_api.vein_study_check_events
+        (tenant_id, device_id, slot, employee_id, keep, learned, passed, owner_failed, others_matched, kept)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)"#;
+
+    /// 90 日より古い照合・覚えの確かめの行を消す (テナントをまたぐ。SECURITY DEFINER の関数)。消した行数 (2 表の合計) を返す。
+    pub const PURGE_MATCH_EVENTS: &str = "SELECT alc_api.vein_match_events_purge()";
+
     /// 乗務員のテンプレートを消す。$1 tenant_id / $2 employee_id。
     pub const DELETE: &str = "DELETE FROM vein_templates WHERE tenant_id = $1 AND employee_id = $2";
 
@@ -774,6 +844,23 @@ pub trait VeinTemplatesRepository: Send + Sync {
 
     /// 90 日より古い撮影を、テナントをまたいで消す (定時実行)。消した行数を返す。
     async fn purge_auth_shots(&self) -> Result<i64, DbError>;
+
+    /// 端末が送った照合 1 回を 1 行足す。乗務員の存在は確かめない (外部キー無し)。
+    async fn insert_match_event(
+        &self,
+        tenant_id: Uuid,
+        event: &NewMatchEvent,
+    ) -> Result<(), DbError>;
+
+    /// 覚えの確かめ 1 回を 1 行足す。
+    async fn insert_study_check_event(
+        &self,
+        tenant_id: Uuid,
+        event: &NewStudyCheckEvent,
+    ) -> Result<(), DbError>;
+
+    /// 90 日より古い照合・覚えの確かめの行を、テナントをまたいで消す (定時実行)。消した行数を返す。
+    async fn purge_match_events(&self) -> Result<i64, DbError>;
 
     /// 日報の対象のテナントの一覧 (`tenants`。RLS が無い)。
     async fn report_tenants(&self) -> Result<Vec<Uuid>, DbError>;

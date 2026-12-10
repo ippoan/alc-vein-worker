@@ -2851,3 +2851,245 @@ async fn enrolling_captures_and_record_trims() {
     assert!(repo.inner.list_record_trims(t).await.unwrap().is_empty());
     repo.close().await;
 }
+
+/// 照合 1 回ごとの記録と覚えの確かめの記録 (alc-migrations 239、Refs ippoan/alc-app#813): 口で足した行が日報の材料に
+/// 乗務員の名前つき (削除済みでも) で出て、窓の外・ほかのテナントの行は出ず、90 日より古い行だけが定時の掃除で消える。
+#[tokio::test(flavor = "multi_thread")]
+async fn match_events_feed_the_report_and_are_purged_after_90_days() {
+    use alc_vein::repo::{NewMatchEvent, NewStudyCheckEvent};
+    use alc_vein::report;
+    let db = Embedded::start().await;
+    let mut prep = db.client(APP_ROLE).await;
+    let a = tenant(&mut prep.inner, "Events A").await;
+    let b = tenant(&mut prep.inner, "Events B").await;
+    let yamada = employee(&mut prep.inner, a, "山田").await;
+    let gone = employee(&mut prep.inner, a, "退職").await;
+    soft_delete_employee(&mut prep.inner, a, gone).await;
+    prep.close().await;
+    // 日報の宛先 (グループのメンバーが 1 人)
+    let su = db.superuser().await;
+    for tenant_id in [a, b] {
+        let recipient: Uuid = su
+            .inner
+            .query_one(
+                "INSERT INTO alc_api.notify_recipients (tenant_id, name, provider, lineworks_user_id, email) \
+                 VALUES ($1, 'r', 'lineworks', 'lw', 'r@example.com') RETURNING id",
+                &[&tenant_id],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        let group: Uuid = su
+            .inner
+            .query_one(
+                "INSERT INTO alc_api.notify_groups (tenant_id, name) VALUES ($1, $2) RETURNING id",
+                &[&tenant_id, &report::REPORT_GROUP],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        su.inner
+            .execute(
+                "INSERT INTO alc_api.notify_recipient_groups (group_id, recipient_id) VALUES ($1, $2)",
+                &[&group, &recipient],
+            )
+            .await
+            .unwrap();
+    }
+    su.close().await;
+
+    let event = |at: &str, mode: &str, result: &str| NewMatchEvent {
+        device_id: "kiosk-1".into(),
+        firmware: Some("v1".into()),
+        mode: mode.into(),
+        expected_employee_id: (mode == "verify").then_some(yamada),
+        result: result.into(),
+        slot: (result == "IDENTIFIED").then_some(10),
+        slot_employee_id: (result == "IDENTIFIED").then_some(yamada),
+        via: Some("FV".into()),
+        rule: Some("A".into()),
+        score: Some(66),
+        threshold: Some(68),
+        thresholds: Some(vec![55, 55, 75]),
+        fv_slot: Some(if result == "NOMATCH" { 0 } else { 10 }),
+        fp_slot: Some(0),
+        fv_score: None,
+        learned_slot: Some(10),
+        gray: Some(58),
+        ir: Some(20),
+        frames: Some(4),
+        xg: Some(876),
+        ident_ms: Some(1800),
+        error: None,
+        captured_at: at.parse().unwrap(),
+    };
+    let study = |employee_id: Uuid| NewStudyCheckEvent {
+        device_id: "kiosk-1".into(),
+        slot: Some(10),
+        employee_id,
+        keep: true,
+        learned: 5,
+        passed: 2,
+        owner_failed: 1,
+        others_matched: 2,
+        kept: Some(3),
+    };
+    let repo = db.repo(APP_ROLE).await;
+    let r = &repo.inner;
+    // 窓は 2026-11-08 15:00Z〜11-09 15:00Z。窓の中 2 件 (1:1 の成功・1:N の不一致)・窓の外 1 件・別のテナント 1 件
+    r.insert_match_event(a, &event("2026-11-09T01:00:00Z", "verify", "IDENTIFIED"))
+        .await
+        .unwrap();
+    r.insert_match_event(a, &event("2026-11-09T02:00:00Z", "identify", "NOMATCH"))
+        .await
+        .unwrap();
+    r.insert_match_event(a, &event("2026-11-08T14:00:00Z", "identify", "NOMATCH"))
+        .await
+        .unwrap();
+    r.insert_match_event(b, &event("2026-11-09T01:00:00Z", "identify", "NOMATCH"))
+        .await
+        .unwrap();
+    // 乗務員は確かめない (外部キー無し): 削除済みも、名簿に無い id も入る
+    r.insert_match_event(
+        a,
+        &NewMatchEvent {
+            slot_employee_id: Some(gone),
+            expected_employee_id: Some(Uuid::new_v4()),
+            ..event("2026-11-09T03:00:00Z", "verify", "IDENTIFIED")
+        },
+    )
+    .await
+    .unwrap();
+    r.insert_study_check_event(a, &study(yamada)).await.unwrap();
+    r.insert_study_check_event(a, &study(gone)).await.unwrap();
+    r.insert_study_check_event(b, &study(yamada)).await.unwrap();
+
+    // 日報の窓 (日本時間の 11/9) で引く。照合は captured_at で選ぶ。覚えの確かめは created_at (今) なので窓の外
+    let (from, to, _) = report::yesterday("2026-11-09T22:00:00Z".parse().unwrap());
+    let facts = r.report_facts(a, from, to).await.unwrap();
+    assert_eq!(facts.study_events.len(), 0);
+    let names: Vec<(Option<&str>, Option<&str>)> = facts
+        .match_events
+        .iter()
+        .map(|e| (e.expected_name.as_deref(), e.slot_name.as_deref()))
+        .collect();
+    // 1:1 の成功 (本人は山田)・1:N の不一致・削除済みの退職さんの枠 (名前は引く)・名簿に無い本人 (名前 NULL)
+    assert_eq!(
+        names,
+        vec![
+            (Some("山田"), Some("山田")),
+            (None, None),
+            (None, Some("退職")),
+        ]
+    );
+    let first = &facts.match_events[0];
+    assert_eq!(
+        (
+            first.device_id.as_str(),
+            first.mode.as_str(),
+            first.result.as_str()
+        ),
+        ("kiosk-1", "verify", "IDENTIFIED")
+    );
+    assert_eq!(
+        (
+            first.slot,
+            first.via.as_deref(),
+            first.rule.as_deref(),
+            first.score,
+            first.threshold
+        ),
+        (Some(10), Some("FV"), Some("A"), Some(66), Some(68))
+    );
+    assert_eq!(
+        (
+            first.gray,
+            first.xg,
+            first.frames,
+            first.ident_ms,
+            first.learned_slot
+        ),
+        (Some(58), Some(876), Some(4), Some(1800), Some(10))
+    );
+    assert_eq!(facts.match_events[1].fv_slot, Some(0));
+    repo.close().await;
+
+    // 覚えの確かめの行は created_at が今なので、今を含む窓で引く (テナントごと・名前つき)
+    let repo = db.repo(APP_ROLE).await;
+    let r = &repo.inner;
+    let now = chrono::Utc::now();
+    let facts = r
+        .report_facts(
+            a,
+            now - chrono::Duration::hours(1),
+            now + chrono::Duration::hours(1),
+        )
+        .await
+        .unwrap();
+    let studied: Vec<(Option<&str>, Option<i32>, bool, i32, i32, Option<i32>)> = facts
+        .study_events
+        .iter()
+        .map(|e| {
+            (
+                e.name.as_deref(),
+                e.slot,
+                e.keep,
+                e.owner_failed,
+                e.others_matched,
+                e.kept,
+            )
+        })
+        .collect();
+    assert_eq!(
+        studied,
+        vec![
+            (Some("山田"), Some(10), true, 1, 2, Some(3)),
+            (Some("退職"), Some(10), true, 1, 2, Some(3)),
+        ]
+    );
+    // 掃除: 何も古くなければ 0。a の 1 件と b の study を 91 日前にすると、その 2 件だけが消える
+    assert_eq!(r.purge_match_events().await.unwrap(), 0);
+    repo.close().await;
+    let su = db.superuser().await;
+    let n = su
+        .inner
+        .execute(
+            "UPDATE alc_api.vein_match_events SET created_at = now() - interval '91 days' \
+             WHERE tenant_id = $1 AND captured_at = '2026-11-08T14:00:00Z'",
+            &[&a],
+        )
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+    let n = su
+        .inner
+        .execute(
+            "UPDATE alc_api.vein_study_check_events SET created_at = now() - interval '91 days' WHERE tenant_id = $1",
+            &[&b],
+        )
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+    su.close().await;
+    let repo = db.repo(APP_ROLE).await;
+    let r = &repo.inner;
+    assert_eq!(r.purge_match_events().await.unwrap(), 2);
+    assert_eq!(r.purge_match_events().await.unwrap(), 0);
+    repo.close().await;
+    let su = db.superuser().await;
+    let left: (i64, i64) = {
+        let m = su
+            .inner
+            .query_one("SELECT count(*) FROM alc_api.vein_match_events", &[])
+            .await
+            .unwrap();
+        let s = su
+            .inner
+            .query_one("SELECT count(*) FROM alc_api.vein_study_check_events", &[])
+            .await
+            .unwrap();
+        (m.get(0), s.get(0))
+    };
+    assert_eq!(left, (4, 2));
+    su.close().await;
+}
