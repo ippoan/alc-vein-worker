@@ -103,6 +103,31 @@ pub struct VeinTemplateItem {
 pub struct ApprovalItem {
     pub employee_id: Uuid,
     pub updated_at: DateTime<Utc>,
+    /// 基の記録から本を抜いているときだけ (alc-migrations 240。抜いていなければ応答に出さない)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub base_trim: Option<BaseTrimInfo>,
+}
+
+/// 基の記録 (`vein_templates`) から本を抜いた跡 (alc-migrations 240。Refs ippoan/alc-app#745)。記録そのものは持たない。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BaseTrimInfo {
+    /// 抜いた本の位置 (0 始まり、元の記録の中での順。昇順)
+    pub removed_indexes: Vec<i32>,
+    pub trimmed_at: DateTime<Utc>,
+    /// 抜いた管理者のログインの user_id (社員 ID ではない)
+    pub trimmed_by_user_id: Option<Uuid>,
+}
+
+/// 承認済みの module の基の記録 1 行と、本を抜いた跡 ([`sql::BASE_RECORD`])。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BaseRecord {
+    /// 今の基の記録 (本を抜いていれば、抜いた後の記録)
+    pub template: String,
+    /// 版 (本を抜くときの競合の検出に使う)
+    pub updated_at: DateTime<Utc>,
+    /// 本を抜く前の記録 (抜いていなければ `None`)
+    pub original_record: Option<String>,
+    pub trim: Option<BaseTrimInfo>,
 }
 
 /// `GET /vein/module-templates/pending` の 1 件 (記録の中身は返さない)。`updated_at` は承認の版
@@ -321,13 +346,15 @@ pub mod sql {
     /// 登録は常に承認待ち (`approved_at` / `approved_by` / `approved_by_employee_id` = NULL)。上書きも承認待ちに戻す (migration 181 / 185)。
     /// 登録した端末も上書きする (登録し直しで $5 が NULL なら NULL に戻る。migration 183)。
     /// 形式も上書きする (module の行を chara で登録し直したら chara に戻る。逆も同じ。migration 182)。
+    /// 基の記録から本を抜いた跡と、退避した元の記録も消す (新しい記録が基になる。migration 240)。
     pub const UPSERT: &str = r#"INSERT INTO vein_templates (tenant_id, employee_id, template, template_format, registered_device_id, approved_at, approved_by)
     SELECT e.tenant_id, e.id, $3, $4, $5, NULL::timestamptz, NULL::uuid FROM employees e
     WHERE e.tenant_id = $1 AND e.id = $2 AND e.deleted_at IS NULL
     ON CONFLICT (tenant_id, employee_id)
     DO UPDATE SET template = EXCLUDED.template, template_format = EXCLUDED.template_format,
         registered_device_id = EXCLUDED.registered_device_id, updated_at = NOW(), approved_at = NULL, approved_by = NULL,
-        approved_by_employee_id = NULL
+        approved_by_employee_id = NULL,
+        original_record = NULL, base_trimmed_indexes = NULL, base_trimmed_at = NULL, base_trimmed_by_user_id = NULL
     RETURNING updated_at"#;
 
     /// 登録の履歴を 1 行足す ([`UPSERT`] が行を返したときだけ、同じ transaction で)。拠点カメラの録画から
@@ -347,12 +374,43 @@ pub mod sql {
     ORDER BY v.created_at, v.id"#;
 
     /// 承認待ち ($2 = false) か承認済み ($2 = true) の一覧 (削除済みの乗務員を除く、古い順)。テンプレートは返さない。
-    /// $1 tenant_id / $2 承認済みか → employee_id, updated_at。
-    pub const LIST_BY_APPROVAL: &str = r#"SELECT v.employee_id, v.updated_at
+    /// $1 tenant_id / $2 承認済みか → employee_id, updated_at, base_trimmed_indexes, base_trimmed_at, base_trimmed_by_user_id。
+    pub const LIST_BY_APPROVAL: &str = r#"SELECT v.employee_id, v.updated_at,
+        v.base_trimmed_indexes, v.base_trimmed_at, v.base_trimmed_by_user_id
     FROM vein_templates v
     JOIN employees e ON e.id = v.employee_id AND e.tenant_id = v.tenant_id
     WHERE v.tenant_id = $1 AND e.deleted_at IS NULL AND (v.approved_at IS NOT NULL) = $2
     ORDER BY v.updated_at, v.id"#;
+
+    /// 承認済みの module の基の記録 1 行 (生きている乗務員。本を抜いていれば、抜いた後の記録と退避した元の記録も)。
+    /// $1 tenant_id / $2 employee_id
+    /// → template, updated_at, original_record, base_trimmed_indexes, base_trimmed_at, base_trimmed_by_user_id。
+    pub const BASE_RECORD: &str = r#"SELECT v.template, v.updated_at, v.original_record,
+        v.base_trimmed_indexes, v.base_trimmed_at, v.base_trimmed_by_user_id
+    FROM vein_templates v
+    JOIN employees e ON e.id = v.employee_id AND e.tenant_id = v.tenant_id
+    WHERE v.tenant_id = $1 AND v.employee_id = $2 AND e.deleted_at IS NULL
+        AND v.approved_at IS NOT NULL AND v.template_format = 'module'"#;
+
+    /// 基の記録を、本を抜いた後の記録に書き換える (alc-migrations 240)。元の記録は `original_record` へ退避する
+    /// (既に抜いていれば最初の元のまま = 二重に抜かない)。`updated_at` を進めるので、端末の同期が書き直す。
+    /// $3 = 読んだときの updated_at のままのときだけ (版の固定。他で登録し直された・抜かれたなら 0 行)。承認は変えない。
+    /// $1 tenant_id / $2 employee_id / $3 updated_at / $4 抜いた後の記録 / $5 抜いた本の位置 (INT[]) /
+    /// $6 抜いた管理者の user_id → updated_at, base_trimmed_at。
+    pub const BASE_TRIM: &str = r#"UPDATE vein_templates
+    SET original_record = COALESCE(original_record, template), template = $4,
+        base_trimmed_indexes = $5, base_trimmed_at = NOW(), base_trimmed_by_user_id = $6, updated_at = NOW()
+    WHERE tenant_id = $1 AND employee_id = $2 AND updated_at = $3
+        AND approved_at IS NOT NULL AND template_format = 'module'
+    RETURNING updated_at, base_trimmed_at"#;
+
+    /// 基の記録を、退避した元の記録に戻す (抜いた跡も消す)。`updated_at` を進める。抜いていなければ 0 行。
+    /// $1 tenant_id / $2 employee_id → updated_at。
+    pub const BASE_TRIM_REVERT: &str = r#"UPDATE vein_templates
+    SET template = original_record, original_record = NULL, base_trimmed_indexes = NULL,
+        base_trimmed_at = NULL, base_trimmed_by_user_id = NULL, updated_at = NOW()
+    WHERE tenant_id = $1 AND employee_id = $2 AND original_record IS NOT NULL
+    RETURNING updated_at"#;
 
     /// 承認する。$4 = 一覧で見た updated_at のままで、承認待ちのときだけ (版の固定)。
     /// $1 tenant_id / $2 employee_id / $3 approved_by (承認した管理者の user_id) / $4 updated_at。0 行 = 409。
@@ -901,6 +959,33 @@ pub trait VeinTemplatesRepository: Send + Sync {
         device_id: &str,
         enrolling_capture: Option<&str>,
     ) -> Result<CollisionNotice, DbError>;
+
+    /// 承認済みの module の基の記録 1 行 (生きている乗務員。無ければ `None`)。
+    async fn base_record(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+    ) -> Result<Option<BaseRecord>, DbError>;
+
+    /// 基の記録を、本を抜いた後の記録 `trimmed_record` に書き換える (元の記録は退避。`updated_at` を進める)。
+    /// `expected_updated_at` は [`Self::base_record`] で読んだ版。`Ok(None)` = 版が違う (登録し直された・他で抜かれた) か、
+    /// 承認済みの module の行が無い。返すのは (新しい updated_at, 抜いた時刻)。
+    async fn base_trim(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+        expected_updated_at: DateTime<Utc>,
+        trimmed_record: &str,
+        removed_indexes: &[i32],
+        trimmed_by_user_id: Uuid,
+    ) -> Result<Option<(DateTime<Utc>, DateTime<Utc>)>, DbError>;
+
+    /// 基の記録を、退避した元の記録に戻す。`Ok(None)` = 抜いていない。返すのは新しい updated_at。
+    async fn base_trim_revert(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+    ) -> Result<Option<DateTime<Utc>>, DbError>;
 
     /// A (`enrolling_employee_id`) が B (`colliding_employee_id`) と重複したときに撮った 1 本入りの記録 (端末 `device_id` の分を先に)。無ければ `None`。
     async fn enrolling_capture(

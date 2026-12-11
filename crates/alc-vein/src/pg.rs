@@ -26,8 +26,8 @@ use crate::auth_shots::{
     AuthShotStatus, Candidate, Judgment, NewAuthShot, StoredJudgment, StoredShot,
 };
 use crate::repo::{
-    sql, ApprovalItem, ApproveByEmployee, BiometricConsentItem, CollisionNotice,
-    ConsentExclusionItem, DeviceApproval, DeviceExclusionItem, DeviceRecordRow,
+    sql, ApprovalItem, ApproveByEmployee, BaseRecord, BaseTrimInfo, BiometricConsentItem,
+    CollisionNotice, ConsentExclusionItem, DeviceApproval, DeviceExclusionItem, DeviceRecordRow,
     DeviceRecordStateRow, NewMatchEvent, NewStudyCheckEvent, PendingModuleItem, RecordTrimItem,
     RecordTrimRow, VeinTemplateRow, VeinTemplatesRepository, FORMAT_MODULE, HISTORY_PREVIOUS,
 };
@@ -36,6 +36,7 @@ use crate::report_events::{self, MatchEvent, ShotLog, StudyEvent};
 
 impl TxOutput for VeinTemplateRow {}
 impl TxOutput for ApprovalItem {}
+impl TxOutput for BaseRecord {}
 impl TxOutput for PendingModuleItem {}
 impl TxOutput for ApproveByEmployee {}
 impl TxOutput for DeviceRecordRow {}
@@ -113,6 +114,81 @@ pub async fn list(
         .collect())
 }
 
+/// 基の記録から本を抜いた跡 (列は `base` から 抜いた本の位置・抜いた時刻・抜いた管理者の順)。抜いていなければ `None`。
+fn base_trim_info(r: &tokio_postgres::Row, base: usize) -> Option<BaseTrimInfo> {
+    let indexes: Option<Vec<i32>> = r.get(base);
+    let at: Option<DateTime<Utc>> = r.get(base + 1);
+    indexes
+        .zip(at)
+        .map(|(removed_indexes, trimmed_at)| BaseTrimInfo {
+            removed_indexes,
+            trimmed_at,
+            trimmed_by_user_id: r.get(base + 2),
+        })
+}
+
+/// [`sql::BASE_RECORD`]。
+pub async fn base_record(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    employee_id: Uuid,
+) -> Result<Option<BaseRecord>, tokio_postgres::Error> {
+    let row = tx
+        .query_typed_opt(
+            sql::BASE_RECORD,
+            &[(&tenant_id, Type::UUID), (&employee_id, Type::UUID)],
+        )
+        .await?;
+    Ok(row.map(|r| BaseRecord {
+        template: r.get(0),
+        updated_at: r.get(1),
+        original_record: r.get(2),
+        trim: base_trim_info(&r, 3),
+    }))
+}
+
+/// [`sql::BASE_TRIM`]。`Ok(None)` = 0 行 (版が違う・承認済みの module の行が無い)。
+pub async fn base_trim(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    employee_id: Uuid,
+    expected_updated_at: DateTime<Utc>,
+    trimmed_record: &str,
+    removed_indexes: &[i32],
+    trimmed_by_user_id: Uuid,
+) -> Result<Option<(DateTime<Utc>, DateTime<Utc>)>, tokio_postgres::Error> {
+    let removed = removed_indexes.to_vec();
+    let row = tx
+        .query_typed_opt(
+            sql::BASE_TRIM,
+            &[
+                (&tenant_id, Type::UUID),
+                (&employee_id, Type::UUID),
+                (&expected_updated_at, Type::TIMESTAMPTZ),
+                (&trimmed_record, Type::TEXT),
+                (&removed, Type::INT4_ARRAY),
+                (&trimmed_by_user_id, Type::UUID),
+            ],
+        )
+        .await?;
+    Ok(row.map(|r| (r.get(0), r.get(1))))
+}
+
+/// [`sql::BASE_TRIM_REVERT`]。`Ok(None)` = 抜いていない。
+pub async fn base_trim_revert(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    employee_id: Uuid,
+) -> Result<Option<DateTime<Utc>>, tokio_postgres::Error> {
+    let row = tx
+        .query_typed_opt(
+            sql::BASE_TRIM_REVERT,
+            &[(&tenant_id, Type::UUID), (&employee_id, Type::UUID)],
+        )
+        .await?;
+    Ok(row.map(|r| r.get(0)))
+}
+
 /// [`sql::LIST_BY_APPROVAL`]。
 pub async fn list_by_approval(
     tx: &TenantTx<'_>,
@@ -130,6 +206,7 @@ pub async fn list_by_approval(
         .map(|r| ApprovalItem {
             employee_id: r.get(0),
             updated_at: r.get(1),
+            base_trim: base_trim_info(&r, 2),
         })
         .collect())
 }
@@ -2050,6 +2127,65 @@ impl VeinTemplatesRepository for PgVeinTemplates {
                     )
                     .await
                 })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn base_record(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+    ) -> Result<Option<BaseRecord>, DbError> {
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move { base_record(tx, tenant_id, employee_id).await })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn base_trim(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+        expected_updated_at: DateTime<Utc>,
+        trimmed_record: &str,
+        removed_indexes: &[i32],
+        trimmed_by_user_id: Uuid,
+    ) -> Result<Option<(DateTime<Utc>, DateTime<Utc>)>, DbError> {
+        let trimmed = trimmed_record.to_owned();
+        let removed = removed_indexes.to_vec();
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move {
+                    base_trim(
+                        tx,
+                        tenant_id,
+                        employee_id,
+                        expected_updated_at,
+                        &trimmed,
+                        &removed,
+                        trimmed_by_user_id,
+                    )
+                    .await
+                })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn base_trim_revert(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+    ) -> Result<Option<DateTime<Utc>>, DbError> {
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move { base_trim_revert(tx, tenant_id, employee_id).await })
             })
             .await
             .map_err(db_err)

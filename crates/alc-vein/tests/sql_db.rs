@@ -2866,6 +2866,160 @@ async fn enrolling_captures_and_record_trims() {
     repo.close().await;
 }
 
+/// 基の記録から本を抜く (alc-migrations 240、Refs ippoan/alc-app#745): 基の記録を抜いた後の記録に書き換えて元を退避し、
+/// 配信 (`GET /vein/module-templates`) は書き換え後を返し、抜き直しは元から組み直し、元に戻すと元の記録と跡の消去、
+/// 登録し直すと跡と退避が消える。他のテナントからは触れず、端末 ID はコロン形で保存される。
+#[tokio::test(flavor = "multi_thread")]
+async fn base_trim_rewrites_the_base_and_keeps_the_original() {
+    let db = Embedded::start().await;
+    let mut prep = db.client(APP_ROLE).await;
+    let a = tenant(&mut prep.inner, "Base Trim A").await;
+    let b = tenant(&mut prep.inner, "Base Trim B").await;
+    let yamada = employee(&mut prep.inner, a, "山田").await;
+    prep.close().await;
+    let repo = db.repo(APP_ROLE).await;
+    let r = &repo.inner;
+    let record_of = |seeds: &[u64]| {
+        let charas: Vec<_> = seeds.iter().map(|s| synth::chara(*s)).collect();
+        matcher::enroll_template(&charas).unwrap()
+    };
+    let original = record_of(&[7, 7, 7, 7, 8, 8]);
+    let uri = format!("/vein/templates/{yamada}/module");
+    let (status, put) = send(r, a, "PUT", &uri, Some(json!({ "record": original }))).await;
+    assert_eq!(status, StatusCode::OK, "{put}");
+    assert_eq!(
+        approve(r, a, yamada, &put["updated_at"]).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let served = || async {
+        let (_, v) = send(r, a, "GET", "/vein/module-templates", None).await;
+        v["templates"][0].clone()
+    };
+    let trim_uri = format!("/vein/templates/{yamada}/base-trim");
+    let admin_post = |uri: String, body: Option<Value>| async move {
+        send_as(r, a, Some("admin"), "POST", &uri, body).await
+    };
+
+    // 抜く: 基の記録が 4 本の記録になり、元は退避され、updated_at が進む
+    let before = served().await;
+    assert_eq!(before["record"], json!(original));
+    let (status, v) =
+        admin_post(trim_uri.clone(), Some(json!({ "removed_indexes": [5, 4] }))).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["removed_indexes"], json!([4, 5]));
+    let after = served().await;
+    assert_ne!(after["record"], before["record"]);
+    assert_eq!(after["record"], json!(record_of(&[7, 7, 7, 7])));
+    assert_ne!(after["updated_at"], before["updated_at"]);
+    assert_eq!(after["updated_at"], v["updated_at"]);
+    // 他のテナントからは触れない
+    let (status, _) = send_as(
+        r,
+        b,
+        Some("admin"),
+        "POST",
+        &trim_uri,
+        Some(json!({ "removed_indexes": [0] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    // 承認済みの一覧と候補に跡が出る (候補は退避した元の 6 本)
+    let list = approved(r, a).await;
+    assert_eq!(list[0]["base_trim"]["removed_indexes"], json!([4, 5]));
+    assert_eq!(
+        list[0]["base_trim"]["trimmed_by_user_id"],
+        json!(admin_id())
+    );
+    let (_, c) = send_as(r, a, Some("admin"), "GET", &trim_uri, None).await;
+    assert_eq!(c["templates"].as_array().unwrap().len(), 6);
+    assert_eq!(c["base_trim"]["removed_indexes"], json!([4, 5]));
+
+    // 抜き直す: 退避した元の 6 本から組み直す (4 本からの位置ではない)
+    let (status, v) = admin_post(trim_uri.clone(), Some(json!({ "removed_indexes": [0] }))).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(served().await["record"], json!(record_of(&[7, 7, 7, 8, 8])));
+    // 6 本から 3 本は上限超え。残りが 4 本未満になる抜き方も止める
+    let (status, v) = admin_post(
+        trim_uri.clone(),
+        Some(json!({ "removed_indexes": [0, 1, 2] })),
+    )
+    .await;
+    assert_eq!(
+        (status, &v["error"]),
+        (StatusCode::UNPROCESSABLE_ENTITY, &json!("too_many_removed"))
+    );
+
+    // 元に戻す: 元の記録・跡の消去・updated_at が進む。もう一度は 404
+    let (status, _) = admin_post(format!("{trim_uri}/revert"), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let reverted = served().await;
+    assert_eq!(reverted["record"], json!(original));
+    assert_ne!(reverted["updated_at"], after["updated_at"]);
+    assert!(approved(r, a).await[0].get("base_trim").is_none());
+    let (status, v) = admin_post(format!("{trim_uri}/revert"), None).await;
+    assert_eq!(
+        (status, &v["error"]),
+        (StatusCode::NOT_FOUND, &json!("base_trim_not_found"))
+    );
+
+    // 抜いた後に登録し直すと、跡と退避が消える (新しい記録が基になる)
+    assert_eq!(
+        admin_post(trim_uri.clone(), Some(json!({ "removed_indexes": [4] })))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let fresh = record_of(&[9, 9, 9, 9, 9, 9]);
+    let (status, put) = send(r, a, "PUT", &uri, Some(json!({ "record": fresh }))).await;
+    assert_eq!(status, StatusCode::OK, "{put}");
+    repo.close().await;
+    let su = db.superuser().await;
+    let row = su
+        .inner
+        .query_one(
+            "SELECT original_record IS NULL, base_trimmed_indexes IS NULL, base_trimmed_at IS NULL, \
+             base_trimmed_by_user_id IS NULL FROM alc_api.vein_templates WHERE employee_id = $1",
+            &[&yamada],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        (
+            row.get::<_, bool>(0),
+            row.get::<_, bool>(1),
+            row.get::<_, bool>(2),
+            row.get::<_, bool>(3)
+        ),
+        (true, true, true, true)
+    );
+    su.close().await;
+
+    // 端末 ID のハイフン形 (alarm-<16 進>) は、コロン形で保存される
+    let repo = db.repo(APP_ROLE).await;
+    let r = &repo.inner;
+    assert_eq!(
+        approve(r, a, yamada, &put["updated_at"]).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let body =
+        json!({ "employee_id": yamada, "device_id": "alarm-0123abcd", "remove_indexes": [0] });
+    let (status, v) = send_as(
+        r,
+        a,
+        Some("admin"),
+        "POST",
+        "/vein/record-trims",
+        Some(body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["device_id"], "alarm:0123abcd");
+    let (_, v) = send_as(r, a, Some("admin"), "GET", "/vein/record-trims", None).await;
+    assert_eq!(v["trims"][0]["device_id"], "alarm:0123abcd");
+    repo.close().await;
+    db.shutdown();
+}
+
 /// 照合 1 回ごとの記録と覚えの確かめの記録 (alc-migrations 239、Refs ippoan/alc-app#813): 口で足した行が日報の材料に
 /// 乗務員の名前つき (削除済みでも) で出て、窓の外・ほかのテナントの行は出ず、90 日より古い行だけが定時の掃除で消える。
 #[tokio::test(flavor = "multi_thread")]

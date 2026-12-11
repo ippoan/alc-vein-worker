@@ -38,6 +38,10 @@
 //!   その端末だけに配る (本ごとの点数・抜く・元に戻す・一覧。管理者だけ。Refs ippoan/alc-app#745)。その端末で B が
 //!   登録し直すと元に戻る
 //!
+//! - `GET /vein/templates/{employee_id}/base-trim` / `POST /vein/templates/{employee_id}/base-trim` `{"removed_indexes"}` /
+//!   `POST /vein/templates/{employee_id}/base-trim/revert` → 基の記録から本を抜く (最大 2 本・残り 4 本以上)・元に戻す
+//!   (管理者だけ。基の記録を書き換え、元の記録は退避する。配信は基を読むので全端末に効く。Refs ippoan/alc-app#745)
+//!
 //! モジュールの記録 (`template_format = 'module'`) はサーバーで作り直さず・照合もしない: 検査は base64 と長さだけで、
 //! 中身は解釈しない (生体データなのでログにも出さない)。`chara` の行 (identify・`GET /vein/templates`) とは
 //! 形式の列で分け、identify の候補・学習の書き戻し・旧一覧には載せない。
@@ -66,10 +70,10 @@ use vein_match_search::MAXREG;
 
 use crate::matcher::{self, CharaError, MAX_TEMPLATES};
 use crate::repo::{
-    ApproveByEmployee, BiometricConsentItem, CollisionNotice, DeviceApproval, DeviceRecordRow,
-    ModuleRecordItem, NewMatchEvent, NewStudyCheckEvent, RecordTrimRow, VeinTemplateItem,
-    VeinTemplateRow, FORMAT_CHARA, FORMAT_MODULE, HISTORY_ACCEPTED, HISTORY_STUDY,
-    KEPT_HISTORY_LIMIT,
+    ApproveByEmployee, BaseRecord, BaseTrimInfo, BiometricConsentItem, CollisionNotice,
+    DeviceApproval, DeviceRecordRow, ModuleRecordItem, NewMatchEvent, NewStudyCheckEvent,
+    RecordTrimRow, VeinTemplateItem, VeinTemplateRow, FORMAT_CHARA, FORMAT_MODULE,
+    HISTORY_ACCEPTED, HISTORY_STUDY, KEPT_HISTORY_LIMIT,
 };
 use crate::VeinState;
 
@@ -151,6 +155,14 @@ pub fn tenant_router() -> Router<VeinState> {
         )
         .route("/vein/record-trims/candidates", get(record_trim_candidates))
         .route("/vein/record-trims/{id}/revert", post(revert_record_trim))
+        .route(
+            "/vein/templates/{employee_id}/base-trim",
+            get(base_trim_candidates).post(create_base_trim),
+        )
+        .route(
+            "/vein/templates/{employee_id}/base-trim/revert",
+            post(revert_base_trim),
+        )
         .merge(crate::auth_shots::router())
         .merge(crate::report::router())
 }
@@ -423,13 +435,26 @@ fn valid_device_id(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'_' | b'-'))
 }
 
-/// `X-Device-Id` を読む。無ければ `None`。1〜64 文字の `[A-Za-z0-9:_-]` 以外は 422 `invalid_device_id`。
+/// 受け取った端末の id を保存する形にそろえる: 警告デバイスの `alarm-<16 進>` (ハイフン) は `alarm:<16 進>` (コロン、端末の
+/// `X-Device-Id` の形) にする。それ以外はそのまま。**新しく受け取る値だけに使う**: 保存済みの行は書き換えず、照合も保存済みの
+/// 値との完全一致のまま (ハイフンの形で保存済みの行が、正規化で急に効いて意図しない本が抜かれるのを避ける)。
+pub(crate) fn normalize_device_id(s: &str) -> String {
+    match s.strip_prefix("alarm-") {
+        Some(hex) if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            format!("alarm:{hex}")
+        }
+        _ => s.to_owned(),
+    }
+}
+
+/// `X-Device-Id` を読む ([`normalize_device_id`] の形にそろえる)。無ければ `None`。1〜64 文字の `[A-Za-z0-9:_-]` 以外は
+/// 422 `invalid_device_id`。
 pub(crate) fn registered_device_id(headers: &HeaderMap) -> Result<Option<String>, ApiError> {
     let Some(value) = headers.get(DEVICE_ID_HEADER) else {
         return Ok(None);
     };
     let valid = value.to_str().ok().filter(|s| valid_device_id(s));
-    valid.map(|s| Some(s.to_owned())).ok_or_else(|| {
+    valid.map(|s| Some(normalize_device_id(s))).ok_or_else(|| {
         unprocessable(
             "invalid_device_id",
             "X-Device-Id は 1〜64 文字の英数字と : _ - だけで送ってください",
@@ -1930,13 +1955,13 @@ async fn create_device_exclusion(
     Json(body): Json<ExclusionBody>,
 ) -> Result<Json<Value>, ApiError> {
     let excluded_by = require_admin(user)?;
-    check_device_id(&body.device_id)?;
+    let device_id = check_device_id(&body.device_id)?;
     let (id, excluded_at) = state
         .templates
         .upsert_device_exclusion(
             tenant_id,
             body.employee_id,
-            &body.device_id,
+            &device_id,
             excluded_by,
             body.reason.as_deref(),
         )
@@ -1946,7 +1971,7 @@ async fn create_device_exclusion(
     Ok(Json(json!({
         "id": id,
         "employee_id": body.employee_id,
-        "device_id": body.device_id,
+        "device_id": device_id,
         "excluded_at": excluded_at,
         "excluded_by_user_id": excluded_by,
         "reason": body.reason,
@@ -1989,9 +2014,10 @@ async fn delete_device_exclusion(
 }
 
 /// 管理者が body・query で送る端末の id の検査 (`X-Device-Id` と同じ形。違えば 422 `invalid_device_id`)。
-fn check_device_id(device_id: &str) -> Result<(), ApiError> {
+/// 通ったら [`normalize_device_id`] の形にそろえて返す (保存・照合に使うのはこの値)。
+fn check_device_id(device_id: &str) -> Result<String, ApiError> {
     if valid_device_id(device_id) {
-        Ok(())
+        Ok(normalize_device_id(device_id))
     } else {
         Err(unprocessable(
             "invalid_device_id",
@@ -2066,7 +2092,7 @@ async fn record_trim_candidates(
 ) -> Result<Json<Value>, ApiError> {
     require_admin(user)?;
     let pick_own = parse_pick(query.pick.as_deref())?;
-    check_device_id(&query.device_id)?;
+    let device_id = check_device_id(&query.device_id)?;
     let (employee_id, partner_id) = (query.employee_id, query.partner_id);
     if partner_id == Some(employee_id) {
         return Err(bad_request(
@@ -2074,7 +2100,6 @@ async fn record_trim_candidates(
             "本を抜く人と重複した相手が同じです",
         ));
     }
-    let device_id = query.device_id;
     let (bases, served) =
         untrimmed_record(&state, tenant_id, employee_id, &device_id, pick_own).await?;
     let active = state
@@ -2084,20 +2109,15 @@ async fn record_trim_candidates(
         .map_err(|e| internal_error("vein record_trim_candidates record_trims_on_device", e))?
         .into_iter()
         .find(|t| t.employee_id == employee_id);
-    let (partner_source, partner) = match partner_id {
-        None => (None, None),
-        Some(partner_id) => match bases.iter().find(|b| b.employee_id == partner_id) {
-            Some(b) => (Some("record"), Some(b.template.clone())),
-            None => {
-                let capture = state
-                    .templates
-                    .enrolling_capture(tenant_id, partner_id, employee_id, &device_id)
-                    .await
-                    .map_err(|e| internal_error("vein enrolling_capture", e))?;
-                (capture.is_some().then_some("capture"), capture)
-            }
-        },
-    };
+    let (partner_source, partner) = partner_material(
+        &state,
+        tenant_id,
+        &bases,
+        partner_id,
+        employee_id,
+        &device_id,
+    )
+    .await?;
     let templates = crate::auth_shots::entry_scores(&served.record, partner.as_deref())
         .ok_or_else(unreadable_record)?;
     let record_kind = match (served.composed, served.source) {
@@ -2116,6 +2136,32 @@ async fn record_trim_candidates(
         "partner_source": partner_source,
         "active_trim": active_trim,
     })))
+}
+
+/// 重複の相手 A (`partner_id`) の材料: A の承認済みの module の記録 (`"record"`)、無ければ重複の通知で撮った A の 1 本
+/// (`"capture"`、端末 `device_id` の行を先に)、どちらも無ければ `(None, None)`。`partner_id` が無ければ探さない。
+async fn partner_material(
+    state: &VeinState,
+    tenant_id: Uuid,
+    bases: &[VeinTemplateRow],
+    partner_id: Option<Uuid>,
+    employee_id: Uuid,
+    device_id: &str,
+) -> Result<(Option<&'static str>, Option<String>), ApiError> {
+    Ok(match partner_id {
+        None => (None, None),
+        Some(partner_id) => match bases.iter().find(|b| b.employee_id == partner_id) {
+            Some(b) => (Some("record"), Some(b.template.clone())),
+            None => {
+                let capture = state
+                    .templates
+                    .enrolling_capture(tenant_id, partner_id, employee_id, device_id)
+                    .await
+                    .map_err(|e| internal_error("vein enrolling_capture", e))?;
+                (capture.is_some().then_some("capture"), capture)
+            }
+        },
+    })
 }
 
 /// `record` から位置 `remove` の本を抜き、残りの本で組み直す (base64 と、抜いた位置の昇順)。位置が無い・記録の本の数を
@@ -2155,6 +2201,162 @@ fn trim_record(record: &str, remove: &[usize]) -> Result<(String, Vec<i32>), Api
     Ok((trimmed, removed.iter().map(|&i| i as i32).collect()))
 }
 
+/// 基の記録から一度に抜ける本の数の上限と、抜いた後に残す本の数の下限 (6 本中 2 本まで抜き、4 本以上残す。
+/// 2026-12-11 オーナー決定)。
+pub const BASE_TRIM_MAX_REMOVED: usize = 2;
+pub const BASE_TRIM_MIN_KEPT: usize = 4;
+
+/// 基の記録を読む (管理者の口の共通): 承認済みの module の行が無ければ 404 `no_approved_module_record`。
+async fn base_record_of(
+    state: &VeinState,
+    tenant_id: Uuid,
+    employee_id: Uuid,
+) -> Result<BaseRecord, ApiError> {
+    state
+        .templates
+        .base_record(tenant_id, employee_id)
+        .await
+        .map_err(|e| internal_error("vein base_record", e))?
+        .ok_or_else(|| not_found("no_approved_module_record"))
+}
+
+/// 抜いた跡の応答の形 (記録そのものは返さない)。
+fn base_trim_json(t: &BaseTrimInfo) -> Value {
+    json!({
+        "removed_indexes": t.removed_indexes,
+        "trimmed_at": t.trimmed_at,
+        "trimmed_by_user_id": t.trimmed_by_user_id,
+    })
+}
+
+#[derive(Deserialize)]
+struct BaseTrimCandidatesQuery {
+    /// 重複した登録しようとした人 (A)。省略すると相手の材料は探さない ([`record_trim_candidates`] と同じ)
+    partner_id: Option<Uuid>,
+}
+
+/// 基の記録の本ごとの点数 (管理者だけ。Refs ippoan/alc-app#745)。基の記録は端末に依らない (端末ごとの `pick`・`device_id` は
+/// 要らない)。本を抜いていれば、退避してある元の記録の本を並べる (位置は元の記録の中での順で、抜いた本は `base_trim` の
+/// `removed_indexes`)。点数の出し方は [`record_trim_candidates`] と同じ。`record_kind` は `"base"`。
+/// 基が無ければ 404 `no_approved_module_record`、本に分けられなければ 422 `unreadable_record`、
+/// A == B は 400 `same_employee` (`partner_id` を指定したときだけ)
+async fn base_trim_candidates(
+    State(state): State<VeinState>,
+    Extension(TenantId(tenant_id)): Extension<TenantId>,
+    user: Option<Extension<AuthUser>>,
+    Path(employee_id): Path<Uuid>,
+    Query(query): Query<BaseTrimCandidatesQuery>,
+) -> Result<Json<Value>, ApiError> {
+    require_admin(user)?;
+    let partner_id = query.partner_id;
+    if partner_id == Some(employee_id) {
+        return Err(bad_request(
+            "same_employee",
+            "本を抜く人と重複した相手が同じです",
+        ));
+    }
+    let base = base_record_of(&state, tenant_id, employee_id).await?;
+    let bases = state
+        .templates
+        .list(tenant_id, FORMAT_MODULE)
+        .await
+        .map_err(|e| internal_error("vein base_trim_candidates list", e))?;
+    let (partner_source, partner) =
+        partner_material(&state, tenant_id, &bases, partner_id, employee_id, "").await?;
+    let source = base.original_record.as_deref().unwrap_or(&base.template);
+    let templates = crate::auth_shots::entry_scores(source, partner.as_deref())
+        .ok_or_else(unreadable_record)?;
+    Ok(Json(json!({
+        "employee_id": employee_id,
+        "record_kind": "base",
+        "templates": templates,
+        "partner_source": partner_source,
+        "base_trim": base.trim.as_ref().map(base_trim_json),
+    })))
+}
+
+#[derive(Deserialize)]
+struct BaseTrimBody {
+    /// 抜く本の位置 (0 始まり。`GET /vein/templates/{employee_id}/base-trim` の `index`。最大 [`BASE_TRIM_MAX_REMOVED`] 本)
+    removed_indexes: Vec<usize>,
+}
+
+/// 基の記録から本を抜く (管理者だけ。Refs ippoan/alc-app#745)。基の記録を、`removed_indexes` の本を抜いて組み直した記録
+/// ([`trim_record`]) に書き換え、元の記録は退避する。既に抜いていれば、退避してある元の記録から組み直す (二重に抜かず、
+/// 抜く本は元の記録の中での位置で選び直す)。基を読むので全端末に効き、端末の同期が書き直すよう `updated_at` を進める。
+/// 抜いた本が [`BASE_TRIM_MAX_REMOVED`] 本を超える・残りが [`BASE_TRIM_MIN_KEPT`] 本に満たなければ 422
+/// (`too_many_removed` / `too_few_remaining`)。基が無ければ 404 `no_approved_module_record`。読んだ後に登録し直された・
+/// 他で抜かれたなら 409 `base_changed`。端末ごとの本を抜いた記録 (`POST /vein/record-trims`) が効いている端末ではそちらが優先。
+/// 200 `{"employee_id", "removed_indexes", "base_trimmed_at", "updated_at"}`
+async fn create_base_trim(
+    State(state): State<VeinState>,
+    Extension(TenantId(tenant_id)): Extension<TenantId>,
+    user: Option<Extension<AuthUser>>,
+    Path(employee_id): Path<Uuid>,
+    Json(body): Json<BaseTrimBody>,
+) -> Result<Json<Value>, ApiError> {
+    let trimmed_by = require_admin(user)?;
+    let base = base_record_of(&state, tenant_id, employee_id).await?;
+    let source = base.original_record.as_deref().unwrap_or(&base.template);
+    let (trimmed, removed) = trim_record(source, &body.removed_indexes)?;
+    if removed.len() > BASE_TRIM_MAX_REMOVED {
+        return Err(unprocessable(
+            "too_many_removed",
+            "一度に抜けるのは 2 本までです",
+        ));
+    }
+    if record_count(&trimmed).is_none_or(|n| n < BASE_TRIM_MIN_KEPT) {
+        return Err(unprocessable(
+            "too_few_remaining",
+            "残りが 4 本以上になるように抜いてください",
+        ));
+    }
+    let (updated_at, trimmed_at) = state
+        .templates
+        .base_trim(
+            tenant_id,
+            employee_id,
+            base.updated_at,
+            &trimmed,
+            &removed,
+            trimmed_by,
+        )
+        .await
+        .map_err(|e| internal_error("vein base_trim", e))?
+        .ok_or_else(|| {
+            (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "base_changed",
+                    "message": "基の記録が変わっています。読み直してください",
+                })),
+            )
+        })?;
+    Ok(Json(json!({
+        "employee_id": employee_id,
+        "removed_indexes": removed,
+        "base_trimmed_at": trimmed_at,
+        "updated_at": updated_at,
+    })))
+}
+
+/// 基の記録を、退避した元の記録に戻す (管理者だけ)。204、抜いていなければ 404 `base_trim_not_found`
+async fn revert_base_trim(
+    State(state): State<VeinState>,
+    Extension(TenantId(tenant_id)): Extension<TenantId>,
+    user: Option<Extension<AuthUser>>,
+    Path(employee_id): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    require_admin(user)?;
+    state
+        .templates
+        .base_trim_revert(tenant_id, employee_id)
+        .await
+        .map_err(|e| internal_error("vein base_trim_revert", e))?
+        .map(|_| StatusCode::NO_CONTENT)
+        .ok_or_else(|| not_found("base_trim_not_found"))
+}
+
 /// 応答に出す「本を抜いた記録」の行 (記録そのものは返さない)。
 fn trim_json(t: &RecordTrimRow) -> Value {
     json!({
@@ -2190,22 +2392,16 @@ async fn create_record_trim(
 ) -> Result<Json<Value>, ApiError> {
     let created_by = require_admin(user)?;
     let pick_own = parse_pick(body.pick.as_deref())?;
-    check_device_id(&body.device_id)?;
-    let (_, served) = untrimmed_record(
-        &state,
-        tenant_id,
-        body.employee_id,
-        &body.device_id,
-        pick_own,
-    )
-    .await?;
+    let device_id = check_device_id(&body.device_id)?;
+    let (_, served) =
+        untrimmed_record(&state, tenant_id, body.employee_id, &device_id, pick_own).await?;
     let (trimmed, removed) = trim_record(&served.record, &body.remove_indexes)?;
     let row = state
         .templates
         .create_record_trim(
             tenant_id,
             body.employee_id,
-            &body.device_id,
+            &device_id,
             &removed,
             &trimmed,
             created_by,

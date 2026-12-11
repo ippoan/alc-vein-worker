@@ -33,10 +33,10 @@ use alc_core_wasm::DbError;
 use alc_vein::auth_shots::{AuthShotStatus, Judgment, NewAuthShot, StoredShot};
 use alc_vein::pg::PgVeinTemplates;
 use alc_vein::repo::{
-    ApprovalItem, ApproveByEmployee, BiometricConsentItem, CollisionNotice, ConsentExclusionItem,
-    DeviceApproval, DeviceExclusionItem, DeviceRecordRow, DeviceRecordStateRow, NewMatchEvent,
-    NewStudyCheckEvent, PendingModuleItem, RecordTrimItem, RecordTrimRow, VeinTemplateRow,
-    VeinTemplatesRepository,
+    ApprovalItem, ApproveByEmployee, BaseRecord, BiometricConsentItem, CollisionNotice,
+    ConsentExclusionItem, DeviceApproval, DeviceExclusionItem, DeviceRecordRow,
+    DeviceRecordStateRow, NewMatchEvent, NewStudyCheckEvent, PendingModuleItem, RecordTrimItem,
+    RecordTrimRow, VeinTemplateRow, VeinTemplatesRepository,
 };
 use alc_vein::report::Facts;
 use alc_worker_db::PgClient;
@@ -530,6 +530,44 @@ impl VeinTemplatesRepository for WorkerVeinTemplatesRepository {
             device_id,
         ))
         .await
+    }
+
+    async fn base_record(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+    ) -> Result<Option<BaseRecord>, DbError> {
+        self.timed(self.inner.base_record(tenant_id, employee_id))
+            .await
+    }
+
+    async fn base_trim(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+        expected_updated_at: DateTime<Utc>,
+        trimmed_record: &str,
+        removed_indexes: &[i32],
+        trimmed_by_user_id: Uuid,
+    ) -> Result<Option<(DateTime<Utc>, DateTime<Utc>)>, DbError> {
+        self.timed(self.inner.base_trim(
+            tenant_id,
+            employee_id,
+            expected_updated_at,
+            trimmed_record,
+            removed_indexes,
+            trimmed_by_user_id,
+        ))
+        .await
+    }
+
+    async fn base_trim_revert(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+    ) -> Result<Option<DateTime<Utc>>, DbError> {
+        self.timed(self.inner.base_trim_revert(tenant_id, employee_id))
+            .await
     }
 
     async fn create_record_trim(
