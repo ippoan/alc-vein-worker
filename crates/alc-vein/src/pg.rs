@@ -28,8 +28,9 @@ use crate::auth_shots::{
 use crate::repo::{
     sql, ApprovalItem, ApproveByEmployee, BaseRecord, BaseTrimInfo, BiometricConsentItem,
     CollisionNotice, ConsentExclusionItem, DeviceApproval, DeviceExclusionItem, DeviceRecordRow,
-    DeviceRecordStateRow, NewMatchEvent, NewStudyCheckEvent, PendingModuleItem, RecordTrimItem,
-    RecordTrimRow, VeinTemplateRow, VeinTemplatesRepository, FORMAT_MODULE, HISTORY_PREVIOUS,
+    DeviceRecordStateRow, NewMatchEvent, NewStudyCheckEvent, NewSyncReport, PendingModuleItem,
+    RecordTrimItem, RecordTrimRow, SyncReportRow, VeinTemplateRow, VeinTemplatesRepository,
+    FORMAT_MODULE, HISTORY_PREVIOUS,
 };
 use crate::report::{self, Enrolled, Facts, Mismatch, Other, Owner, REPORT_GROUP};
 use crate::report_events::{self, MatchEvent, ShotLog, StudyEvent};
@@ -50,6 +51,7 @@ impl TxOutput for DeviceExclusionItem {}
 impl TxOutput for BiometricConsentItem {}
 impl TxOutput for ConsentExclusionItem {}
 impl TxOutput for RecordTrimRow {}
+impl TxOutput for SyncReportRow {}
 impl TxOutput for RecordTrimItem {}
 
 /// [`sql::UPSERT`] → (行を返したときだけ) [`sql::INSERT_ENROLL_EVENT`] を、渡された 1 つの transaction の中で
@@ -1270,6 +1272,69 @@ pub async fn list_record_trims(
         .collect())
 }
 
+/// [`sql::RECORD_TRIMS_OF_EMPLOYEE`]。
+pub async fn record_trims_of_employee(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    employee_id: Uuid,
+) -> Result<Vec<RecordTrimRow>, tokio_postgres::Error> {
+    let rows = tx
+        .query_typed(
+            sql::RECORD_TRIMS_OF_EMPLOYEE,
+            &[(&tenant_id, Type::UUID), (&employee_id, Type::UUID)],
+        )
+        .await?;
+    Ok(rows.iter().map(record_trim_row).collect())
+}
+
+/// [`sql::UPSERT_SYNC_REPORT`]。`Ok(true)` = 1 行入れた (上書きも含む)、`Ok(false)` = 生きている社員が居ない。
+pub async fn upsert_sync_report(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    r: &NewSyncReport,
+) -> Result<bool, tokio_postgres::Error> {
+    let n = tx
+        .execute_typed(
+            sql::UPSERT_SYNC_REPORT,
+            &[
+                (&tenant_id, Type::UUID),
+                (&r.device_id, Type::TEXT),
+                (&r.employee_id, Type::UUID),
+                (&r.slot, Type::INT4),
+                (&r.record_hash, Type::TEXT),
+                (&r.record_updated_at, Type::TIMESTAMPTZ),
+                (&r.written_at, Type::TIMESTAMPTZ),
+            ],
+        )
+        .await?;
+    Ok(n == 1)
+}
+
+/// [`sql::SYNC_REPORTS_OF_EMPLOYEE`]。
+pub async fn sync_reports_of_employee(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    employee_id: Uuid,
+) -> Result<Vec<SyncReportRow>, tokio_postgres::Error> {
+    let rows = tx
+        .query_typed(
+            sql::SYNC_REPORTS_OF_EMPLOYEE,
+            &[(&tenant_id, Type::UUID), (&employee_id, Type::UUID)],
+        )
+        .await?;
+    Ok(rows
+        .iter()
+        .map(|r| SyncReportRow {
+            device_id: r.get(0),
+            slot: r.get(1),
+            record_hash: r.get(2),
+            record_updated_at: r.get(3),
+            written_at: r.get(4),
+            reported_at: r.get(5),
+        })
+        .collect())
+}
+
 /// 日報の材料 ([`Facts`])。宛先 ([`report::sql::RECIPIENTS`]) が無ければ、記録は引かずに空の材料を返す。
 /// 見比べる相手は承認済みの module の記録 ([`list`])。記録を引くのは、見比べる記録が在るときだけ。
 pub async fn report_facts(
@@ -2271,6 +2336,49 @@ impl VeinTemplatesRepository for PgVeinTemplates {
         client
             .tenant_tx(tenant_id, move |tx| {
                 Box::pin(async move { list_record_trims(tx, tenant_id).await })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn record_trims_of_employee(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+    ) -> Result<Vec<RecordTrimRow>, DbError> {
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move { record_trims_of_employee(tx, tenant_id, employee_id).await })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn upsert_sync_report(
+        &self,
+        tenant_id: Uuid,
+        report: &NewSyncReport,
+    ) -> Result<bool, DbError> {
+        let report = report.clone();
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move { upsert_sync_report(tx, tenant_id, &report).await })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn sync_reports_of_employee(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+    ) -> Result<Vec<SyncReportRow>, DbError> {
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move { sync_reports_of_employee(tx, tenant_id, employee_id).await })
             })
             .await
             .map_err(db_err)
