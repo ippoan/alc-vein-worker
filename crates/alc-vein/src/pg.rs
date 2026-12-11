@@ -340,6 +340,7 @@ pub async fn list_auth_shot_status(
             AuthShotStatus {
                 id: r.get(0),
                 employee_id: r.get(1),
+                employee_name: r.get(35),
                 device_id: r.get(2),
                 firmware: r.get(3),
                 module_result: r.get(4),

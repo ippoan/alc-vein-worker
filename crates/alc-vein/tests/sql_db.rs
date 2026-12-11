@@ -1564,6 +1564,8 @@ async fn auth_shots_are_inserted_listed_and_kept_within_the_tenant() {
     assert_eq!(listed.len(), 1);
     let item = &listed[0];
     assert_eq!((item.id, item.employee_id), (shot.id, yamada));
+    // 社員 ID だけでなく名前も添える
+    assert_eq!(item.employee_name.as_deref(), Some("山田"));
     assert_eq!(item.device_id, "kiosk-1");
     assert_eq!(item.firmware.as_deref(), Some("fw-1.2"));
     assert_eq!(
