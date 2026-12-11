@@ -1079,12 +1079,10 @@ pub trait VeinTemplatesRepository: Send + Sync {
         now: DateTime<Utc>,
     ) -> Result<crate::mismatch_alert::Decision, DbError>;
 
-    /// 撮影の印 bH / bL の入った記録を保存した後、端末ごと 1 日 1 通のすぐメールを送るか ([`crate::capture_mark_alert`])。
+    /// 撮影の印 bH / bL の入った記録を保存した後、すぐメールを送るか (宛先) ([`crate::capture_mark_alert`])。
     async fn capture_mark_decision(
         &self,
         tenant_id: Uuid,
-        device_id: &str,
-        captured_at: DateTime<Utc>,
     ) -> Result<crate::capture_mark_alert::Decision, DbError>;
 
     /// 登録の結果のメール ([`crate::enroll_report`]) の材料: `ids` のうち生きている社員の氏名と、日報と同じ宛先。

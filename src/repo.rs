@@ -251,14 +251,9 @@ impl VeinTemplatesRepository for WorkerVeinTemplatesRepository {
     async fn capture_mark_decision(
         &self,
         tenant_id: Uuid,
-        device_id: &str,
-        captured_at: DateTime<Utc>,
     ) -> Result<alc_vein::capture_mark_alert::Decision, DbError> {
-        self.timed(
-            self.inner
-                .capture_mark_decision(tenant_id, device_id, captured_at),
-        )
-        .await
+        self.timed(self.inner.capture_mark_decision(tenant_id))
+            .await
     }
 
     async fn enroll_report_context(
