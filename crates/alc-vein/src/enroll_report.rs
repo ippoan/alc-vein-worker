@@ -7,7 +7,9 @@
 use serde::Deserialize;
 use uuid::Uuid;
 
-use crate::report::{deliver, device_name, single_line};
+use chrono::{DateTime, Utc};
+
+use crate::report::{deliver, device_name, jst, single_line};
 use crate::VeinState;
 
 /// 枚ごとの判定の上限 (端末が撮るのは 10 回まで)
@@ -301,6 +303,78 @@ pub async fn notify(
         device_name(d, names.as_ref())
     });
     let (subject, body) = compose(report, &ctx.names, &device);
+    let log = |m: &str| tracing::error!("{m}");
+    let (delivered, failed) = deliver(&mailer, ctx.emails, &subject, &body, &log).await;
+    Ok(Sent {
+        sent: delivered > 0,
+        reason: None,
+        delivered,
+        failed,
+    })
+}
+
+/// 世代が育った (study-check の `keep` で、越えた件を本へ移して承認済みの新しい世代にした) ことの知らせ。生体データは載せない。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GrownMail {
+    pub employee_id: Uuid,
+    /// 新しい世代の番号
+    pub generation: i32,
+    /// 本の枚数 (育つ前)
+    pub before: usize,
+    /// 本の枚数 (育った後)
+    pub after: usize,
+    /// 育った世代の作った時刻
+    pub at: DateTime<Utc>,
+}
+
+/// 育った知らせの件名と本文 (text)。時刻は日本時間。管理画面で世代を見る・1 つ前に戻す案内つき。
+pub fn compose_grown(mail: &GrownMail, who: &str, device: &str) -> (String, String) {
+    let who = single_line(who);
+    let device = single_line(device);
+    let subject = format!(
+        "指静脈の記録が育ちました: {who} さん {} 世代目 ({device})",
+        mail.generation
+    );
+    let body = format!(
+        "{who} さんの指静脈の記録が育ちました (端末 {device} の照合で)。\n\n\
+         世代: {} 世代目 (判定なしで承認済み。全端末へ配ります)\n\
+         本の枚数: {} 枚 → {} 枚 (厳しい線を通った {} 枚を覚えから本へ移しました)\n\
+         時刻: {} (日本時間)\n\n\
+         管理画面の「指静脈」の人ごとのタブで、世代の一覧を見られます。\n\
+         おかしいと思ったら、同じ画面から 1 つ前の世代へ戻せます (戻した世代は、あとで承認し直せます)。\n",
+        mail.generation,
+        mail.before,
+        mail.after,
+        mail.after.saturating_sub(mail.before),
+        mail.at.with_timezone(&jst()).format("%Y-%m-%d %H:%M"),
+    );
+    (subject, body)
+}
+
+/// 育った知らせを、登録結果のメールと同じ送り手・宛先へ送る。送り手が無ければ DB も引かない。宛先が無ければ送らない。
+/// 失敗は `Sent` に数えるだけ (呼び手は育てるのを失敗にしない)
+pub async fn notify_grown(
+    state: &VeinState,
+    tenant_id: Uuid,
+    device_id: &str,
+    mail: &GrownMail,
+) -> Result<Sent, alc_core_wasm::DbError> {
+    let Some(mailer) = state.mailer.clone() else {
+        return Ok(not_sent("mail_unavailable"));
+    };
+    let ctx = state
+        .templates
+        .enroll_report_context(tenant_id, &[mail.employee_id])
+        .await?;
+    if ctx.emails.is_empty() {
+        return Ok(not_sent("no_recipients"));
+    }
+    let names = match &state.labels {
+        Some(labels) => labels.labels(tenant_id).await,
+        None => None,
+    };
+    let device = device_name(device_id, names.as_ref());
+    let (subject, body) = compose_grown(mail, &name_of(&ctx.names, mail.employee_id), &device);
     let log = |m: &str| tracing::error!("{m}");
     let (delivered, failed) = deliver(&mailer, ctx.emails, &subject, &body, &log).await;
     Ok(Sent {

@@ -8428,3 +8428,132 @@ async fn study_check_keep_grow_reports_errors() {
     );
     assert_eq!(repo.gens_of(id).len(), 2);
 }
+
+// ---- 育ったときの知らせのメール ----
+
+#[tokio::test]
+async fn a_grown_generation_is_mailed_once_to_the_admins_without_biometric_data() {
+    let (repo, mailer) = alert_repo();
+    let id = employee_with_older_and_served(&repo, &[4, 5, 6], &[1, 2, 3]);
+    approved_module(&repo, "鈴木", &template_of_seeds(&[8, 8, 8]), None);
+    let labels = Arc::new(FakeLabels {
+        names: Some(vec![("kiosk-9", "事務所 一階")]),
+        ..Default::default()
+    });
+    let shared: SharedDeviceLabels = labels;
+    *repo.labels.lock().unwrap() = Some(shared);
+    let study = crate::refine::synthetic_study(&[1], &[Some(4), Some(5)]);
+    let (status, v) = study_keep(&repo, id, b"kiosk-9", &study).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let g = repo.latest_gen(id);
+    let sent = mailer.sent.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].to, "a@example.com");
+    assert_eq!(
+        sent[0].subject,
+        "指静脈の記録が育ちました: 山田 さん 3 世代目 (事務所 一階)"
+    );
+    let at = g
+        .content_version
+        .with_timezone(&crate::report::jst())
+        .format("%Y-%m-%d %H:%M");
+    assert_eq!(
+        sent[0].body,
+        format!(
+            "山田 さんの指静脈の記録が育ちました (端末 事務所 一階 の照合で)。\n\n\
+             世代: 3 世代目 (判定なしで承認済み。全端末へ配ります)\n\
+             本の枚数: 3 枚 → 5 枚 (厳しい線を通った 2 枚を覚えから本へ移しました)\n\
+             時刻: {at} (日本時間)\n\n\
+             管理画面の「指静脈」の人ごとのタブで、世代の一覧を見られます。\n\
+             おかしいと思ったら、同じ画面から 1 つ前の世代へ戻せます (戻した世代は、あとで承認し直せます)。\n"
+        )
+    );
+    // 生体データ (記録) は載せない
+    assert!(!sent[0].body.contains(&g.record) && !sent[0].subject.contains(&g.record));
+    // 育たなかった回 (照らすだけ・同じ件) は送らない
+    study_check(&repo, id, Some(b"kiosk-9"), &study).await;
+    study_keep(&repo, id, b"kiosk-9", &study).await;
+    assert_eq!(mailer.sent.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn grown_mails_are_one_per_person_per_hour_and_never_fail_the_growing() {
+    let (repo, mailer) = alert_repo();
+    let id = employee_with_older_and_served(&repo, &[4, 5, 6], &[1, 2, 3]);
+    approved_module(&repo, "鈴木", &template_of_seeds(&[8, 8, 8]), None);
+    let first = crate::refine::synthetic_study(&[1], &[Some(4)]);
+    let second = crate::refine::synthetic_study(&[1], &[Some(5)]);
+    let third = crate::refine::synthetic_study(&[1], &[Some(6)]);
+    assert!(study_keep(&repo, id, b"kiosk-9", &first)
+        .await
+        .1
+        .get("grown")
+        .is_some());
+    assert_eq!(mailer.sent.lock().unwrap().len(), 1);
+    // 1 時間以内にまた育った: 育つが、メールは送らない
+    assert!(study_keep(&repo, id, b"kiosk-9", &second)
+        .await
+        .1
+        .get("grown")
+        .is_some());
+    assert_eq!(mailer.sent.lock().unwrap().len(), 1);
+    // 前に育った世代が 1 時間より前なら、また送る
+    {
+        let mut gens = repo.gens.lock().unwrap();
+        for g in gens.iter_mut().filter(|g| g.origin == "grow") {
+            g.created_at -= chrono::Duration::hours(2);
+        }
+    }
+    assert!(study_keep(&repo, id, b"kiosk-9", &third)
+        .await
+        .1
+        .get("grown")
+        .is_some());
+    assert_eq!(mailer.sent.lock().unwrap().len(), 2);
+    assert_eq!(
+        mailer.sent.lock().unwrap()[1].subject,
+        "指静脈の記録が育ちました: 山田 さん 5 世代目 (kiosk-9)"
+    );
+
+    // 世代の読み出し・宛先の引きが落ちても、育てるのは失敗にしない (メールだけ送らない)
+    for method in ["generations_of_employee"] {
+        let id2 = employee_with_older_and_served(&repo, &[14, 15, 16], &[11, 12, 13]);
+        repo.fail_gen.lock().unwrap().push(method);
+        let study = crate::refine::synthetic_study(&[11], &[Some(14)]);
+        let (status, v) = study_keep(&repo, id2, b"kiosk-9", &study).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert!(v.get("grown").is_some());
+        repo.fail_gen.lock().unwrap().clear();
+    }
+    let id3 = employee_with_older_and_served(&repo, &[24, 25, 26], &[21, 22, 23]);
+    repo.fail_shot_methods
+        .lock()
+        .unwrap()
+        .push("enroll_report_context");
+    let study = crate::refine::synthetic_study(&[21], &[Some(24)]);
+    assert!(study_keep(&repo, id3, b"kiosk-9", &study)
+        .await
+        .1
+        .get("grown")
+        .is_some());
+    repo.fail_shot_methods.lock().unwrap().clear();
+    assert_eq!(mailer.sent.lock().unwrap().len(), 2);
+    // 宛先が無い・送り手が無い: 送らずに育てる
+    repo.recipients.lock().unwrap().clear();
+    let id4 = employee_with_older_and_served(&repo, &[34, 35, 36], &[31, 32, 33]);
+    let study = crate::refine::synthetic_study(&[31], &[Some(34)]);
+    assert!(study_keep(&repo, id4, b"kiosk-9", &study)
+        .await
+        .1
+        .get("grown")
+        .is_some());
+    *repo.mailer.lock().unwrap() = None;
+    let id5 = employee_with_older_and_served(&repo, &[44, 45, 46], &[41, 42, 43]);
+    let study = crate::refine::synthetic_study(&[41], &[Some(44)]);
+    assert!(study_keep(&repo, id5, b"kiosk-9", &study)
+        .await
+        .1
+        .get("grown")
+        .is_some());
+    assert_eq!(mailer.sent.lock().unwrap().len(), 2);
+}
