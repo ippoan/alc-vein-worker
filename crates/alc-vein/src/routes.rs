@@ -130,6 +130,7 @@ pub fn tenant_router() -> Router<VeinState> {
         .route("/vein/match-events", post(post_match_event))
         .route("/vein/devices/approval-check", get(approval_check))
         .route("/vein/enroll-collisions", post(notify_enroll_collision))
+        .route("/vein/enroll-reports", post(post_enroll_report))
         .route("/vein/consents", get(list_biometric_consents))
         .route("/vein/consent-exclusions", get(list_consent_exclusions))
         .route(
@@ -1878,6 +1879,37 @@ async fn notify_enroll_collision(
         "delivered": delivered,
         "failed": failed,
     })))
+}
+
+/// 指静脈の登録が終わった (成功・失敗とも) ことを、「指静脈の日報」のグループ ([`crate::report::REPORT_GROUP`]) の使える宛先へ
+/// メールで 1 通知らせる (保存はしない。Refs ippoan/alc-app#745 #813)。端末・管理者のどちらの token でも受ける
+/// (`X-Device-Id` は任意。形が違えば 422 `invalid_device_id`)。本文は [`crate::enroll_report::Report`] で、形が違えば
+/// 422 `invalid_enroll_report`。氏名は乗務員 ID からサーバーで引く。送り手が無ければ 200 `{"sent": false, "reason": "mail_unavailable"}`、
+/// 宛先が無ければ `no_recipients`。送ったら 200 `{"sent": 送れたか, "delivered": 通数, "failed": 失敗した通数}` (宛先は返さない)
+async fn post_enroll_report(
+    State(state): State<VeinState>,
+    Extension(TenantId(tenant_id)): Extension<TenantId>,
+    headers: HeaderMap,
+    Json(body): Json<crate::enroll_report::Report>,
+) -> Result<Json<Value>, ApiError> {
+    let device_id = registered_device_id(&headers)?;
+    if !body.valid() {
+        return Err(unprocessable(
+            "invalid_enroll_report",
+            "result / outcome / 整数 (0〜100000) / 点数 (3 個) / 枚ごとの判定が正しくありません",
+        ));
+    }
+    let sent = crate::enroll_report::notify(&state, tenant_id, device_id.as_deref(), &body)
+        .await
+        .map_err(|e| internal_error("vein enroll_report_context", e))?;
+    Ok(Json(match sent.reason {
+        Some(reason) => json!({ "sent": false, "reason": reason }),
+        None => json!({
+            "sent": sent.sent,
+            "delivered": sent.delivered,
+            "failed": sent.failed,
+        }),
+    }))
 }
 
 #[derive(Deserialize)]

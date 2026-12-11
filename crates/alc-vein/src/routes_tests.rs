@@ -740,6 +740,26 @@ impl VeinTemplatesRepository for FakeRepo {
         Ok(Decision::Send { hits, emails })
     }
 
+    async fn enroll_report_context(
+        &self,
+        _tenant_id: Uuid,
+        ids: &[Uuid],
+    ) -> Result<crate::enroll_report::Context, DbError> {
+        self.check_shots("enroll_report_context")?;
+        let names = self
+            .employees
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(id, _)| ids.contains(id))
+            .cloned()
+            .collect();
+        Ok(crate::enroll_report::Context {
+            names,
+            emails: self.recipients.lock().unwrap().clone(),
+        })
+    }
+
     async fn insert_study_check_event(
         &self,
         tenant_id: Uuid,
@@ -7193,4 +7213,233 @@ async fn mismatch_alert_from_auth_shots_only_for_devices_that_send_no_match_even
     post_match_event(&repo, Some(b"kiosk-1"), body).await;
     post_nomatch_shot(&repo, id, "2026-11-09T01:22:00Z").await;
     assert_eq!(mailer.sent.lock().unwrap().len(), 1);
+}
+
+async fn post_enroll_report(
+    repo: &Arc<FakeRepo>,
+    device: Option<&[u8]>,
+    body: Value,
+) -> (StatusCode, Value) {
+    let headers: Vec<(&str, &[u8])> = device.map(|d| ("x-device-id", d)).into_iter().collect();
+    call_full(repo, None, &headers, "POST", "/vein/enroll-reports", body).await
+}
+
+fn rival(id: Uuid, scores: [i64; 3], coarse: Option<i64>) -> Value {
+    json!({ "employee_id": id, "scores": scores, "coarse": coarse })
+}
+
+#[tokio::test]
+async fn enroll_report_mails_a_success_with_names_and_the_device_label() {
+    let (repo, mailer) = alert_repo();
+    let me = repo.add_employee("山田 太郎");
+    let rival_a = repo.add_employee("鈴木\n花子");
+    let labels = Arc::new(FakeLabels {
+        names: Some(vec![("kiosk-1", "事務所 一階")]),
+        ..Default::default()
+    });
+    let shared: SharedDeviceLabels = labels;
+    *repo.labels.lock().unwrap() = Some(shared);
+    let body = json!({
+        "result": "success", "employee_id": me, "shots": 7, "kept": 6, "line": "A",
+        "outcome": "auto_approved", "others_skipped": 2,
+        "shot_results": [
+            { "n": 3, "verdict": "other", "rival": rival(rival_a, [60, 61, 80], Some(12)) },
+            { "n": 1, "verdict": "ok" },
+            { "n": 2, "verdict": "self" },
+        ],
+        "near": [{ "shot": 4, "employee_id": rival_a, "scores": [50, 51, 70], "coarse": null }],
+    });
+    let (status, v) = post_enroll_report(&repo, Some(b"kiosk-1"), body).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v, json!({ "sent": true, "delivered": 1, "failed": 0 }));
+    let sent = mailer.sent.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].to, "a@example.com");
+    assert_eq!(
+        sent[0].subject,
+        "指静脈の登録: 山田 太郎 さん 成功 (事務所 一階)"
+    );
+    assert_eq!(
+        sent[0].body,
+        "山田 太郎 さんの指静脈の登録が終わりました (端末 事務所 一階)。\n\n\
+         結果: 成功 (6 枚で登録)\n撮影: 7 回\n線: A\n承認: 自動承認\n\
+         比べる相手から外した人数: 2\n\n\
+         枚ごとの判定:\n\
+         ・1 枚目: ○\n\
+         ・2 枚目: × 自分の他の枚と合わない\n\
+         ・3 枚目: × 他の人と似ている (鈴木 花子 さん・点数 60/61/80 ・粗い比較 12)\n\n\
+         参考 (規則 A はかすったが、厳しい線に届かなかった相手。枚は抜いていません):\n\
+         ・4 枚目: 鈴木 花子 さん・点数 50/51/70 ・粗い比較 -\n"
+    );
+}
+
+#[tokio::test]
+async fn enroll_report_mails_a_failure_with_counts_and_fallbacks() {
+    let (repo, mailer) = alert_repo();
+    let me = repo.add_employee("山田 太郎");
+    let stranger = Uuid::new_v4();
+    // 端末の header が無い・端末名を引けない・知らない相手
+    let body = json!({
+        "result": "failure", "employee_id": me, "reason": "not_enough", "shots": 10, "kept": 4,
+        "shot_results": [
+            { "n": 1, "verdict": "self" },
+            { "n": 2, "verdict": "other", "rival": rival(stranger, [1, 2, 3], None) },
+        ],
+    });
+    let (status, v) = post_enroll_report(&repo, None, body).await;
+    assert_eq!((status, v["sent"].as_bool()), (StatusCode::OK, Some(true)));
+    {
+        let sent = mailer.sent.lock().unwrap();
+        assert_eq!(
+            sent[0].subject,
+            "指静脈の登録: 山田 太郎 さん 失敗 (端末不明)"
+        );
+        assert_eq!(
+            sent[0].body,
+            "山田 太郎 さんの指静脈の登録が終わりました (端末 端末不明)。\n\n\
+             結果: 失敗\n理由: 良い撮影が 6 枚そろわなかった\n撮影: 10 回 (残せた枚: 4)\n\
+             自分の他の枚と合わない枚: 1\n他の人と似ていた枚: 1\n\
+             比べる相手から外した人数: -\n\n\
+             枚ごとの判定:\n\
+             ・1 枚目: × 自分の他の枚と合わない\n\
+             ・2 枚目: × 他の人と似ている (不明な乗務員 さん・点数 1/2/3 ・粗い比較 -)\n"
+        );
+    }
+    // 理由の言い方と承認の言い方
+    for (reason, text) in [
+        (Some("others_unavailable"), "他の人の記録を取れなかった"),
+        (Some("collision"), "モジュールの重複検査で他の人と一致した"),
+        (Some("通信が\n切れた"), "通信が 切れた"),
+        (None, "不明"),
+    ] {
+        let mut body = json!({ "result": "failure", "employee_id": me });
+        if let Some(r) = reason {
+            body["reason"] = json!(r);
+        }
+        post_enroll_report(&repo, Some(b"kiosk-1"), body).await;
+        let sent = mailer.sent.lock().unwrap();
+        let last = sent.last().unwrap();
+        assert!(last.body.contains(&format!("理由: {text}\n")), "{text}");
+        // 端末名を引けない (labels 無し) ときは端末の id の頭
+        assert!(last.subject.ends_with("(kiosk-1)"));
+    }
+    for (outcome, text) in [
+        ("pending", "承認待ち"),
+        ("device_pending", "この端末だけ承認待ち"),
+    ] {
+        let body = json!({ "result": "success", "employee_id": me, "outcome": outcome });
+        post_enroll_report(&repo, Some(b"kiosk-1"), body).await;
+        let sent = mailer.sent.lock().unwrap();
+        assert!(sent
+            .last()
+            .unwrap()
+            .body
+            .contains(&format!("承認: {text}\n")));
+    }
+    let body = json!({ "result": "success", "employee_id": me });
+    post_enroll_report(&repo, Some(b"kiosk-1"), body).await;
+    let sent = mailer.sent.lock().unwrap();
+    assert!(sent.last().unwrap().body.contains("承認: 不明\n"));
+}
+
+#[tokio::test]
+async fn enroll_report_checks_the_input_and_never_needs_a_recipient() {
+    let (repo, mailer) = alert_repo();
+    let me = repo.add_employee("山田");
+    let ok = || json!({ "result": "success", "employee_id": me });
+    let r = rival(me, [1, 2, 3], Some(4));
+    let bad = vec![
+        json!({ "result": "maybe", "employee_id": me }),
+        json!({ "result": "success", "employee_id": me, "reason": "x".repeat(65) }),
+        json!({ "result": "success", "employee_id": me, "line": "x".repeat(65) }),
+        json!({ "result": "success", "employee_id": me, "outcome": "done" }),
+        json!({ "result": "success", "employee_id": me, "shots": -1 }),
+        json!({ "result": "success", "employee_id": me, "kept": 100001 }),
+        json!({ "result": "success", "employee_id": me, "others_skipped": -5 }),
+        json!({ "result": "success", "employee_id": me,
+                "shot_results": (0..21).map(|n| json!({ "n": n, "verdict": "ok" })).collect::<Vec<_>>() }),
+        json!({ "result": "success", "employee_id": me, "shot_results": [{ "n": -1, "verdict": "ok" }] }),
+        json!({ "result": "success", "employee_id": me, "shot_results": [{ "n": 1, "verdict": "bad" }] }),
+        json!({ "result": "success", "employee_id": me, "shot_results": [{ "n": 1, "verdict": "ok", "rival": r }] }),
+        json!({ "result": "success", "employee_id": me, "shot_results": [{ "n": 1, "verdict": "other" }] }),
+        json!({ "result": "success", "employee_id": me,
+                "shot_results": [{ "n": 1, "verdict": "other", "rival": rival(me, [1, 2, 3], Some(-1)) }] }),
+        json!({ "result": "success", "employee_id": me,
+                "shot_results": [{ "n": 1, "verdict": "other", "rival": { "employee_id": me, "scores": [1, 2] } }] }),
+        json!({ "result": "success", "employee_id": me,
+                "shot_results": [{ "n": 1, "verdict": "other", "rival": { "employee_id": me, "scores": [1, 2, 100001] } }] }),
+        json!({ "result": "success", "employee_id": me,
+                "near": (0..101).map(|_| json!({ "shot": 1, "employee_id": me, "scores": [1, 2, 3] })).collect::<Vec<_>>() }),
+        json!({ "result": "success", "employee_id": me, "near": [{ "shot": -1, "employee_id": me, "scores": [1, 2, 3] }] }),
+        json!({ "result": "success", "employee_id": me, "near": [{ "shot": 1, "employee_id": me, "scores": [1, 2] }] }),
+    ];
+    for body in bad {
+        let (status, v) = post_enroll_report(&repo, Some(b"kiosk-1"), body).await;
+        assert_eq!(
+            (status, &v["error"]),
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                &json!("invalid_enroll_report")
+            )
+        );
+    }
+    let (status, v) = post_enroll_report(&repo, Some(b"bad id!"), ok()).await;
+    assert_eq!(
+        (status, &v["error"]),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            &json!("invalid_device_id")
+        )
+    );
+    assert!(mailer.sent.lock().unwrap().is_empty());
+    // 宛先が無い
+    repo.recipients.lock().unwrap().clear();
+    let (status, v) = post_enroll_report(&repo, Some(b"kiosk-1"), ok()).await;
+    assert_eq!(
+        (status, v),
+        (
+            StatusCode::OK,
+            json!({ "sent": false, "reason": "no_recipients" })
+        )
+    );
+    // DB エラー
+    repo.fail_shot_methods
+        .lock()
+        .unwrap()
+        .push("enroll_report_context");
+    let (status, _) = post_enroll_report(&repo, Some(b"kiosk-1"), ok()).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    // 送り手が無い
+    let repo = Arc::new(FakeRepo::default());
+    let (status, v) = post_enroll_report(&repo, None, ok()).await;
+    assert_eq!(
+        (status, v),
+        (
+            StatusCode::OK,
+            json!({ "sent": false, "reason": "mail_unavailable" })
+        )
+    );
+}
+
+#[tokio::test]
+async fn enroll_report_counts_a_failed_send_and_ignores_unfindable_labels() {
+    let (repo, _) = alert_repo();
+    let me = repo.add_employee("山田");
+    let failing: SharedMailer = Arc::new(FakeMailer {
+        fail_to: Some("a@example.com"),
+        ..Default::default()
+    });
+    *repo.mailer.lock().unwrap() = Some(failing);
+    // 端末名を引けない引き手
+    let labels: SharedDeviceLabels = Arc::new(FakeLabels::default());
+    *repo.labels.lock().unwrap() = Some(labels);
+    let body = json!({ "result": "success", "employee_id": me });
+    let (status, v) = post_enroll_report(&repo, Some(b"kiosk-1"), body).await;
+    assert_eq!(
+        (status, v),
+        (
+            StatusCode::OK,
+            json!({ "sent": false, "delivered": 0, "failed": 1 })
+        )
+    );
 }
