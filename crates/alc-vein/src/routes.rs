@@ -102,6 +102,7 @@ pub fn tenant_router() -> Router<VeinState> {
         .route("/vein/device-sync-reports", post(post_sync_report))
         .merge(crate::generations::router())
         .merge(crate::auth_shots::router())
+        .merge(crate::auth_log::router())
         .merge(crate::report::router())
 }
 

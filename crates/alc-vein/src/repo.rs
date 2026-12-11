@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use alc_core_wasm::DbError;
 
+use crate::auth_log::AuthLogEntry;
 use crate::auth_shots::{AuthShotStatus, Judgment, NewAuthShot, StoredShot};
 use crate::report::Facts;
 
@@ -562,6 +563,16 @@ pub mod sql {
     ORDER BY s.created_at DESC, s.id DESC
     LIMIT $2"#;
 
+    /// 端末ごとの認証の一覧 (タイムカードの形。古い順)。$1 tenant_id / $2 始め (以上) / $3 終わり (未満) /
+    /// $4 端末 (NULL なら全端末) / $5 limit → created_at, device_id, employee_id, 名前 (名簿に無ければ NULL), module_result。
+    pub const LIST_AUTH_LOG: &str = r#"SELECT s.created_at, s.device_id, s.employee_id, e.name, s.module_result
+    FROM vein_auth_shots s
+    LEFT JOIN employees e ON e.id = s.employee_id AND e.tenant_id = s.tenant_id
+    WHERE s.tenant_id = $1 AND s.created_at >= $2 AND s.created_at < $3
+      AND ($4::text IS NULL OR s.device_id = $4)
+    ORDER BY s.created_at, s.id
+    LIMIT $5"#;
+
     /// 90 日より古い撮影を消す (テナントをまたぐ。SECURITY DEFINER の関数。判定は CASCADE で消える)。消した行数を返す。
     pub const PURGE_AUTH_SHOTS: &str = "SELECT alc_api.vein_auth_shots_purge()";
 
@@ -1036,6 +1047,17 @@ pub trait VeinTemplatesRepository: Send + Sync {
         tenant_id: Uuid,
         limit: i64,
     ) -> Result<Vec<AuthShotStatus>, DbError>;
+
+    /// `from` 以上 `to` 未満に受け取った認証を古い順に `limit` 件まで (`device_id` が Some ならその端末だけ)。
+    /// `device_name` は空で返す (口が端末名を引いて埋める)。
+    async fn list_auth_log(
+        &self,
+        tenant_id: Uuid,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+        device_id: Option<String>,
+        limit: i64,
+    ) -> Result<Vec<AuthLogEntry>, DbError>;
 
     /// 90 日より古い撮影を、テナントをまたいで消す (定時実行)。消した行数を返す。
     async fn purge_auth_shots(&self) -> Result<i64, DbError>;

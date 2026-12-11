@@ -22,6 +22,7 @@ use serde_json::json;
 use tokio_postgres::types::Type;
 use uuid::Uuid;
 
+use crate::auth_log::AuthLogEntry;
 use crate::auth_shots::{
     AuthShotStatus, Candidate, Judgment, NewAuthShot, StoredJudgment, StoredShot,
 };
@@ -49,6 +50,7 @@ impl TxOutput for PendingModuleItem {}
 impl TxOutput for ApproveByEmployee {}
 impl TxOutput for StoredShot {}
 impl TxOutput for AuthShotStatus {}
+impl TxOutput for AuthLogEntry {}
 impl TxOutput for CollisionNotice {}
 impl TxOutput for crate::mismatch_alert::Decision {}
 impl TxOutput for crate::capture_mark_alert::Decision {}
@@ -381,6 +383,40 @@ fn stored_judgment(r: &tokio_postgres::Row, base: usize) -> Option<StoredJudgmen
             },
             created_at: r.get(base + 7),
         })
+}
+
+/// [`sql::LIST_AUTH_LOG`]。`device_name` は空 (口で埋める)。
+pub async fn list_auth_log(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    from: DateTime<Utc>,
+    to: DateTime<Utc>,
+    device_id: Option<String>,
+    limit: i64,
+) -> Result<Vec<AuthLogEntry>, tokio_postgres::Error> {
+    let rows = tx
+        .query_typed(
+            sql::LIST_AUTH_LOG,
+            &[
+                (&tenant_id, Type::UUID),
+                (&from, Type::TIMESTAMPTZ),
+                (&to, Type::TIMESTAMPTZ),
+                (&device_id, Type::TEXT),
+                (&limit, Type::INT8),
+            ],
+        )
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| AuthLogEntry {
+            at: r.get(0),
+            device_id: r.get(1),
+            device_name: String::new(),
+            employee_id: r.get(2),
+            employee_name: r.get(3),
+            module_result: r.get(4),
+        })
+        .collect())
 }
 
 /// [`sql::PURGE_AUTH_SHOTS`]。消した行数。
@@ -1814,6 +1850,25 @@ impl VeinTemplatesRepository for PgVeinTemplates {
         client
             .tenant_tx(tenant_id, move |tx| {
                 Box::pin(async move { list_auth_shot_status(tx, tenant_id, limit).await })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn list_auth_log(
+        &self,
+        tenant_id: Uuid,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+        device_id: Option<String>,
+        limit: i64,
+    ) -> Result<Vec<AuthLogEntry>, DbError> {
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(
+                    async move { list_auth_log(tx, tenant_id, from, to, device_id, limit).await },
+                )
             })
             .await
             .map_err(db_err)

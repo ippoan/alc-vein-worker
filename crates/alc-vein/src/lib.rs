@@ -17,6 +17,7 @@
 //! - 登録の結果のメール ([`enroll_report`]): 登録が終わった端末が送る結果 (`POST /vein/enroll-reports`) を管理者へ 1 通 (保存しない)
 //! - 日報の照合・覚えの確かめの節 ([`report_events`]): 端末が送る照合 1 回ごとの記録 (`POST /vein/match-events`) の集計と文面
 
+pub mod auth_log;
 pub mod auth_shots;
 pub mod capture_mark_alert;
 pub mod enroll_report;
