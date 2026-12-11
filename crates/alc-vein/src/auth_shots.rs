@@ -36,8 +36,7 @@ use vein_match_search::{
 use crate::matcher::MAX_TEMPLATES;
 use crate::repo::{DeviceRecordRow, RecordTrimRow, VeinTemplateRow, FORMAT_MODULE};
 use crate::routes::{
-    bad_request, forbidden, parse_pick, registered_device_id, serve_for_device,
-    MAX_MODULE_RECORD_BYTES,
+    bad_request, forbidden, registered_device_id, serve_for_device, MAX_MODULE_RECORD_BYTES,
 };
 use crate::VeinState;
 
@@ -159,7 +158,7 @@ pub struct NewAuthShot {
     pub module_fv_employee_id: Option<Uuid>,
     /// 指紋互換の層が当てた枠の持ち主
     pub module_fp_employee_id: Option<Uuid>,
-    /// 端末へ配る記録の組み方 (`own` か、混ぜる側の NULL)。判定し直しで同じ組み方に戻す
+    /// 端末が送ってくる `pick` (古いアプリの名残。配る記録は決まっていて、使わない。列には書き続ける)
     pub pick: Option<String>,
     pub shot_kind: &'static str,
     /// 撮影 (base64) を暗号化したもの
@@ -332,7 +331,7 @@ pub struct StoredShot {
     pub shot_encrypted: String,
     /// 撮影したときの本人の記録 (暗号化されたまま。古い行は `None`)
     pub enroll_encrypted: Option<String>,
-    /// 保存時の `pick` (`own` なら混ぜずに選ぶ)
+    /// 保存時の `pick` (使わない。古いアプリの名残)
     pub pick: Option<String>,
     pub created_at: DateTime<Utc>,
 }
@@ -376,7 +375,7 @@ struct ShotBody {
     module: ModuleBody,
     firmware: Option<String>,
     captured_at: DateTime<Utc>,
-    /// 端末へ配る記録の組み方 (`rotate` と同じ意味。`own` なら混ぜずに選ぶ)
+    /// 端末が送ってくる `pick` (使わない。古いアプリの名残。列には書き続ける)
     pick: Option<String>,
 }
 
@@ -844,7 +843,7 @@ fn elapsed_us(started: DateTime<Utc>, extra_us: i64) -> Option<i32> {
 }
 
 /// method = `top10` の相手: その端末へ配る記録 (承認済み・取り込めるもの) を `import_temp` で入れた `Library`。
-/// 粗い比較 (`rank_top`) は `Library` を変えないので、同じ端末・同じ `pick` の撮影のあいだ使い回せる。
+/// 粗い比較 (`rank_top`) は `Library` を変えないので、同じ端末の撮影のあいだ使い回せる。
 pub struct Gallery {
     lib: Library,
     /// 利用者 (1 始まりで `import_temp` した順) の乗務員と、取り込んだ生のテンプレート
@@ -958,7 +957,6 @@ fn served_records(
     bases: &[VeinTemplateRow],
     devices: &[DeviceRecordRow],
     device_id: &str,
-    pick_own: bool,
     trims: &[RecordTrimRow],
 ) -> Vec<(Uuid, String)> {
     bases
@@ -966,7 +964,7 @@ fn served_records(
         .map(|b| {
             (
                 b.employee_id,
-                serve_one(b.clone(), devices, device_id, pick_own, trims),
+                serve_one(b.clone(), devices, device_id, trims),
             )
         })
         .collect()
@@ -978,11 +976,10 @@ fn served_record(
     devices: &[DeviceRecordRow],
     employee_id: Uuid,
     device_id: &str,
-    pick_own: bool,
     trims: &[RecordTrimRow],
 ) -> Option<String> {
     let base = bases.iter().find(|r| r.employee_id == employee_id)?.clone();
-    Some(serve_one(base, devices, device_id, pick_own, trims))
+    Some(serve_one(base, devices, device_id, trims))
 }
 
 /// `base` の乗務員の、端末 `device_id` へ配る記録 (base64)。その端末で本を抜いた記録が効いていればそれ。
@@ -990,7 +987,6 @@ fn serve_one(
     base: VeinTemplateRow,
     devices: &[DeviceRecordRow],
     device_id: &str,
-    pick_own: bool,
     trims: &[RecordTrimRow],
 ) -> String {
     let own: Vec<&DeviceRecordRow> = devices
@@ -1000,7 +996,7 @@ fn serve_one(
     let trim = trims
         .iter()
         .find(|t| t.employee_id == base.employee_id && t.device_id == device_id);
-    serve_for_device(base, &own, device_id, pick_own, trim).record
+    serve_for_device(base, &own, device_id, trim).record
 }
 
 /// 鍵が取れていない (worker が Secrets Store から取れなかった)。保存も判定し直しもしない。
@@ -1023,7 +1019,6 @@ async fn post_auth_shot(
             "X-Device-Id (端末の token) が要ります",
         ));
     };
-    let pick_own = parse_pick(body.pick.as_deref())?;
     validate_module(&body.module, body.firmware.as_deref())?;
     let shot_b64 = shot_of(body.shot, body.study_record, body.study_index)?;
     let shot = classify_shot(&shot_b64).ok_or_else(|| {
@@ -1049,22 +1044,13 @@ async fn post_auth_shot(
         .record_trims_on_device(tenant_id, &device_id)
         .await
         .map_err(|e| internal_error("vein auth_shot record_trims_on_device", e))?;
-    let served = served_record(
-        &bases,
-        &devices,
-        body.employee_id,
-        &device_id,
-        pick_own,
-        &trims,
-    );
+    let served = served_record(&bases, &devices, body.employee_id, &device_id, &trims);
     let judgment = judge_self(
         body.employee_id,
         served.as_deref().ok_or("no_approved_record"),
         Some(&shot),
     );
-    let gallery = build_gallery(&served_records(
-        &bases, &devices, &device_id, pick_own, &trims,
-    ));
+    let gallery = build_gallery(&served_records(&bases, &devices, &device_id, &trims));
     let judgment_top10 = judge_top10(&gallery, Some(&shot), true);
     let record = NewAuthShot {
         id: Uuid::new_v4(),
@@ -1208,22 +1194,21 @@ async fn rejudge(
         .list_device_records(tenant_id)
         .await
         .map_err(|e| internal_error("vein rejudge list_device_records", e))?;
-    // 保存した記録が無い古い行は、端末と pick が同じ撮影のあいだ今の相手の Library を使い回す
+    // 保存した記録が無い古い行は、端末が同じ撮影のあいだ今の相手の Library を使い回す
     // (粗い比較は Library を変えない)。保存した記録がある行は、本人の記録だけ差し替えて組む
-    let mut galleries: HashMap<(String, bool), Result<Gallery, &'static str>> = HashMap::new();
+    let mut galleries: HashMap<String, Result<Gallery, &'static str>> = HashMap::new();
     let mut judgments: Vec<(Uuid, Judgment)> = Vec::with_capacity(shots.len() * 2);
     for s in &shots {
         let shot = decrypt_secret(&s.shot_encrypted, key)
             .ok()
             .and_then(|b64| classify_shot(&b64));
-        let pick_own = s.pick.is_some();
         // 撮影したときの本人の記録 (復号できなければ unreadable_enroll)
         let snapshot = s
             .enroll_encrypted
             .as_deref()
             .map(|enc| decrypt_secret(enc, key).map_err(|_| "unreadable_enroll"));
         // 本を抜いた記録 (端末ごと・後から戻せる) は見ない: 撮影したときの記録は保存した記録 (snapshot) が持つ
-        let current = served_record(&bases, &devices, s.employee_id, &s.device_id, pick_own, &[]);
+        let current = served_record(&bases, &devices, s.employee_id, &s.device_id, &[]);
         let record = match &snapshot {
             Some(Ok(r)) => Ok(r.as_str()),
             Some(Err(reason)) => Err(*reason),
@@ -1233,24 +1218,16 @@ async fn rejudge(
         let top10_judgment = match snapshot {
             Some(snapshot) => {
                 let gallery = snapshot.and_then(|own| {
-                    let mut records = served_records(&bases, &devices, &s.device_id, pick_own, &[]);
+                    let mut records = served_records(&bases, &devices, &s.device_id, &[]);
                     replace_own(&mut records, s.employee_id, own);
                     build_gallery(&records)
                 });
                 judge_top10(&gallery, shot.as_ref(), false)
             }
             None => {
-                let gallery = galleries
-                    .entry((s.device_id.clone(), pick_own))
-                    .or_insert_with(|| {
-                        build_gallery(&served_records(
-                            &bases,
-                            &devices,
-                            &s.device_id,
-                            pick_own,
-                            &[],
-                        ))
-                    });
+                let gallery = galleries.entry(s.device_id.clone()).or_insert_with(|| {
+                    build_gallery(&served_records(&bases, &devices, &s.device_id, &[]))
+                });
                 let mut j = judge_top10(gallery, shot.as_ref(), false);
                 // 保存した記録が無い行は今の記録で判定したので、印を残す
                 j.logic_version.push_str(CURRENT_ENROLL_MARK);

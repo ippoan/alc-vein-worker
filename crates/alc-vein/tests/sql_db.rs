@@ -752,13 +752,6 @@ fn template3(seed: u64) -> String {
     matcher::enroll_template(&vec![synth::chara(seed); 3]).unwrap()
 }
 
-/// `a` の 3 件の後ろに `b` の 3 件を並べた記録 (base64)。
-fn mixed(a: &str, b: &str) -> String {
-    use base64::{engine::general_purpose::STANDARD, Engine};
-    let (a, b) = (STANDARD.decode(a).unwrap(), STANDARD.decode(b).unwrap());
-    STANDARD.encode(vein_match_search::mix_templates(&[(&a, 3), (&b, 3)]).unwrap())
-}
-
 /// テナントの `vein_device_records` の行数 (乗務員 `employee_id` の分)。
 async fn device_record_count(db: &mut PgClient, tenant_id: Uuid, employee_id: Uuid) -> i64 {
     db.tenant_tx(tenant_id, move |tx| {
@@ -777,9 +770,9 @@ async fn device_record_count(db: &mut PgClient, tenant_id: Uuid, employee_id: Uu
 }
 
 /// 端末ごとの記録 (`vein_device_records`、alc-migrations 196): 承認済みの module の行が在る乗務員にだけ足せて
-/// (同じ端末は差し替え)、`X-Device-Id` つきの一覧がその端末向けに混ざり、テナントを越えず、消すと一緒に消える。
+/// (同じ端末は差し替え)、`X-Device-Id` つきの一覧がその端末向けに (混ぜずに) 選ばれ、テナントを越えず、消すと一緒に消える。
 #[tokio::test(flavor = "multi_thread")]
-async fn device_records_are_composed_per_device_and_follow_the_base_row() {
+async fn device_records_are_served_per_device_without_mixing_and_follow_the_base_row() {
     let db = Embedded::start().await;
     let mut prep = db.client(APP_ROLE).await;
     let a = tenant(&mut prep.inner, "Vein Device Tenant A").await;
@@ -848,34 +841,48 @@ async fn device_records_are_composed_per_device_and_follow_the_base_row() {
     );
     assert_eq!(approved(r, a).await.as_array().unwrap().len(), 2);
 
-    // ヘッダ無し (管理者) は元の行のまま。kiosk-1 は 自分 3 + 他 (kiosk-2) 3、kiosk-2 は 自分 3 + 他 (元の行) 3
+    // ヘッダ無し (管理者) は元の行のまま。kiosk-1 は元の行 (自分の記録)、kiosk-2 は自分の端末ごとの記録。混ぜない
     let plain = list_from(None).await;
     assert_eq!(plain[0]["composed"], false);
     assert_eq!(plain[0]["record"], base);
     let from1 = list_from(Some("kiosk-1")).await;
-    assert_eq!(from1[0]["composed"], true);
-    assert_eq!(from1[0]["record"], mixed(&base, &rec2b));
-    assert_eq!(from1[0]["updated_at"], second["updated_at"]);
+    assert_eq!(from1[0]["composed"], false);
+    assert_eq!(from1[0]["source"], "own");
+    assert_eq!(from1[0]["record"], base);
     assert_eq!(from1[0]["registered_device_id"], "kiosk-1");
     let from2 = list_from(Some("kiosk-2")).await;
-    assert_eq!(from2[0]["record"], mixed(&rec2b, &base));
-    // 自分の記録が無い端末には新しい順の 2 つ
+    assert_eq!(from2[0]["composed"], false);
+    assert_eq!(from2[0]["source"], "own");
+    assert_eq!(from2[0]["record"], rec2b);
+    assert_eq!(from2[0]["updated_at"], second["updated_at"]);
+    // 自分の記録が無い端末には、基より新しい他の端末の記録 (引き継ぎ)
     let from9 = list_from(Some("kiosk-9")).await;
-    assert_eq!(from9[0]["record"], mixed(&rec2b, &base));
+    assert_eq!(from9[0]["source"], "other");
+    assert_eq!(from9[0]["source_device_id"], "kiosk-2");
+    assert_eq!(from9[0]["record"], rec2b);
+    // 古いアプリの pick は読んで捨てる
+    let (status, with_pick) = send_from(
+        r,
+        a,
+        "kiosk-9",
+        "GET",
+        "/vein/module-templates?pick=own",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{with_pick}");
+    assert_eq!(with_pick["templates"][0], from9[0]);
 
-    // 3 台目を足すと、他は最新の kiosk-3 になる
+    // 3 台目を足すと、自分の記録が無い端末の引き継ぎ元は最新の kiosk-3 になる。自分の記録がある端末は変わらない
     assert_eq!(
         put_device("kiosk-3", yamada, rec3.clone()).await.0,
         StatusCode::OK
     );
-    assert_eq!(
-        list_from(Some("kiosk-1")).await[0]["record"],
-        mixed(&base, &rec3)
-    );
-    assert_eq!(
-        list_from(Some("kiosk-2")).await[0]["record"],
-        mixed(&rec2b, &rec3)
-    );
+    assert_eq!(list_from(Some("kiosk-1")).await[0]["record"], base);
+    assert_eq!(list_from(Some("kiosk-2")).await[0]["record"], rec2b);
+    let from9 = list_from(Some("kiosk-9")).await;
+    assert_eq!(from9[0]["record"], rec3);
+    assert_eq!(from9[0]["source_device_id"], "kiosk-3");
 
     // 入れ替え (rotate): 承認済みの module の行が無い乗務員・別テナントには入れ替えず、履歴も足さない
     for (t, id) in [(a, suzuki), (a, sato), (b, yamada)] {
@@ -1925,8 +1932,7 @@ async fn device_registration_auto_approves_or_waits_per_device() {
     assert_eq!(from_seat, listed[1..]);
     // その端末へは承認済みの記録 (乗務員の記録) を配り、自動承認の端末へはその端末の記録を配る
     let served = |device: &'static str| async move {
-        let (status, v) =
-            send_from(r, a, device, "GET", "/vein/module-templates?pick=own", None).await;
+        let (status, v) = send_from(r, a, device, "GET", "/vein/module-templates", None).await;
         assert_eq!(status, StatusCode::OK, "{v}");
         v["templates"]
             .as_array()
