@@ -1272,6 +1272,17 @@ pub async fn list_record_trims(
         .collect())
 }
 
+/// [`sql::RECORD_TRIMS_OF_TENANT`]。
+pub async fn record_trims_of_tenant(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+) -> Result<Vec<RecordTrimRow>, tokio_postgres::Error> {
+    let rows = tx
+        .query_typed(sql::RECORD_TRIMS_OF_TENANT, &[(&tenant_id, Type::UUID)])
+        .await?;
+    Ok(rows.iter().map(record_trim_row).collect())
+}
+
 /// [`sql::RECORD_TRIMS_OF_EMPLOYEE`]。
 pub async fn record_trims_of_employee(
     tx: &TenantTx<'_>,
@@ -2336,6 +2347,16 @@ impl VeinTemplatesRepository for PgVeinTemplates {
         client
             .tenant_tx(tenant_id, move |tx| {
                 Box::pin(async move { list_record_trims(tx, tenant_id).await })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn record_trims_of_tenant(&self, tenant_id: Uuid) -> Result<Vec<RecordTrimRow>, DbError> {
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move { record_trims_of_tenant(tx, tenant_id).await })
             })
             .await
             .map_err(db_err)

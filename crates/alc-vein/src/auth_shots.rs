@@ -993,10 +993,12 @@ fn serve_one(
         .iter()
         .filter(|d| d.employee_id == base.employee_id)
         .collect();
-    let trim = trims
+    // その人の印 (どの端末のものでも。引き継ぎ元の端末の印も配る記録を選ぶのに使う)
+    let mine: Vec<&RecordTrimRow> = trims
         .iter()
-        .find(|t| t.employee_id == base.employee_id && t.device_id == device_id);
-    serve_for_device(base, &own, device_id, trim).record
+        .filter(|t| t.employee_id == base.employee_id)
+        .collect();
+    serve_for_device(base, &own, device_id, &mine).record
 }
 
 /// 鍵が取れていない (worker が Secrets Store から取れなかった)。保存も判定し直しもしない。
@@ -1038,12 +1040,12 @@ async fn post_auth_shot(
         .list_device_records(tenant_id)
         .await
         .map_err(|e| internal_error("vein auth_shot list_device_records", e))?;
-    // その端末で本を抜いた記録が効いていれば、端末が持っているのはそれ (Refs ippoan/alc-app#745)
+    // その端末 (引き継いでいる端末なら引き継ぎ元) で本を抜いた記録が効いていれば、端末が持っているのはそれ (Refs ippoan/alc-app#745)
     let trims = state
         .templates
-        .record_trims_on_device(tenant_id, &device_id)
+        .record_trims_of_tenant(tenant_id)
         .await
-        .map_err(|e| internal_error("vein auth_shot record_trims_on_device", e))?;
+        .map_err(|e| internal_error("vein auth_shot record_trims_of_tenant", e))?;
     let served = served_record(&bases, &devices, body.employee_id, &device_id, &trims);
     let judgment = judge_self(
         body.employee_id,

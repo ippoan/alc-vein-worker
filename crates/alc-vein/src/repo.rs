@@ -764,6 +764,14 @@ pub mod sql {
     WHERE t.tenant_id = $1 AND t.device_id = $2 AND t.reverted_at IS NULL AND e.deleted_at IS NULL
     ORDER BY t.created_at, t.id"#;
 
+    /// テナント全体の、効いている「本を抜いた記録」(生きている社員の分。古い順)。
+    /// $1 tenant_id → [`RECORD_TRIMS_ON_DEVICE`] と同じ列。
+    pub const RECORD_TRIMS_OF_TENANT: &str = r#"SELECT t.id, t.employee_id, t.device_id, t.removed_indexes, t.trimmed_record, t.created_at, t.created_by_user_id
+    FROM vein_record_trims t
+    JOIN employees e ON e.id = t.employee_id AND e.tenant_id = t.tenant_id
+    WHERE t.tenant_id = $1 AND t.reverted_at IS NULL AND e.deleted_at IS NULL
+    ORDER BY t.created_at, t.id"#;
+
     /// 乗務員 $2 について、効いている「本を抜いた記録」を端末ごとに (生きている社員の分。古い順)。
     /// $1 tenant_id / $2 employee_id → [`RECORD_TRIMS_ON_DEVICE`] と同じ列。
     pub const RECORD_TRIMS_OF_EMPLOYEE: &str = r#"SELECT t.id, t.employee_id, t.device_id, t.removed_indexes, t.trimmed_record, t.created_at, t.created_by_user_id
@@ -1085,6 +1093,10 @@ pub trait VeinTemplatesRepository: Send + Sync {
 
     /// テナントの効いている「本を抜いた記録」の一覧 (新しい順。記録は返さない)。
     async fn list_record_trims(&self, tenant_id: Uuid) -> Result<Vec<RecordTrimItem>, DbError>;
+
+    /// テナント全体の、効いている「本を抜いた記録」(記録つき。生きている社員だけ。古い順)。
+    /// 端末へ配る記録を選ぶとき、引き継ぎ元の端末の印も見るために全端末ぶんを 1 回で引く。
+    async fn record_trims_of_tenant(&self, tenant_id: Uuid) -> Result<Vec<RecordTrimRow>, DbError>;
 
     /// 乗務員 `employee_id` について、効いている「本を抜いた記録」を端末ごとに (古い順)。
     async fn record_trims_of_employee(

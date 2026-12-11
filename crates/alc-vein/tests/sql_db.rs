@@ -2797,6 +2797,12 @@ async fn enrolling_captures_and_record_trims() {
         r.record_trims_on_device(t, "kiosk-1").await.unwrap(),
         vec![second.clone(), third.clone()]
     );
+    // テナント全体 (端末をまたいで古い順。記録つき。別のテナントからは見えない)
+    assert_eq!(
+        r.record_trims_of_tenant(t).await.unwrap(),
+        vec![second.clone(), third.clone(), fourth.clone()]
+    );
+    assert!(r.record_trims_of_tenant(other).await.unwrap().is_empty());
     let list = r.list_record_trims(t).await.unwrap();
     let ids: Vec<Uuid> = list.iter().map(|x| x.id).collect();
     assert_eq!(ids, vec![fourth.id, third.id, second.id]);
@@ -2869,6 +2875,14 @@ async fn enrolling_captures_and_record_trims() {
         .unwrap()
         .is_empty());
     assert!(repo.inner.list_record_trims(t).await.unwrap().is_empty());
+    // 戻した行 (second) と削除された人 (yamada) の行は読まない
+    assert!(repo
+        .inner
+        .record_trims_of_tenant(t)
+        .await
+        .unwrap()
+        .iter()
+        .all(|x| x.employee_id != yamada && x.id != second.id));
     repo.close().await;
 }
 
