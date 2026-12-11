@@ -494,27 +494,11 @@ impl VeinTemplatesRepository for FakeRepo {
 
     async fn capture_mark_decision(
         &self,
-        tenant_id: Uuid,
-        device_id: &str,
-        captured_at: DateTime<Utc>,
+        _tenant_id: Uuid,
     ) -> Result<crate::capture_mark_alert::Decision, DbError> {
         self.check_shots("capture_mark_decision")?;
-        // 本物は SQL (tests/sql_db.rs)。fake は保存した記録から同じ JST の日で数える (今回の分を含む)
-        let day = |at: DateTime<Utc>| at.with_timezone(&crate::report::jst()).date_naive();
-        let marked = self
-            .match_events
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(t, e)| {
-                *t == tenant_id
-                    && e.device_id == device_id
-                    && (e.bh.is_some() || e.bl.is_some())
-                    && day(e.captured_at) == day(captured_at)
-            })
-            .count();
         let emails = self.recipients.lock().unwrap().clone();
-        if marked > 1 || emails.is_empty() {
+        if emails.is_empty() {
             return Ok(crate::capture_mark_alert::Decision::Quiet);
         }
         Ok(crate::capture_mark_alert::Decision::Send { emails })
@@ -6484,7 +6468,7 @@ async fn post_marked_event(
 }
 
 #[tokio::test]
-async fn capture_mark_alert_mails_once_per_device_per_japan_day() {
+async fn capture_mark_alert_mails_every_marked_event() {
     let (repo, mailer) = alert_repo();
     let labels: SharedDeviceLabels = Arc::new(FakeLabels {
         names: Some(vec![("kiosk-1", "事務所\n一階")]),
@@ -6518,18 +6502,20 @@ async fn capture_mark_alert_mails_once_per_device_per_japan_day() {
              赤外 (ir): 20\n\
              枚数 (frames): 4\n\
              firmware: v1.2.3 x\n\n\
-             印の意味は確定していません (明るすぎ・暗すぎの印と推定)。この端末からは、今日はこれ以降このメールを送りません。\n"
+             印の意味は確定していません (明るすぎ・暗すぎの印と推定)。\n"
         );
     }
-    // 同じ端末の同じ日 (JST 23:59 = UTC 14:59) の 2 回目は送らない
-    post_marked_event(&repo, "kiosk-1", "2026-11-09T14:59:00Z", Some(5), None).await;
-    assert_eq!(mailer.sent.lock().unwrap().len(), 1);
-    // 別の端末は別に 1 通
-    post_marked_event(&repo, "kiosk-2", "2026-11-09T02:00:00Z", Some(5), Some(1)).await;
+    // 同じ端末の同じ日の 2 回目・3 回目も、そのたびに 1 通 (端末・日で絞らない)
+    post_marked_event(&repo, "kiosk-1", "2026-11-09T01:02:00Z", Some(5), None).await;
     assert_eq!(mailer.sent.lock().unwrap().len(), 2);
-    // 日をまたいだ (JST 翌日 0:00 = UTC 15:00) らまた 1 通
-    post_marked_event(&repo, "kiosk-1", "2026-11-09T15:00:00Z", Some(5), None).await;
+    post_marked_event(&repo, "kiosk-1", "2026-11-09T14:59:00Z", Some(5), None).await;
     assert_eq!(mailer.sent.lock().unwrap().len(), 3);
+    // 別の端末も 1 通
+    post_marked_event(&repo, "kiosk-2", "2026-11-09T02:00:00Z", Some(5), Some(1)).await;
+    assert_eq!(mailer.sent.lock().unwrap().len(), 4);
+    // 印の無い記録はその後も送らない
+    post_marked_event(&repo, "kiosk-1", "2026-11-09T03:00:00Z", None, None).await;
+    assert_eq!(mailer.sent.lock().unwrap().len(), 4);
 }
 
 #[tokio::test]
