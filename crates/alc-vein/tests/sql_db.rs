@@ -1566,6 +1566,42 @@ async fn auth_shots_are_inserted_listed_and_kept_within_the_tenant() {
     assert_eq!((item.id, item.employee_id), (shot.id, yamada));
     // 社員 ID だけでなく名前も添える
     assert_eq!(item.employee_name.as_deref(), Some("山田"));
+    // 端末ごとの認証の一覧 (タイムカード): その日の範囲・端末で絞り、名前を添える
+    let day_from = item.created_at - chrono::Duration::hours(1);
+    let day_to = item.created_at + chrono::Duration::hours(1);
+    let log = r
+        .list_auth_log(a, day_from, day_to, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(log.len(), 1);
+    assert_eq!(
+        (log[0].at, log[0].device_id.as_str(), log[0].employee_id),
+        (item.created_at, "kiosk-1", yamada)
+    );
+    assert_eq!(log[0].employee_name.as_deref(), Some("山田"));
+    assert_eq!(log[0].module_result, "IDENTIFIED");
+    assert_eq!(log[0].device_name, "");
+    let other_device = r
+        .list_auth_log(a, day_from, day_to, Some("kiosk-2".into()), 10)
+        .await
+        .unwrap();
+    assert_eq!(other_device, vec![]);
+    let same_device = r
+        .list_auth_log(a, day_from, day_to, Some("kiosk-1".into()), 10)
+        .await
+        .unwrap();
+    assert_eq!(same_device, log);
+    let later = r
+        .list_auth_log(a, day_to, day_to + chrono::Duration::hours(1), None, 10)
+        .await
+        .unwrap();
+    assert_eq!(later, vec![]);
+    assert_eq!(
+        r.list_auth_log(b, day_from, day_to, None, 10)
+            .await
+            .unwrap(),
+        vec![]
+    );
     assert_eq!(item.device_id, "kiosk-1");
     assert_eq!(item.firmware.as_deref(), Some("fw-1.2"));
     assert_eq!(
