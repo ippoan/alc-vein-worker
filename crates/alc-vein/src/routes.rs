@@ -458,6 +458,8 @@ struct MatchEventBody {
     ident_ms: Option<i64>,
     error: Option<String>,
     firmware: Option<String>,
+    bh: Option<i64>,
+    bl: Option<i64>,
     captured_at: DateTime<Utc>,
 }
 
@@ -549,6 +551,8 @@ async fn post_match_event(
         xg: match_event_int(body.xg)?,
         ident_ms: match_event_int(body.ident_ms)?,
         error: match_event_text(body.error)?,
+        bh: match_event_int(body.bh)?,
+        bl: match_event_int(body.bl)?,
         captured_at: body.captured_at,
     };
     state
@@ -566,6 +570,7 @@ async fn post_match_event(
         )
         .await;
     }
+    crate::capture_mark_alert::notify(&state, tenant_id, &event).await;
     Ok((StatusCode::CREATED, Json(json!({}))))
 }
 

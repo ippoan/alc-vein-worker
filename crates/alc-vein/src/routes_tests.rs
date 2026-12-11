@@ -457,6 +457,34 @@ impl VeinTemplatesRepository for FakeRepo {
         Ok(Decision::Send { hits, emails })
     }
 
+    async fn capture_mark_decision(
+        &self,
+        tenant_id: Uuid,
+        device_id: &str,
+        captured_at: DateTime<Utc>,
+    ) -> Result<crate::capture_mark_alert::Decision, DbError> {
+        self.check_shots("capture_mark_decision")?;
+        // 本物は SQL (tests/sql_db.rs)。fake は保存した記録から同じ JST の日で数える (今回の分を含む)
+        let day = |at: DateTime<Utc>| at.with_timezone(&crate::report::jst()).date_naive();
+        let marked = self
+            .match_events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(t, e)| {
+                *t == tenant_id
+                    && e.device_id == device_id
+                    && (e.bh.is_some() || e.bl.is_some())
+                    && day(e.captured_at) == day(captured_at)
+            })
+            .count();
+        let emails = self.recipients.lock().unwrap().clone();
+        if marked > 1 || emails.is_empty() {
+            return Ok(crate::capture_mark_alert::Decision::Quiet);
+        }
+        Ok(crate::capture_mark_alert::Decision::Send { emails })
+    }
+
     async fn enroll_report_context(
         &self,
         _tenant_id: Uuid,
@@ -5816,6 +5844,8 @@ async fn match_event_is_saved_with_every_field() {
         "xg": 1018,
         "ident_ms": 200,
         "error": "none",
+        "bh": 7,
+        "bl": 0,
         "firmware": "v1.2.3",
         "captured_at": "2026-11-09T01:02:03Z",
         "unknown_field": "無視する",
@@ -5850,6 +5880,8 @@ async fn match_event_is_saved_with_every_field() {
             xg: Some(1018),
             ident_ms: Some(200),
             error: Some("none".into()),
+            bh: Some(7),
+            bl: Some(0),
             captured_at: "2026-11-09T01:02:03Z".parse().unwrap(),
         }
     );
@@ -5910,6 +5942,8 @@ async fn match_event_checks_the_input() {
         ("frames", json!(-1)),
         ("xg", json!(-1)),
         ("ident_ms", json!(100_001)),
+        ("bh", json!(-1)),
+        ("bl", json!(100_001)),
     ];
     for (key, value) in bad {
         let mut body = ok();
@@ -6267,6 +6301,118 @@ async fn mismatch_alert_never_fails_the_endpoint() {
         StatusCode::CREATED
     );
     assert_eq!(repo.match_events.lock().unwrap().len(), 3);
+}
+
+/// 撮影の印 bH / bL つきの照合の記録を送る (`bh`・`bl` は無ければ省く)
+async fn post_marked_event(
+    repo: &Arc<FakeRepo>,
+    device: &str,
+    at: &str,
+    bh: Option<i64>,
+    bl: Option<i64>,
+) -> StatusCode {
+    let mut body = json!({
+        "mode": "identify",
+        "result": "IDENTIFIED",
+        "gray": 61,
+        "ir": 20,
+        "frames": 4,
+        "firmware": "v1.2.3\nx",
+        "captured_at": at,
+    });
+    body["bh"] = json!(bh);
+    body["bl"] = json!(bl);
+    post_match_event(repo, Some(device.as_bytes()), body)
+        .await
+        .0
+}
+
+#[tokio::test]
+async fn capture_mark_alert_mails_once_per_device_per_japan_day() {
+    let (repo, mailer) = alert_repo();
+    let labels: SharedDeviceLabels = Arc::new(FakeLabels {
+        names: Some(vec![("kiosk-1", "事務所\n一階")]),
+        ..Default::default()
+    });
+    *repo.labels.lock().unwrap() = Some(labels);
+    // 印が無い記録は送らない (bh・bl とも省略 / null)
+    post_marked_event(&repo, "kiosk-1", "2026-11-09T01:00:00Z", None, None).await;
+    assert!(mailer.sent.lock().unwrap().is_empty());
+    // bl だけ入っていても 1 通 (JST 10:01:00)
+    assert_eq!(
+        post_marked_event(&repo, "kiosk-1", "2026-11-09T01:01:00Z", None, Some(3)).await,
+        StatusCode::CREATED
+    );
+    {
+        let sent = mailer.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].to, "a@example.com");
+        assert_eq!(
+            sent[0].subject,
+            "指静脈: 撮影の印 bH/bL が出ました (事務所 一階)"
+        );
+        assert_eq!(
+            sent[0].body,
+            "端末 事務所 一階 で、指静脈の撮影に印 (bH / bL) が出ました。\n\n\
+             時刻 (JST): 2026-11-09 10:01:00\n\
+             bH: -\n\
+             bL: 3\n\
+             結果: IDENTIFIED\n\
+             明るさ (gray): 61\n\
+             赤外 (ir): 20\n\
+             枚数 (frames): 4\n\
+             firmware: v1.2.3 x\n\n\
+             印の意味は確定していません (明るすぎ・暗すぎの印と推定)。この端末からは、今日はこれ以降このメールを送りません。\n"
+        );
+    }
+    // 同じ端末の同じ日 (JST 23:59 = UTC 14:59) の 2 回目は送らない
+    post_marked_event(&repo, "kiosk-1", "2026-11-09T14:59:00Z", Some(5), None).await;
+    assert_eq!(mailer.sent.lock().unwrap().len(), 1);
+    // 別の端末は別に 1 通
+    post_marked_event(&repo, "kiosk-2", "2026-11-09T02:00:00Z", Some(5), Some(1)).await;
+    assert_eq!(mailer.sent.lock().unwrap().len(), 2);
+    // 日をまたいだ (JST 翌日 0:00 = UTC 15:00) らまた 1 通
+    post_marked_event(&repo, "kiosk-1", "2026-11-09T15:00:00Z", Some(5), None).await;
+    assert_eq!(mailer.sent.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn capture_mark_alert_never_fails_the_endpoint() {
+    let at = "2026-11-09T01:00:00Z";
+    // 送り手が無い: 保存して成功
+    let repo = Arc::new(FakeRepo::default());
+    assert_eq!(
+        post_marked_event(&repo, "kiosk-1", at, Some(1), None).await,
+        StatusCode::CREATED
+    );
+    assert_eq!(repo.match_events.lock().unwrap().len(), 1);
+    // 宛先が無い: 送らない
+    let (repo, mailer) = alert_repo();
+    repo.recipients.lock().unwrap().clear();
+    post_marked_event(&repo, "kiosk-1", at, Some(1), None).await;
+    assert!(mailer.sent.lock().unwrap().is_empty());
+    // 判定が DB エラー: 保存して成功
+    let (repo, mailer) = alert_repo();
+    repo.fail_shot_methods
+        .lock()
+        .unwrap()
+        .push("capture_mark_decision");
+    assert_eq!(
+        post_marked_event(&repo, "kiosk-1", at, Some(1), None).await,
+        StatusCode::CREATED
+    );
+    assert!(mailer.sent.lock().unwrap().is_empty());
+    // メールの失敗: 保存して成功
+    let (repo, _) = alert_repo();
+    let failing: SharedMailer = Arc::new(FakeMailer {
+        fail_to: Some("a@example.com"),
+        ..Default::default()
+    });
+    *repo.mailer.lock().unwrap() = Some(failing);
+    assert_eq!(
+        post_marked_event(&repo, "kiosk-1", at, Some(1), None).await,
+        StatusCode::CREATED
+    );
 }
 
 /// 認証ログの不一致を送る (本人 = `id`)

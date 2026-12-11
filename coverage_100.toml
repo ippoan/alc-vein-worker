@@ -45,3 +45,7 @@ path = "crates/alc-vein/src/report_events.rs"
 # 同じ端末で指静脈の不一致が続いたときの、日報を待たない知らせ (判定の SQL・文面・送信。Refs ippoan/alc-app#813)
 [[files]]
 path = "crates/alc-vein/src/mismatch_alert.rs"
+
+# 撮影の印 bH / bL が入った照合の記録を受けたときの、端末ごと 1 日 1 通のすぐメール (判定の SQL・文面・送信。Refs ippoan/alc-app-s3#352)
+[[files]]
+path = "crates/alc-vein/src/capture_mark_alert.rs"

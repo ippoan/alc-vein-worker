@@ -51,6 +51,7 @@ impl TxOutput for StoredShot {}
 impl TxOutput for AuthShotStatus {}
 impl TxOutput for CollisionNotice {}
 impl TxOutput for crate::mismatch_alert::Decision {}
+impl TxOutput for crate::capture_mark_alert::Decision {}
 impl TxOutput for crate::enroll_report::Context {}
 impl TxOutput for DeviceExclusionItem {}
 impl TxOutput for BiometricConsentItem {}
@@ -420,6 +421,8 @@ pub async fn insert_match_event(
             (&e.ident_ms, Type::INT4),
             (&e.error, Type::TEXT),
             (&e.captured_at, Type::TIMESTAMPTZ),
+            (&e.bh, Type::INT4),
+            (&e.bl, Type::INT4),
         ],
     )
     .await?;
@@ -1856,6 +1859,24 @@ impl VeinTemplatesRepository for PgVeinTemplates {
                 Box::pin(async move {
                     crate::mismatch_alert::lookup(tx, tenant_id, source, &device_id, anchor, now)
                         .await
+                })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn capture_mark_decision(
+        &self,
+        tenant_id: Uuid,
+        device_id: &str,
+        captured_at: DateTime<Utc>,
+    ) -> Result<crate::capture_mark_alert::Decision, DbError> {
+        let device_id = device_id.to_owned();
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move {
+                    crate::capture_mark_alert::lookup(tx, tenant_id, &device_id, captured_at).await
                 })
             })
             .await

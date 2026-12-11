@@ -18,6 +18,7 @@
 //! - 日報の照合・覚えの確かめの節 ([`report_events`]): 端末が送る照合 1 回ごとの記録 (`POST /vein/match-events`) の集計と文面
 
 pub mod auth_shots;
+pub mod capture_mark_alert;
 pub mod enroll_report;
 pub mod generations;
 pub mod matcher;
