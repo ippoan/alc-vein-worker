@@ -43,6 +43,9 @@ pub struct NewMatchEvent {
     pub xg: Option<i32>,
     pub ident_ms: Option<i32>,
     pub error: Option<String>,
+    /// 撮影の印 bH / bL (意味は未確定。入っていたらすぐメール。[`crate::capture_mark_alert`])
+    pub bh: Option<i32>,
+    pub bl: Option<i32>,
     pub captured_at: DateTime<Utc>,
 }
 
@@ -564,13 +567,13 @@ pub mod sql {
     /// $1 tenant_id / $2 device_id / $3 firmware / $4 mode / $5 expected_employee_id / $6 result / $7 slot /
     /// $8 slot_employee_id / $9 via / $10 rule / $11 score / $12 threshold / $13 thresholds / $14 fv_slot /
     /// $15 fp_slot / $16 fv_score / $17 learned_slot / $18 gray / $19 ir / $20 frames / $21 xg / $22 ident_ms /
-    /// $23 error / $24 captured_at。
+    /// $23 error / $24 captured_at / $25 bh / $26 bl。
     pub const INSERT_MATCH_EVENT: &str = r#"INSERT INTO alc_api.vein_match_events
         (tenant_id, device_id, firmware, mode, expected_employee_id, result, slot, slot_employee_id, via, rule,
          score, threshold, thresholds, fv_slot, fp_slot, fv_score, learned_slot, gray, ir, frames, xg, ident_ms,
-         error, captured_at)
+         error, captured_at, bh, bl)
     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22,
-            $23, $24)"#;
+            $23, $24, $25, $26)"#;
 
     /// 覚えの確かめ 1 回を 1 行足す (study-check が判定したたびに)。
     /// $1 tenant_id / $2 device_id / $3 slot / $4 employee_id / $5 keep / $6 learned / $7 passed / $8 owner_failed /
@@ -1051,6 +1054,14 @@ pub trait VeinTemplatesRepository: Send + Sync {
         anchor: DateTime<Utc>,
         now: DateTime<Utc>,
     ) -> Result<crate::mismatch_alert::Decision, DbError>;
+
+    /// 撮影の印 bH / bL の入った記録を保存した後、端末ごと 1 日 1 通のすぐメールを送るか ([`crate::capture_mark_alert`])。
+    async fn capture_mark_decision(
+        &self,
+        tenant_id: Uuid,
+        device_id: &str,
+        captured_at: DateTime<Utc>,
+    ) -> Result<crate::capture_mark_alert::Decision, DbError>;
 
     /// 登録の結果のメール ([`crate::enroll_report`]) の材料: `ids` のうち生きている社員の氏名と、日報と同じ宛先。
     async fn enroll_report_context(

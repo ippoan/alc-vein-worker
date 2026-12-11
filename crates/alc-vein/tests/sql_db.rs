@@ -3109,6 +3109,8 @@ async fn match_events_feed_the_report_and_are_purged_after_90_days() {
         xg: Some(876),
         ident_ms: Some(1800),
         error: None,
+        bh: None,
+        bl: None,
         captured_at: at.parse().unwrap(),
     };
     let study = |employee_id: Uuid| NewStudyCheckEvent {
@@ -3358,6 +3360,8 @@ async fn mismatch_decision_counts_the_same_source_on_the_same_device_within_ten_
         xg: None,
         ident_ms: None,
         error: None,
+        bh: None,
+        bl: None,
         captured_at: at,
     };
     let repo = db.repo(APP_ROLE).await;
@@ -5527,6 +5531,109 @@ async fn migration_244_moves_old_rows_into_generations_once() {
     // 基 (印つき) と端末の記録は、登録した端末が違うので、どちらも端末ごとの材料に出る
     assert_eq!(served.len(), 2);
     assert!(served.iter().any(|g| g.served_record() == trimmed));
+    repo.close().await;
+    db.shutdown();
+}
+
+/// 撮影の印 bH / bL (Refs ippoan/alc-app-s3#352): 列に保存され、同じテナント・端末・JST の日に印の入った記録が
+/// 今回の 1 件だけのときだけ送る判定になる (日をまたぐ・端末が違う・テナントが違う・宛先が無いときは別に数える)。
+#[tokio::test(flavor = "multi_thread")]
+async fn capture_mark_decision_counts_marked_events_per_device_per_japan_day() {
+    use alc_vein::capture_mark_alert::Decision;
+    use alc_vein::repo::NewMatchEvent;
+    let db = Embedded::start().await;
+    let mut prep = db.client(APP_ROLE).await;
+    let a = tenant(&mut prep.inner, "Mark A").await;
+    let b = tenant(&mut prep.inner, "Mark B").await;
+    prep.close().await;
+    let su = db.superuser().await;
+    // 宛先があるのは A だけ
+    add_report_recipient(&su.inner, a).await;
+    su.close().await;
+
+    let event = |device: &str, at: &str, bh, bl| NewMatchEvent {
+        device_id: device.into(),
+        firmware: None,
+        mode: "identify".into(),
+        expected_employee_id: None,
+        result: "IDENTIFIED".into(),
+        slot: None,
+        slot_employee_id: None,
+        via: None,
+        rule: None,
+        score: None,
+        threshold: None,
+        thresholds: None,
+        fv_slot: None,
+        fp_slot: None,
+        fv_score: None,
+        learned_slot: None,
+        gray: None,
+        ir: None,
+        frames: None,
+        xg: None,
+        ident_ms: None,
+        error: None,
+        bh,
+        bl,
+        captured_at: at.parse().unwrap(),
+    };
+    let repo = db.repo(APP_ROLE).await;
+    let r = &repo.inner;
+    let at = |s: &str| -> chrono::DateTime<chrono::Utc> { s.parse().unwrap() };
+    let send = Decision::Send {
+        emails: vec!["r@example.com".into()],
+    };
+    // JST の 11/9 = UTC 11/8 15:00 〜 11/9 15:00。印の無い記録は数えない
+    r.insert_match_event(a, &event("kiosk-1", "2026-11-09T00:00:00Z", None, None))
+        .await
+        .unwrap();
+    r.insert_match_event(a, &event("kiosk-1", "2026-11-09T01:00:00Z", None, Some(3)))
+        .await
+        .unwrap();
+    assert_eq!(
+        r.capture_mark_decision(a, "kiosk-1", at("2026-11-09T01:00:00Z"))
+            .await
+            .unwrap(),
+        send
+    );
+    // 値は列に入る (0 も入る)
+    r.insert_match_event(a, &event("kiosk-1", "2026-11-09T14:59:00Z", Some(0), None))
+        .await
+        .unwrap();
+    // 同じ日に 2 件目の印 → 送らない
+    assert_eq!(
+        r.capture_mark_decision(a, "kiosk-1", at("2026-11-09T14:59:00Z"))
+            .await
+            .unwrap(),
+        Decision::Quiet
+    );
+    // 日本時間で翌日 (UTC 15:00) の最初の印は送る。別の端末・別のテナントも別に数える
+    r.insert_match_event(a, &event("kiosk-1", "2026-11-09T15:00:00Z", Some(1), None))
+        .await
+        .unwrap();
+    r.insert_match_event(a, &event("kiosk-2", "2026-11-09T01:00:00Z", Some(1), None))
+        .await
+        .unwrap();
+    r.insert_match_event(b, &event("kiosk-1", "2026-11-09T01:00:00Z", Some(1), None))
+        .await
+        .unwrap();
+    for (device, when) in [
+        ("kiosk-1", "2026-11-09T15:00:00Z"),
+        ("kiosk-2", "2026-11-09T01:00:00Z"),
+    ] {
+        assert_eq!(
+            r.capture_mark_decision(a, device, at(when)).await.unwrap(),
+            send
+        );
+    }
+    // 宛先が無いテナントは送らない
+    assert_eq!(
+        r.capture_mark_decision(b, "kiosk-1", at("2026-11-09T01:00:00Z"))
+            .await
+            .unwrap(),
+        Decision::Quiet
+    );
     repo.close().await;
     db.shutdown();
 }
