@@ -30,6 +30,7 @@ use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use alc_core_wasm::DbError;
+use alc_vein::auth_log::AuthLogEntry;
 use alc_vein::auth_shots::{AuthShotStatus, Judgment, NewAuthShot, StoredShot};
 use alc_vein::pg::PgVeinTemplates;
 use alc_vein::repo::{
@@ -202,6 +203,21 @@ impl VeinTemplatesRepository for WorkerVeinTemplatesRepository {
     ) -> Result<Vec<AuthShotStatus>, DbError> {
         self.timed(self.inner.list_auth_shot_status(tenant_id, limit))
             .await
+    }
+
+    async fn list_auth_log(
+        &self,
+        tenant_id: Uuid,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+        device_id: Option<String>,
+        limit: i64,
+    ) -> Result<Vec<AuthLogEntry>, DbError> {
+        self.timed(
+            self.inner
+                .list_auth_log(tenant_id, from, to, device_id, limit),
+        )
+        .await
     }
 
     async fn purge_auth_shots(&self) -> Result<i64, DbError> {

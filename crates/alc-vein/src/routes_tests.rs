@@ -18,6 +18,7 @@ use alc_core_wasm::{AuthUser, DbError, TenantId};
 
 use super::tenant_router;
 use super::{MAX_MODULE_RECORDS, MAX_MODULE_RECORD_BYTES};
+use crate::auth_log::{AuthLogEntry, AUTH_LOG_MAX};
 use crate::auth_shots::{
     self, AuthShotStatus, Judgment, NewAuthShot, StoredJudgment, StoredShot, REJUDGE_LIMIT,
 };
@@ -390,6 +391,39 @@ impl VeinTemplatesRepository for FakeRepo {
                 shot_kind: s.shot_kind.to_string(),
                 captured_at: s.captured_at,
                 created_at: *at,
+            })
+            .collect())
+    }
+
+    async fn list_auth_log(
+        &self,
+        _tenant_id: Uuid,
+        from: DateTime<Utc>,
+        to: DateTime<Utc>,
+        device_id: Option<String>,
+        limit: i64,
+    ) -> Result<Vec<AuthLogEntry>, DbError> {
+        self.check_shots("list_auth_log")?;
+        let employees = self.employees.lock().unwrap();
+        Ok(self
+            .shots
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(s, at)| {
+                *at >= from && *at < to && device_id.as_ref().is_none_or(|d| *d == s.device_id)
+            })
+            .take(limit as usize)
+            .map(|(s, at)| AuthLogEntry {
+                at: *at,
+                device_id: s.device_id.clone(),
+                device_name: String::new(),
+                employee_id: s.employee_id,
+                employee_name: employees
+                    .iter()
+                    .find(|(id, _)| *id == s.employee_id)
+                    .map(|(_, n)| n.clone()),
+                module_result: s.module_result.clone(),
             })
             .collect())
     }
@@ -3804,6 +3838,127 @@ async fn list_auth_shots_is_developer_only_newest_first_and_never_returns_the_sh
         .unwrap()
         .push("list_auth_shot_status");
     let (status, _) = as_developer(&repo, "GET", "/vein/auth-shots", Value::Null).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+#[tokio::test]
+async fn auth_log_lists_who_authenticated_when_per_device_for_admins_and_developers() {
+    let repo = Arc::new(FakeRepo::default());
+    let id = enrolled_7(&repo);
+    let stranger = Uuid::new_v4();
+    post_shot(&repo, shot_body(id, &chara_shot(7))).await;
+    call_full(
+        &repo,
+        None,
+        &[("x-device-id", b"alarm-0a1b")],
+        "POST",
+        "/vein/auth-shots",
+        shot_body(id, &chara_shot(7)),
+    )
+    .await;
+    // 後から名簿から消えた乗務員の行も出す (名前は null)
+    let (mut gone, at) = repo.shots.lock().unwrap()[0].clone();
+    gone.employee_id = stranger;
+    repo.shots
+        .lock()
+        .unwrap()
+        .push((gone, at + chrono::Duration::milliseconds(1)));
+    assert_eq!(repo.shots.lock().unwrap().len(), 3);
+    // 偽の repo は保存時刻を過去の固定の時刻にするので、今日の時刻 (順は保つ) に置き直す
+    let now = Utc::now();
+    for (i, (_, at)) in repo.shots.lock().unwrap().iter_mut().enumerate() {
+        *at = now + chrono::Duration::milliseconds(i as i64);
+    }
+
+    // 管理者でも開発者でもなければ 403
+    for role in [None, Some("viewer")] {
+        let (status, _) = call_full(&repo, role, &[], "GET", "/vein/auth-log", Value::Null).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{role:?}");
+    }
+    // 開発者 (MCP) は role が無くても見られる
+    let (status, v) = call_full(&repo, None, &[DEV], "GET", "/vein/auth-log", Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["entries"].as_array().unwrap().len(), 3);
+
+    // 管理者 (画面)。日付を省くと今日、古い順、端末名は引けなければ id の先頭
+    let (status, v) = call_full(
+        &repo,
+        Some("admin"),
+        &[],
+        "GET",
+        "/vein/auth-log",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let today = crate::report::today(Utc::now()).to_string();
+    assert_eq!(v["day"], json!(today));
+    assert_eq!(v["device_id"], Value::Null);
+    assert_eq!(v["more"], json!(false));
+    let entries = v["entries"].as_array().unwrap();
+    let devices: Vec<&str> = entries
+        .iter()
+        .map(|e| e["device_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(devices, ["kiosk-1", "alarm:0a1b", "kiosk-1"]);
+    assert_eq!(entries[0]["employee_name"], "山田");
+    assert_eq!(entries[0]["employee_id"], json!(id));
+    assert_eq!(entries[0]["module_result"], "IDENTIFIED");
+    assert_eq!(entries[0]["device_name"], "kiosk-1");
+    assert_eq!(entries[2]["employee_name"], Value::Null);
+    assert!(entries
+        .iter()
+        .all(|e| e.get("shot").is_none() && e.get("judgment").is_none()));
+
+    // 端末で絞る (ハイフンの形も保存の形にそろえる)。端末名は引き手の名前
+    let labels = Arc::new(FakeLabels {
+        names: Some(vec![("alarm:0a1b", "事務所の端末")]),
+        ..Default::default()
+    });
+    let shared_labels: SharedDeviceLabels = labels.clone();
+    *repo.labels.lock().unwrap() = Some(shared_labels);
+    let uri = format!("/vein/auth-log?day={today}&device_id=alarm-0a1b");
+    let (status, v) = as_developer(&repo, "GET", &uri, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["device_id"], "alarm:0a1b");
+    let entries = v["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["device_name"], "事務所の端末");
+    assert_eq!(labels.calls.lock().unwrap().len(), 1);
+
+    // 前の日は 0 件 (端末名は引かない)。明日・読めない日・形の違う端末は 400
+    let (status, v) =
+        as_developer(&repo, "GET", "/vein/auth-log?day=2026-01-01", Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["entries"], json!([]));
+    assert_eq!(labels.calls.lock().unwrap().len(), 1);
+    let tomorrow = (crate::report::today(Utc::now()) + chrono::Duration::days(1)).to_string();
+    for (query, word) in [
+        (format!("day={tomorrow}"), "bad_day"),
+        ("day=x".to_string(), "bad_day"),
+        ("device_id=a%20b".to_string(), "bad_device_id"),
+    ] {
+        let uri = format!("/vein/auth-log?{query}");
+        let (status, v) = as_developer(&repo, "GET", &uri, Value::Null).await;
+        assert_eq!(
+            (status, v["error"].as_str()),
+            (StatusCode::BAD_REQUEST, Some(word)),
+            "{query}"
+        );
+    }
+
+    // 上限を超えたら先頭から上限まで + more
+    let (shot, at) = repo.shots.lock().unwrap()[0].clone();
+    repo.shots
+        .lock()
+        .unwrap()
+        .extend(std::iter::repeat_n((shot, at), AUTH_LOG_MAX));
+    let (_, v) = as_developer(&repo, "GET", "/vein/auth-log", Value::Null).await;
+    assert_eq!(v["entries"].as_array().unwrap().len(), AUTH_LOG_MAX);
+    assert_eq!(v["more"], json!(true));
+
+    repo.fail_shot_methods.lock().unwrap().push("list_auth_log");
+    let (status, _) = as_developer(&repo, "GET", "/vein/auth-log", Value::Null).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
 }
 

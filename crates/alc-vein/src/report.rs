@@ -289,7 +289,7 @@ pub fn day_range(day: NaiveDate) -> (DateTime<Utc>, DateTime<Utc>) {
 }
 
 /// `now` (UTC) の日本時間の日付
-fn today(now: DateTime<Utc>) -> NaiveDate {
+pub(crate) fn today(now: DateTime<Utc>) -> NaiveDate {
     now.with_timezone(&jst()).date_naive()
 }
 
