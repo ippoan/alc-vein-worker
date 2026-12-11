@@ -755,6 +755,16 @@ async fn study_check(
                 .await
                 .map_err(|e| internal_error("vein study-check create_generation", e))?
                 .ok_or_else(|| not_found("employee_not_found"))?;
+            mail_grown(
+                &state,
+                tenant_id,
+                &requester,
+                &served.record,
+                &grown.record,
+                employee_id,
+                &created,
+            )
+            .await;
             out["grown"] = json!({
                 "record": grown.record,
                 "updated_at": created.content_version,
@@ -794,6 +804,53 @@ async fn study_check(
         tracing::error!("vein study-check event not saved");
     }
     Ok(Json(out))
+}
+
+/// 同じ人の育った知らせは、この時間に 1 通まで (直前の育った世代の作った時刻から)。
+const GROWN_MAIL_INTERVAL_HOURS: i64 = 1;
+
+/// 育ったことを管理者へメールで知らせる (登録結果のメールと同じ送り手・宛先。生体データは載せない)。
+/// **育てるのを失敗にしない**: 読めない・送れないときはログだけ。同じ人の直前の育った世代が 1 時間以内なら送らない。
+async fn mail_grown(
+    state: &VeinState,
+    tenant_id: Uuid,
+    device_id: &str,
+    before: &str,
+    after: &str,
+    employee_id: Uuid,
+    created: &crate::repo::CreatedGeneration,
+) {
+    let earlier = match state
+        .templates
+        .generations_of_employee(tenant_id, employee_id)
+        .await
+    {
+        Ok(gens) => gens,
+        Err(_) => {
+            tracing::error!("vein grown mail: generations not read");
+            return;
+        }
+    };
+    let since = created.content_version - chrono::Duration::hours(GROWN_MAIL_INTERVAL_HOURS);
+    if earlier
+        .iter()
+        .any(|g| g.origin == ORIGIN_GROW && g.id != created.id && g.created_at > since)
+    {
+        return;
+    }
+    let mail = crate::enroll_report::GrownMail {
+        employee_id,
+        generation: created.generation,
+        before: record_count(before).unwrap_or(0),
+        after: record_count(after).unwrap_or(0),
+        at: created.content_version,
+    };
+    if crate::enroll_report::notify_grown(state, tenant_id, device_id, &mail)
+        .await
+        .is_err()
+    {
+        tracing::error!("vein grown mail not sent");
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
