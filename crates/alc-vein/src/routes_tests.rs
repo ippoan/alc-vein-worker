@@ -24,10 +24,10 @@ use crate::auth_shots::{
 use crate::matcher::{self, synth, MAX_TEMPLATES};
 use crate::mismatch_alert::{Decision, Hit, Source};
 use crate::repo::{
-    ApprovalItem, ApproveByEmployee, BiometricConsentItem, CollisionNotice, ConsentExclusionItem,
-    DeviceApproval, DeviceExclusionItem, DeviceRecordRow, DeviceRecordStateRow, NewMatchEvent,
-    NewStudyCheckEvent, PendingModuleItem, RecordTrimItem, RecordTrimRow, VeinTemplateRow,
-    VeinTemplatesRepository, FORMAT_MODULE, HISTORY_PREVIOUS,
+    ApprovalItem, ApproveByEmployee, BaseRecord, BaseTrimInfo, BiometricConsentItem,
+    CollisionNotice, ConsentExclusionItem, DeviceApproval, DeviceExclusionItem, DeviceRecordRow,
+    DeviceRecordStateRow, NewMatchEvent, NewStudyCheckEvent, PendingModuleItem, RecordTrimItem,
+    RecordTrimRow, VeinTemplateRow, VeinTemplatesRepository, FORMAT_MODULE, HISTORY_PREVIOUS,
 };
 use crate::VeinState;
 
@@ -95,6 +95,8 @@ struct FakeRepo {
     fail_exclusion_methods: Mutex<Vec<&'static str>>,
     /// 本を抜いた記録 (効いている行だけ。元に戻したら消す)
     trims: Mutex<Vec<RecordTrimRow>>,
+    /// 基の記録の本を抜いた跡 (乗務員, 退避した元の記録, 跡)。登録し直したら消える
+    base_trims: Mutex<Vec<(Uuid, String, BaseTrimInfo)>>,
     /// 重複の通知の行に残した A の 1 本 ((A, B, 端末), 記録)
     captures: Mutex<Vec<(CaptureKey, String)>>,
     /// 同意の記録 (乗務員, 文面の版, 端末)。足した順
@@ -203,6 +205,11 @@ impl VeinTemplatesRepository for FakeRepo {
             return Ok(None);
         };
         let now = Utc::now();
+        // 登録し直すと、基の記録の本を抜いた跡と退避した元の記録は消える
+        self.base_trims
+            .lock()
+            .unwrap()
+            .retain(|(e, _, _)| *e != employee_id);
         let mut rows = self.rows.lock().unwrap();
         rows.retain(|r| r.employee_id != employee_id);
         rows.push(VeinTemplateRow {
@@ -255,6 +262,13 @@ impl VeinTemplatesRepository for FakeRepo {
             .map(|r| ApprovalItem {
                 employee_id: r.employee_id,
                 updated_at: r.updated_at,
+                base_trim: self
+                    .base_trims
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|(e, _, _)| *e == r.employee_id)
+                    .map(|(_, _, t)| t.clone()),
             })
             .collect())
     }
@@ -1047,6 +1061,90 @@ impl VeinTemplatesRepository for FakeRepo {
         // その端末の行を先に
         found.sort_by_key(|((_, _, d), _)| d != device_id);
         Ok(found.first().map(|(_, c)| c.clone()))
+    }
+
+    async fn base_record(
+        &self,
+        _tenant_id: Uuid,
+        employee_id: Uuid,
+    ) -> Result<Option<BaseRecord>, DbError> {
+        self.check_exclusion("base_record")?;
+        let approved_module = !self.pending.lock().unwrap().contains(&employee_id)
+            && self.modules.lock().unwrap().contains(&employee_id);
+        let rows = self.rows.lock().unwrap();
+        let row = rows.iter().find(|r| r.employee_id == employee_id);
+        let trims = self.base_trims.lock().unwrap();
+        let trim = trims.iter().find(|(e, _, _)| *e == employee_id);
+        Ok(row.filter(|_| approved_module).map(|r| BaseRecord {
+            template: r.template.clone(),
+            updated_at: r.updated_at,
+            original_record: trim.map(|(_, o, _)| o.clone()),
+            trim: trim.map(|(_, _, t)| t.clone()),
+        }))
+    }
+
+    async fn base_trim(
+        &self,
+        _tenant_id: Uuid,
+        employee_id: Uuid,
+        expected_updated_at: DateTime<Utc>,
+        trimmed_record: &str,
+        removed_indexes: &[i32],
+        trimmed_by_user_id: Uuid,
+    ) -> Result<Option<(DateTime<Utc>, DateTime<Utc>)>, DbError> {
+        self.check_exclusion("base_trim")?;
+        if self.conflict.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        let mut rows = self.rows.lock().unwrap();
+        let Some(row) = rows
+            .iter_mut()
+            .find(|r| r.employee_id == employee_id && r.updated_at == expected_updated_at)
+        else {
+            return Ok(None);
+        };
+        let now = Utc::now();
+        let mut trims = self.base_trims.lock().unwrap();
+        // 退避するのは最初の元の記録だけ (二重に抜いても、元は上書きしない)
+        let original = trims
+            .iter()
+            .find(|(e, _, _)| *e == employee_id)
+            .map_or_else(|| row.template.clone(), |(_, o, _)| o.clone());
+        trims.retain(|(e, _, _)| *e != employee_id);
+        trims.push((
+            employee_id,
+            original,
+            BaseTrimInfo {
+                removed_indexes: removed_indexes.to_vec(),
+                trimmed_at: now,
+                trimmed_by_user_id: Some(trimmed_by_user_id),
+            },
+        ));
+        row.template = trimmed_record.to_owned();
+        row.updated_at = now;
+        Ok(Some((now, now)))
+    }
+
+    async fn base_trim_revert(
+        &self,
+        _tenant_id: Uuid,
+        employee_id: Uuid,
+    ) -> Result<Option<DateTime<Utc>>, DbError> {
+        self.check_exclusion("base_trim_revert")?;
+        let mut trims = self.base_trims.lock().unwrap();
+        let Some(at) = trims.iter().position(|(e, _, _)| *e == employee_id) else {
+            return Ok(None);
+        };
+        let (_, original, _) = trims.remove(at);
+        let now = Utc::now();
+        let mut rows = self.rows.lock().unwrap();
+        let row = rows
+            .iter_mut()
+            .find(|r| r.employee_id == employee_id)
+            .unwrap();
+        row.template = original;
+        row.updated_at = now;
+        Ok(Some(now))
     }
 
     async fn create_record_trim(
@@ -6012,7 +6110,8 @@ async fn enroll_collision_names_the_device_but_links_the_raw_id() {
     );
     assert!(sent[0].body.contains("&device_id=alarm:fedcba9876543210&"));
     assert!(sent[1].body.contains("(端末 Vein Station 01234567)。"));
-    assert!(sent[1].body.contains("&device_id=alarm-0123456789ab&"));
+    // 端末が送るハイフン形は、保存する形 (コロン) にそろえてリンクにも載せる
+    assert!(sent[1].body.contains("&device_id=alarm:0123456789ab&"));
 }
 
 // ---- 重複の相手の記録から紛れた本を抜く (Refs ippoan/alc-app#745) ----
@@ -7442,4 +7541,434 @@ async fn enroll_report_counts_a_failed_send_and_ignores_unfindable_labels() {
             json!({ "sent": false, "delivered": 0, "failed": 1 })
         )
     );
+}
+
+// --- 基の記録から本を抜く (Refs ippoan/alc-app#745) ---
+
+/// 6 本の module の記録: 山田の本 (種 7) の 4 本に、他の人 (種 8) の指が 2 本紛れている (位置 4・5)。
+fn contaminated_6() -> String {
+    template_of_seeds(&[7, 7, 7, 7, 8, 8])
+}
+
+/// 管理者として `POST /vein/templates/{id}/base-trim`。
+async fn base_trim(repo: &Arc<FakeRepo>, id: Uuid, remove: Value) -> (StatusCode, Value) {
+    let uri = format!("/vein/templates/{id}/base-trim");
+    call_as(
+        repo,
+        Some("admin"),
+        "POST",
+        &uri,
+        json!({ "removed_indexes": remove }),
+    )
+    .await
+}
+
+/// 管理者として `GET /vein/templates/{id}/base-trim` (`query` は `?` の後ろ)。
+async fn base_candidates(repo: &Arc<FakeRepo>, id: Uuid, query: &str) -> (StatusCode, Value) {
+    let uri = format!("/vein/templates/{id}/base-trim?{query}");
+    call_as(repo, Some("admin"), "GET", &uri, Value::Null).await
+}
+
+/// 管理者として `POST /vein/templates/{id}/base-trim/revert`。
+async fn base_revert(repo: &Arc<FakeRepo>, id: Uuid) -> (StatusCode, Value) {
+    let uri = format!("/vein/templates/{id}/base-trim/revert");
+    call_as(repo, Some("admin"), "POST", &uri, Value::Null).await
+}
+
+#[tokio::test]
+async fn base_trim_paths_are_admin_only() {
+    let repo = Arc::new(FakeRepo::default());
+    let id = Uuid::new_v4();
+    let (get, trim_uri, revert) = (
+        format!("/vein/templates/{id}/base-trim?partner_id={id}"),
+        format!("/vein/templates/{id}/base-trim"),
+        format!("/vein/templates/{id}/base-trim/revert"),
+    );
+    for role in [None, Some("user")] {
+        for (method, uri, b) in [
+            ("GET", get.as_str(), Value::Null),
+            ("POST", trim_uri.as_str(), json!({ "removed_indexes": [0] })),
+            ("POST", revert.as_str(), Value::Null),
+        ] {
+            let (status, _) = call_as(&repo, role, method, uri, b).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri} {role:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn base_trim_rewrites_the_base_keeps_the_original_and_serves_every_device() {
+    let repo = Arc::new(FakeRepo::default());
+    let original = contaminated_6();
+    let id = approved_module(&repo, "山田", &original, Some("kiosk-1"));
+    let before = repo.rows.lock().unwrap()[0].updated_at;
+
+    // 他の人の指 (位置 4・5) を抜く (同じ位置を重ねても 1 つ)
+    let (status, v) = base_trim(&repo, id, json!([5, 4, 4])).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(
+        (&v["employee_id"], &v["removed_indexes"]),
+        (&json!(id), &json!([4, 5]))
+    );
+    assert!(v["base_trimmed_at"].is_string() && v["updated_at"].is_string());
+    let kept = template_of_seeds(&[7, 7, 7, 7]);
+    let row = repo.rows.lock().unwrap()[0].clone();
+    assert_eq!(count_of(&row.template), 4);
+    assert_eq!(
+        auth_shots::count_passing_entries(&template_of_seeds(&[8]), &row.template),
+        Some((0, 1))
+    );
+    assert_eq!(
+        auth_shots::count_passing_entries(&kept, &row.template),
+        Some((4, 4))
+    );
+    // updated_at を進める (端末の同期が書き直す)。元の記録は退避してある
+    assert!(row.updated_at > before);
+    {
+        let trims = repo.base_trims.lock().unwrap();
+        assert_eq!(trims[0].1, original);
+        assert_eq!(trims[0].2.removed_indexes, vec![4, 5]);
+        assert_eq!(trims[0].2.trimmed_by_user_id, Some(ADMIN_ID));
+    }
+
+    // 配信は基を読むので、どの端末にも (端末の指定が無くても) 抜いた後の記録が行く
+    for device in [&b"kiosk-1"[..], b"kiosk-2"] {
+        let (_, v) = get_modules_as(&repo, device).await;
+        assert_eq!(v["templates"][0]["record"], json!(row.template), "{v}");
+    }
+    let (_, v) = call(&repo, "GET", "/vein/module-templates", Value::Null).await;
+    assert_eq!(v["templates"][0]["record"], json!(row.template));
+
+    // 承認済みの一覧に、抜いている本と時刻が出る (記録は出ない)
+    let (_, v) = list_as_admin(&repo, "approved").await;
+    assert_eq!(v[0]["base_trim"]["removed_indexes"], json!([4, 5]));
+    assert!(v[0]["base_trim"]["trimmed_at"].is_string());
+    assert_eq!(v[0]["base_trim"]["trimmed_by_user_id"], json!(ADMIN_ID));
+    assert_eq!(v[0].get("template"), None);
+
+    // 抜き直すと、退避した元の記録から組み直す (二重に抜かない): 位置 0 だけなら 5 本、元は変わらない
+    let (status, v) = base_trim(&repo, id, json!([0])).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["removed_indexes"], json!([0]));
+    let row = repo.rows.lock().unwrap()[0].clone();
+    assert_eq!(count_of(&row.template), 5);
+    assert_eq!(repo.base_trims.lock().unwrap()[0].1, original);
+    let (_, v) = list_as_admin(&repo, "approved").await;
+    assert_eq!(v[0]["base_trim"]["removed_indexes"], json!([0]));
+
+    // 元に戻す: 退避した元の記録に戻り、updated_at が進み、跡が消える。もう一度は 404
+    let before = row.updated_at;
+    let (status, _) = base_revert(&repo, id).await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let row = repo.rows.lock().unwrap()[0].clone();
+    assert_eq!(row.template, original);
+    assert!(row.updated_at > before);
+    assert!(repo.base_trims.lock().unwrap().is_empty());
+    assert_eq!(
+        error_of(base_revert(&repo, id).await),
+        (StatusCode::NOT_FOUND, json!("base_trim_not_found"))
+    );
+    let (_, v) = list_as_admin(&repo, "approved").await;
+    assert_eq!(v[0].get("base_trim"), None);
+}
+
+#[tokio::test]
+async fn base_trim_enforces_the_limits_and_reports_errors() {
+    let repo = Arc::new(FakeRepo::default());
+    let id = approved_module(&repo, "山田", &contaminated_6(), Some("kiosk-1"));
+    let five = approved_module(&repo, "鈴木", &template_of_seeds(&[1, 2, 3, 4, 5]), None);
+    let junk = approved_module(&repo, "読めない", &record(4), None);
+    let nobody = Uuid::new_v4();
+    let unprocessable = StatusCode::UNPROCESSABLE_ENTITY;
+    let cases = [
+        (id, json!([0, 1, 2]), unprocessable, "too_many_removed"),
+        (id, json!([]), unprocessable, "invalid_remove_indexes"),
+        (id, json!([6]), unprocessable, "invalid_remove_indexes"),
+        // 5 本から 2 本抜くと 3 本しか残らない
+        (five, json!([0, 1]), unprocessable, "too_few_remaining"),
+        (junk, json!([0]), unprocessable, "unreadable_record"),
+        (
+            nobody,
+            json!([0]),
+            StatusCode::NOT_FOUND,
+            "no_approved_module_record",
+        ),
+    ];
+    for (who, remove, status, code) in cases {
+        assert_eq!(
+            error_of(base_trim(&repo, who, remove.clone()).await),
+            (status, json!(code)),
+            "{remove}"
+        );
+    }
+    assert!(repo.base_trims.lock().unwrap().is_empty());
+    // 5 本から 1 本なら 4 本残るので通る
+    assert_eq!(base_trim(&repo, five, json!([0])).await.0, StatusCode::OK);
+    // 承認待ちの行は対象外
+    repo.pending.lock().unwrap().push(id);
+    assert_eq!(
+        error_of(base_trim(&repo, id, json!([4])).await),
+        (StatusCode::NOT_FOUND, json!("no_approved_module_record"))
+    );
+    repo.pending.lock().unwrap().clear();
+    // 読んだ後に登録し直された・他で抜かれた (版が変わった): 409 で何も書かない
+    let original = repo.template_of(id);
+    repo.conflict.store(true, Ordering::SeqCst);
+    assert_eq!(
+        error_of(base_trim(&repo, id, json!([4])).await),
+        (StatusCode::CONFLICT, json!("base_changed"))
+    );
+    repo.conflict.store(false, Ordering::SeqCst);
+    assert_eq!(repo.template_of(id), original);
+    // DB エラーは 500
+    for method in ["base_record", "base_trim"] {
+        repo.fail_exclusion_methods.lock().unwrap().push(method);
+        assert_eq!(
+            base_trim(&repo, id, json!([4])).await.0,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{method}"
+        );
+        repo.fail_exclusion_methods.lock().unwrap().clear();
+    }
+    repo.fail_exclusion_methods
+        .lock()
+        .unwrap()
+        .push("base_trim_revert");
+    assert_eq!(
+        base_revert(&repo, id).await.0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    repo.fail_exclusion_methods.lock().unwrap().clear();
+}
+
+#[tokio::test]
+async fn base_candidates_score_the_original_books_and_show_the_trim() {
+    let repo = Arc::new(FakeRepo::default());
+    let id = approved_module(&repo, "山田", &contaminated_6(), Some("kiosk-1"));
+    let partner = approved_module(&repo, "佐藤", &template_of_seeds(&[8, 8, 8]), None);
+
+    let (status, v) = base_candidates(&repo, id, "").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(
+        (&v["record_kind"], &v["base_trim"], &v["partner_source"]),
+        (&json!("base"), &Value::Null, &Value::Null)
+    );
+    assert_eq!(v["templates"].as_array().unwrap().len(), 6);
+    assert_eq!(v["templates"][4].get("partner"), Some(&Value::Null));
+
+    // 相手 (佐藤の基の記録) との点数: 他の人の指 (位置 4・5) だけが相手に合う
+    let (_, v) = base_candidates(&repo, id, &format!("partner_id={partner}")).await;
+    assert_eq!(v["partner_source"], "record");
+    let matches_partner: Vec<bool> = v["templates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["partner"]["pass"].as_bool().unwrap())
+        .collect();
+    assert_eq!(
+        matches_partner,
+        [false, false, false, false, true, true],
+        "{v}"
+    );
+
+    // 抜いた後も、候補は退避した元の記録の 6 本 (位置は元の中での順) で、抜いている本が base_trim に出る
+    assert_eq!(base_trim(&repo, id, json!([4, 5])).await.0, StatusCode::OK);
+    let (_, v) = base_candidates(&repo, id, "").await;
+    assert_eq!(v["templates"].as_array().unwrap().len(), 6);
+    assert_eq!(v["base_trim"]["removed_indexes"], json!([4, 5]));
+    assert!(v["base_trim"]["trimmed_at"].is_string());
+    assert_eq!(v["base_trim"]["trimmed_by_user_id"], json!(ADMIN_ID));
+
+    // 相手の基の記録が無ければ、重複の通知で撮った 1 本
+    let nobody = Uuid::new_v4();
+    repo.captures
+        .lock()
+        .unwrap()
+        .push(((nobody, id, String::new()), template_of_seeds(&[8])));
+    let (_, v) = base_candidates(&repo, id, &format!("partner_id={nobody}")).await;
+    assert_eq!(v["partner_source"], "capture");
+
+    // 失敗
+    assert_eq!(
+        error_of(base_candidates(&repo, id, &format!("partner_id={id}")).await),
+        (StatusCode::BAD_REQUEST, json!("same_employee"))
+    );
+    assert_eq!(
+        error_of(base_candidates(&repo, nobody, "").await),
+        (StatusCode::NOT_FOUND, json!("no_approved_module_record"))
+    );
+    let junk = approved_module(&repo, "読めない", &record(4), None);
+    assert_eq!(
+        error_of(base_candidates(&repo, junk, "").await),
+        (StatusCode::UNPROCESSABLE_ENTITY, json!("unreadable_record"))
+    );
+    for method in ["base_record", "enrolling_capture"] {
+        repo.fail_exclusion_methods.lock().unwrap().push(method);
+        assert_eq!(
+            base_candidates(&repo, id, &format!("partner_id={nobody}"))
+                .await
+                .0,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{method}"
+        );
+        repo.fail_exclusion_methods.lock().unwrap().clear();
+    }
+    repo.fail.store(true, Ordering::SeqCst);
+    assert_eq!(
+        base_candidates(&repo, id, "").await.0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+}
+
+/// 基を書き換えたときの影響 (1): 自動承認の「他の人」の見比べは、書き換え後の基の記録で照らす。
+#[tokio::test]
+async fn auto_approval_checks_others_against_their_rewritten_base() {
+    let repo = Arc::new(FakeRepo::default());
+    let id = enrolled_7(&repo);
+    // 佐藤の基の記録に、山田の指 (種 7) が 2 本紛れている
+    let other = approved_module(&repo, "佐藤", &template_of_seeds(&[8, 8, 8, 8, 7, 7]), None);
+    let own = template_of_seeds(&[7, 7, 7, 7, 7, 7]);
+    let (_, v) = register_from(&repo, id, b"bp-1", &own).await;
+    assert_eq!(
+        (&v["auto_approved"], &v["auto_approve_blocked"]),
+        (&json!(false), &json!("near_other")),
+        "{v}"
+    );
+    // 佐藤の基から紛れた指を抜くと、同じ登録が自動で承認される
+    assert_eq!(
+        base_trim(&repo, other, json!([4, 5])).await.0,
+        StatusCode::OK
+    );
+    let (_, v) = register_from(&repo, id, b"bp-2", &own).await;
+    assert_eq!(v["auto_approved"], true, "{v}");
+    assert_eq!(v.get("others_people"), None);
+}
+
+/// 基を書き換えたときの影響 (2): 本人の側 (承認済みの記録と合う件の数) も、書き換え後の基の記録で数える。
+#[tokio::test]
+async fn auto_approval_counts_the_owners_matches_against_the_rewritten_base() {
+    let repo = Arc::new(FakeRepo::default());
+    let id = approved_module(&repo, "山田", &template_of_seeds(&[8, 8, 7, 7, 7, 7]), None);
+    let own = template_of_seeds(&[8, 8, 8, 8, 7, 7]);
+    // 本人の基は 2 本が種 8・4 本が種 7。登録した記録 (種 8 が 4 本・種 7 が 2 本) は 6 件とも基のどれかに合う
+    let (_, v) = register_from(&repo, id, b"bp-1", &own).await;
+    assert_eq!(v["matched"], 6, "{v}");
+    // 基の種 8 の 2 本を抜くと、種 8 の 4 件は基に合わなくなる (合うのは種 7 の 2 件)。比べるのは書き換え後の基の記録
+    // (前の登録の端末ごとの記録は外して、基だけで数える)
+    repo.device_records.lock().unwrap().clear();
+    assert_eq!(base_trim(&repo, id, json!([0, 1])).await.0, StatusCode::OK);
+    let (_, v) = register_from(&repo, id, b"bp-2", &own).await;
+    assert_eq!(
+        (
+            &v["matched"],
+            &v["auto_approved"],
+            &v["auto_approve_blocked"]
+        ),
+        (&json!(2), &json!(false), &json!("too_few_matches")),
+        "{v}"
+    );
+}
+
+/// 基を書き換えたときの影響 (3): 端末ごとの本を抜いた記録が効いている端末では、そちらが優先 (今と同じ)。
+#[tokio::test]
+async fn a_per_device_trim_wins_over_the_trimmed_base_on_that_device() {
+    let repo = Arc::new(FakeRepo::default());
+    let id = approved_module(&repo, "山田", &contaminated_6(), Some("kiosk-1"));
+    assert_eq!(
+        trim(&repo, id, "kiosk-1", json!([5])).await.0,
+        StatusCode::OK
+    );
+    let per_device = repo.trims.lock().unwrap()[0].trimmed_record.clone();
+    assert_eq!(base_trim(&repo, id, json!([4, 5])).await.0, StatusCode::OK);
+    let base = repo.template_of(id);
+    assert_ne!(per_device, base);
+    let served = |v: &Value| v["templates"][0].clone();
+    let (_, v) = get_modules_as(&repo, b"kiosk-1").await;
+    assert_eq!(
+        (&served(&v)["record"], &served(&v)["record_kind"]),
+        (&json!(per_device), &json!("trimmed"))
+    );
+    let (_, v) = get_modules_as(&repo, b"kiosk-2").await;
+    assert_eq!(served(&v)["record"], json!(base));
+}
+
+/// 登録し直すと基の記録は新しい記録になり、抜いた跡と退避は消える。
+#[tokio::test]
+async fn re_registering_the_base_clears_the_base_trim() {
+    let repo = Arc::new(FakeRepo::default());
+    let id = approved_module(&repo, "山田", &contaminated_6(), Some("kiosk-1"));
+    assert_eq!(base_trim(&repo, id, json!([4, 5])).await.0, StatusCode::OK);
+    let (status, _) = put_module(&repo, id, &record(3)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(repo.base_trims.lock().unwrap().is_empty());
+}
+
+// --- 端末 ID の表記ゆれ (alarm-<16 進> → alarm:<16 進>) ---
+
+#[test]
+fn normalize_device_id_turns_the_hyphen_form_of_an_alarm_id_into_the_colon_form() {
+    for (input, expected) in [
+        ("alarm-0123abcdEF", "alarm:0123abcdEF"),
+        ("alarm:0123abcd", "alarm:0123abcd"),
+        // 16 進でない・空・別の接頭辞はそのまま
+        ("alarm-xyz", "alarm-xyz"),
+        ("alarm-", "alarm-"),
+        ("kiosk-1", "kiosk-1"),
+        ("bp-1", "bp-1"),
+    ] {
+        assert_eq!(super::normalize_device_id(input), expected, "{input}");
+    }
+}
+
+/// 新しく受け取る端末 ID だけをコロン形にそろえる: 本を抜く・外す印・候補・X-Device-Id。保存済みのハイフン形の行は、
+/// 完全一致のまま (正規化で急に効かない)。
+#[tokio::test]
+async fn new_device_ids_are_stored_in_the_colon_form_and_old_hyphen_rows_stay_inert() {
+    let repo = Arc::new(FakeRepo::default());
+    let (b_record, _) = mixed_b_and_a();
+    let b = approved_module(&repo, "鈴木", &b_record, Some("alarm:0123abcd"));
+    // 以前に保存されたハイフン形の行 (正規化しても、読む側は完全一致なので当たらない)
+    repo.trims.lock().unwrap().push(RecordTrimRow {
+        id: Uuid::new_v4(),
+        employee_id: b,
+        device_id: "alarm-0123abcd".into(),
+        removed_indexes: vec![0],
+        trimmed_record: template_of_seeds(&[99]),
+        created_at: ts(50),
+        created_by_user_id: None,
+    });
+    let (_, v) = get_modules_as(&repo, b"alarm:0123abcd").await;
+    assert_eq!(v["templates"][0]["record"], json!(b_record));
+    assert_eq!(v["trimmed_employee_ids"], json!([]));
+    // ハイフン形の X-Device-Id も、コロン形として読む (保存済みの行には当たらない)
+    let (_, v) = get_modules_as(&repo, b"alarm-0123abcd").await;
+    assert_eq!(v["templates"][0]["record"], json!(b_record));
+
+    // 管理者が送るハイフン形は、コロン形で保存される (本を抜く・候補・外す印)
+    let (status, v) = trim(&repo, b, "alarm-0123abcd", json!([2])).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["device_id"], "alarm:0123abcd");
+    let (_, v) = candidates(&repo, &format!("employee_id={b}&device_id=alarm-0123abcd")).await;
+    assert_eq!(v["device_id"], "alarm:0123abcd");
+    assert_eq!(v["active_trim"]["removed_indexes"], json!([2]));
+    let (_, v) = get_modules_as(&repo, b"alarm:0123abcd").await;
+    assert_eq!(v["trimmed_employee_ids"], json!([b]));
+    let body = json!({ "employee_id": b, "device_id": "alarm-0123abcd" });
+    let (status, v) = call_as(
+        &repo,
+        Some("admin"),
+        "POST",
+        "/vein/device-exclusions",
+        body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["device_id"], "alarm:0123abcd");
+    assert_eq!(
+        repo.exclusions.lock().unwrap()[0].device_id,
+        "alarm:0123abcd"
+    );
+    // 保存済みのハイフン形の行は、そのまま残る
+    let trims = repo.trims.lock().unwrap();
+    assert!(trims.iter().any(|t| t.device_id == "alarm-0123abcd"));
 }
