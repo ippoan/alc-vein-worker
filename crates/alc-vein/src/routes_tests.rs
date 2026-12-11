@@ -26,8 +26,9 @@ use crate::mismatch_alert::{Decision, Hit, Source};
 use crate::repo::{
     ApprovalItem, ApproveByEmployee, BaseRecord, BaseTrimInfo, BiometricConsentItem,
     CollisionNotice, ConsentExclusionItem, DeviceApproval, DeviceExclusionItem, DeviceRecordRow,
-    DeviceRecordStateRow, NewMatchEvent, NewStudyCheckEvent, PendingModuleItem, RecordTrimItem,
-    RecordTrimRow, VeinTemplateRow, VeinTemplatesRepository, FORMAT_MODULE, HISTORY_PREVIOUS,
+    DeviceRecordStateRow, NewMatchEvent, NewStudyCheckEvent, NewSyncReport, PendingModuleItem,
+    RecordTrimItem, RecordTrimRow, SyncReportRow, VeinTemplateRow, VeinTemplatesRepository,
+    FORMAT_MODULE, HISTORY_PREVIOUS,
 };
 use crate::VeinState;
 
@@ -97,6 +98,8 @@ struct FakeRepo {
     trims: Mutex<Vec<RecordTrimRow>>,
     /// 基の記録の本を抜いた跡 (乗務員, 退避した元の記録, 跡)。登録し直したら消える
     base_trims: Mutex<Vec<(Uuid, String, BaseTrimInfo)>>,
+    /// 端末が預けた書き直しの報告 (乗務員, 報告)。(端末, 乗務員) ごとに 1 行
+    sync_reports: Mutex<Vec<(Uuid, SyncReportRow)>>,
     /// 重複の通知の行に残した A の 1 本 ((A, B, 端末), 記録)
     captures: Mutex<Vec<(CaptureKey, String)>>,
     /// 同意の記録 (乗務員, 文面の版, 端末)。足した順
@@ -1211,6 +1214,65 @@ impl VeinTemplatesRepository for FakeRepo {
             .filter(|t| t.device_id == device_id)
             .cloned()
             .collect())
+    }
+
+    async fn record_trims_of_employee(
+        &self,
+        _tenant_id: Uuid,
+        employee_id: Uuid,
+    ) -> Result<Vec<RecordTrimRow>, DbError> {
+        self.check_exclusion("record_trims_of_employee")?;
+        Ok(self
+            .trims
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|t| t.employee_id == employee_id)
+            .cloned()
+            .collect())
+    }
+
+    async fn upsert_sync_report(
+        &self,
+        _tenant_id: Uuid,
+        report: &NewSyncReport,
+    ) -> Result<bool, DbError> {
+        self.check_exclusion("upsert_sync_report")?;
+        if self.name_of(report.employee_id).is_empty() {
+            return Ok(false);
+        }
+        let mut rows = self.sync_reports.lock().unwrap();
+        rows.retain(|(e, r)| !(*e == report.employee_id && r.device_id == report.device_id));
+        rows.push((
+            report.employee_id,
+            SyncReportRow {
+                device_id: report.device_id.clone(),
+                slot: report.slot,
+                record_hash: report.record_hash.clone(),
+                record_updated_at: report.record_updated_at,
+                written_at: report.written_at,
+                reported_at: ts(9000),
+            },
+        ));
+        Ok(true)
+    }
+
+    async fn sync_reports_of_employee(
+        &self,
+        _tenant_id: Uuid,
+        employee_id: Uuid,
+    ) -> Result<Vec<SyncReportRow>, DbError> {
+        self.check_exclusion("sync_reports_of_employee")?;
+        let mut rows: Vec<SyncReportRow> = self
+            .sync_reports
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(e, _)| *e == employee_id)
+            .map(|(_, r)| r.clone())
+            .collect();
+        rows.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+        Ok(rows)
     }
 
     async fn list_record_trims(&self, _tenant_id: Uuid) -> Result<Vec<RecordTrimItem>, DbError> {
@@ -7971,4 +8033,359 @@ async fn new_device_ids_are_stored_in_the_colon_form_and_old_hyphen_rows_stay_in
     // 保存済みのハイフン形の行は、そのまま残る
     let trims = repo.trims.lock().unwrap();
     assert!(trims.iter().any(|t| t.device_id == "alarm-0123abcd"));
+}
+
+// --- 端末へ配っている記録と、端末が書き直した報告 (Refs ippoan/alc-app#745) ---
+
+/// 管理者として `GET /vein/templates/{id}/served-devices` (`query` は `?` の後ろ)。
+async fn served(repo: &Arc<FakeRepo>, id: Uuid, query: &str) -> (StatusCode, Value) {
+    let uri = format!("/vein/templates/{id}/served-devices?{query}");
+    call_as(repo, Some("admin"), "GET", &uri, Value::Null).await
+}
+
+/// 端末 `device` の鍵で `POST /vein/device-sync-reports`。
+async fn post_sync(
+    repo: &Arc<FakeRepo>,
+    device: Option<&[u8]>,
+    body: Value,
+) -> (StatusCode, Value) {
+    let headers: Vec<(&str, &[u8])> = device.map(|d| ("x-device-id", d)).into_iter().collect();
+    call_full(
+        repo,
+        None,
+        &headers,
+        "POST",
+        "/vein/device-sync-reports",
+        body,
+    )
+    .await
+}
+
+fn sync_body(id: Uuid, hash: &str, updated_at: DateTime<Utc>) -> Value {
+    json!({
+        "employee_id": id,
+        "slot": 12,
+        "record_hash": hash,
+        "record_updated_at": updated_at,
+        "written_at": ts(500),
+    })
+}
+
+fn device_of<'a>(v: &'a Value, id: &str) -> &'a Value {
+    v["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["device_id"] == id)
+        .unwrap_or_else(|| panic!("{id} が無い: {v}"))
+}
+
+#[test]
+fn record_hash_is_the_first_six_bytes_of_sha256_in_hex() {
+    // SHA-256("abc") = ba7816bf8f01cfea...
+    assert_eq!(super::record_hash("abc"), "ba7816bf8f01");
+}
+
+#[tokio::test]
+async fn served_devices_is_admin_only_and_validates_the_query() {
+    let repo = Arc::new(FakeRepo::default());
+    let id = approved_module(
+        &repo,
+        "山田",
+        &template_of_seeds(&[7, 7, 7, 7]),
+        Some("kiosk-1"),
+    );
+    let uri = format!("/vein/templates/{id}/served-devices");
+    for role in [None, Some("user")] {
+        let (status, _) = call_as(&repo, role, "GET", &uri, Value::Null).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{role:?}");
+    }
+    assert_eq!(
+        error_of(served(&repo, id, "pick=mix").await),
+        (StatusCode::UNPROCESSABLE_ENTITY, json!("invalid_pick"))
+    );
+    assert_eq!(
+        error_of(served(&repo, id, "device_ids=kiosk-2,bad%20id").await),
+        (StatusCode::UNPROCESSABLE_ENTITY, json!("invalid_device_id"))
+    );
+    // 承認済みの記録が無い乗務員
+    assert_eq!(
+        error_of(served(&repo, Uuid::new_v4(), "").await),
+        (StatusCode::NOT_FOUND, json!("no_approved_module_record"))
+    );
+}
+
+#[tokio::test]
+async fn served_devices_shows_what_each_device_gets_and_whether_the_base_trim_took_effect() {
+    let repo = Arc::new(FakeRepo::default());
+    let original = contaminated_6();
+    let id = approved_module(&repo, "山田", &original, Some("kiosk-1"));
+    let other = approved_module(&repo, "鈴木", &template_of_seeds(&[1, 2, 3, 4]), None);
+
+    // 基は抜いていない: 登録した端末と、一覧で渡した端末は基のまま (6 枚)。報告はまだ無い
+    let (status, v) = served(&repo, id, "device_ids=kiosk-2,,alarm-0123abcd").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["employee_id"], json!(id));
+    assert_eq!(v["base"]["record_count"], json!(6));
+    assert_eq!(v["base"]["base_trim"], Value::Null);
+    let ids: Vec<&str> = v["devices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["device_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["alarm:0123abcd", "kiosk-1", "kiosk-2"]);
+    let d = device_of(&v, "kiosk-2");
+    assert_eq!(d["record_kind"], "base");
+    assert_eq!(d["record_count"], json!(6));
+    assert_eq!(d["removed_indexes"], json!([]));
+    assert_eq!(d["base_trim"], Value::Null);
+    assert_eq!(d["record_hash"], json!(super::record_hash(&original)));
+    assert_eq!(d["sync"]["state"], "none");
+    assert_eq!(d["sync"]["written_at"], Value::Null);
+
+    // 基から 5・6 本目 (位置 4・5) を抜く。端末ごとの記録・印が無い端末は基のまま効いている
+    let (status, _) = base_trim(&repo, id, json!([4, 5])).await;
+    assert_eq!(status, StatusCode::OK);
+    let trimmed_base = repo.template_of(id);
+    let base_updated = repo.rows.lock().unwrap()[0].updated_at;
+    // kiosk-4: 端末ごとの印 (抜いた記録) が優先 = 効いていない
+    let (status, v) = trim(&repo, id, "kiosk-4", json!([0])).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    // kiosk-5: この乗務員を一時的に外している = 何も配らない
+    let body = json!({ "employee_id": id, "device_id": "kiosk-5" });
+    let (status, v) = call_as(
+        &repo,
+        Some("admin"),
+        "POST",
+        "/vein/device-exclusions",
+        body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    // 他の乗務員の印は混ざらない
+    repo.exclusions.lock().unwrap().push(DeviceExclusionItem {
+        id: Uuid::new_v4(),
+        employee_id: other,
+        name: "鈴木".into(),
+        device_id: "kiosk-6".into(),
+        excluded_at: ts(1),
+        excluded_by_user_id: None,
+        reason: None,
+    });
+    // kiosk-2 は、基の版を書いたと報告済み。kiosk-1 は古い版の報告
+    let (status, _) = post_sync(
+        &repo,
+        Some(b"kiosk-2"),
+        sync_body(id, &super::record_hash(&trimmed_base), base_updated),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _) = post_sync(
+        &repo,
+        Some(b"kiosk-1"),
+        sync_body(id, "0123456789ab", ts(1)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, v) = served(&repo, id, "device_ids=kiosk-2,kiosk-4,kiosk-5,kiosk-6").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["base"]["record_count"], json!(4));
+    assert_eq!(v["base"]["base_trim"]["removed_indexes"], json!([4, 5]));
+    // 基のまま (抜いた後の 4 枚)。効いている。報告は配っている版と同じ
+    let d = device_of(&v, "kiosk-2");
+    assert_eq!(d["record_kind"], "base");
+    assert_eq!(d["record_count"], json!(4));
+    assert_eq!(d["removed_indexes"], json!([4, 5]));
+    assert_eq!(
+        d["base_trim"],
+        json!({ "removed_indexes": [4, 5], "effective": true })
+    );
+    assert_eq!(d["sync"]["state"], "synced");
+    assert_eq!(d["sync"]["slot"], json!(12));
+    assert_eq!(d["sync"]["written_at"], json!(ts(500)));
+    // 報告の hash が違う = 古い版
+    let d = device_of(&v, "kiosk-1");
+    assert_eq!(d["record_kind"], "base");
+    assert_eq!(d["sync"]["state"], "stale");
+    assert_eq!(d["sync"]["record_hash"], "0123456789ab");
+    // 端末ごとの印が優先
+    let d = device_of(&v, "kiosk-4");
+    assert_eq!(d["record_kind"], "trimmed");
+    assert_eq!(d["removed_indexes"], json!([0]));
+    assert_eq!(d["record_count"], json!(3));
+    assert_eq!(
+        d["base_trim"],
+        json!({ "removed_indexes": [4, 5], "effective": false, "overridden_by": "device_trim" })
+    );
+    // 外している端末は何も配らない
+    let d = device_of(&v, "kiosk-5");
+    assert_eq!(d["record_kind"], "excluded");
+    assert_eq!(d["record_count"], Value::Null);
+    assert_eq!(d["record_hash"], Value::Null);
+    assert_eq!(d["base_trim"]["effective"], Value::Null);
+    assert_eq!(d["sync"]["state"], "none");
+    // 他の乗務員の印は出ない (基のまま)
+    assert_eq!(device_of(&v, "kiosk-6")["record_kind"], "base");
+
+    // 端末ごとの記録 (kiosk-3 が抜く前に撮った 4 枚) が在ると、印の無い端末へは混ぜて配る = 基の外しは効かない
+    add_device_record(&repo, id, "kiosk-3", &template_of_seeds(&[7, 7, 8, 8]), 150);
+    let (_, v) = served(&repo, id, "device_ids=kiosk-3").await;
+    for kiosk in ["kiosk-1", "kiosk-2", "kiosk-3"] {
+        let d = device_of(&v, kiosk);
+        assert_eq!(d["record_kind"], "composed", "{kiosk}");
+        assert_eq!(d["removed_indexes"], json!([]));
+        assert_eq!(
+            d["base_trim"],
+            json!({ "removed_indexes": [4, 5], "effective": false, "overridden_by": "device_record" }),
+            "{kiosk}"
+        );
+    }
+    // 印の端末は変わらない
+    assert_eq!(device_of(&v, "kiosk-4")["record_kind"], "trimmed");
+}
+
+#[tokio::test]
+async fn served_devices_with_pick_own_names_the_device_record_that_is_served() {
+    let repo = Arc::new(FakeRepo::default());
+    let id = approved_module(
+        &repo,
+        "山田",
+        &template_of_seeds(&[7, 7, 7, 7]),
+        Some("kiosk-1"),
+    );
+    // kiosk-2 の端末ごとの記録 (自分のもの) と、kiosk-3 が撮った新しい記録 (kiosk-4 から見れば他の端末の最新)
+    add_device_record(&repo, id, "kiosk-2", &template_of_seeds(&[7, 7, 7]), 150);
+    add_device_record(&repo, id, "kiosk-3", &template_of_seeds(&[7, 7]), 200);
+    let (_, v) = served(&repo, id, "pick=own&device_ids=kiosk-4").await;
+    assert_eq!(device_of(&v, "kiosk-1")["record_kind"], "base");
+    assert_eq!(device_of(&v, "kiosk-2")["record_kind"], "own");
+    assert_eq!(device_of(&v, "kiosk-2")["record_count"], json!(3));
+    assert_eq!(device_of(&v, "kiosk-4")["record_kind"], "other");
+    assert_eq!(device_of(&v, "kiosk-4")["record_count"], json!(2));
+    // 基を抜いていなければ base_trim は null
+    assert_eq!(device_of(&v, "kiosk-4")["base_trim"], Value::Null);
+}
+
+#[tokio::test]
+async fn served_devices_db_errors_are_500() {
+    let repo = Arc::new(FakeRepo::default());
+    let id = approved_module(
+        &repo,
+        "山田",
+        &template_of_seeds(&[7, 7, 7, 7]),
+        Some("kiosk-1"),
+    );
+    assert_eq!(served(&repo, id, "").await.0, StatusCode::OK);
+    for method in [
+        "base_record",
+        "record_trims_of_employee",
+        "list_device_exclusions",
+        "sync_reports_of_employee",
+    ] {
+        repo.fail_exclusion_methods.lock().unwrap().push(method);
+        assert_eq!(
+            served(&repo, id, "").await.0,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{method}"
+        );
+        repo.fail_exclusion_methods.lock().unwrap().clear();
+    }
+    for what in ["list", "list_device_records"] {
+        repo.fail_device_list
+            .store(what == "list_device_records", Ordering::SeqCst);
+        repo.fail.store(what == "list", Ordering::SeqCst);
+        assert_eq!(
+            served(&repo, id, "").await.0,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{what}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sync_report_is_saved_once_per_device_and_employee_and_overwritten() {
+    let repo = Arc::new(FakeRepo::default());
+    let id = repo.add_employee("山田");
+    let (status, v) = post_sync(&repo, Some(b"kiosk-1"), sync_body(id, "aaaa", ts(1))).await;
+    assert_eq!((status, v), (StatusCode::CREATED, json!({})));
+    // 同じ (端末, 乗務員) は上書き。端末の id はハイフン形でもコロン形にそろえる
+    let (status, _) = post_sync(&repo, Some(b"kiosk-1"), sync_body(id, "bbbb", ts(2))).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _) = post_sync(&repo, Some(b"alarm-0123abcd"), sync_body(id, "cccc", ts(3))).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let rows = repo.sync_reports.lock().unwrap().clone();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        (
+            rows[0].1.device_id.as_str(),
+            rows[0].1.record_hash.as_str(),
+            rows[0].1.record_updated_at
+        ),
+        ("kiosk-1", "bbbb", ts(2))
+    );
+    assert_eq!(rows[1].1.device_id, "alarm:0123abcd");
+    assert_eq!(rows[1].1.slot, 12);
+    assert_eq!(rows[1].1.written_at, ts(500));
+}
+
+#[tokio::test]
+async fn sync_report_checks_the_input() {
+    let repo = Arc::new(FakeRepo::default());
+    let id = repo.add_employee("山田");
+    assert_eq!(
+        error_of(post_sync(&repo, None, sync_body(id, "aaaa", ts(1))).await),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!("device_id_required")
+        )
+    );
+    assert_eq!(
+        error_of(post_sync(&repo, Some(b"bad id"), sync_body(id, "aaaa", ts(1))).await),
+        (StatusCode::UNPROCESSABLE_ENTITY, json!("invalid_device_id"))
+    );
+    let long = "a".repeat(65);
+    for (slot, hash) in [
+        (-1, "aaaa"),
+        (1001, "aaaa"),
+        (12, ""),
+        (12, "a b"),
+        (12, long.as_str()),
+    ] {
+        let mut body = sync_body(id, hash, ts(1));
+        body["slot"] = json!(slot);
+        assert_eq!(
+            error_of(post_sync(&repo, Some(b"kiosk-1"), body).await),
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                json!("invalid_sync_report")
+            ),
+            "{slot} {hash}"
+        );
+    }
+    // 居ない乗務員
+    assert_eq!(
+        error_of(
+            post_sync(
+                &repo,
+                Some(b"kiosk-1"),
+                sync_body(Uuid::new_v4(), "aaaa", ts(1))
+            )
+            .await
+        ),
+        (StatusCode::NOT_FOUND, json!("employee_not_found"))
+    );
+    assert!(repo.sync_reports.lock().unwrap().is_empty());
+    // DB エラー
+    repo.fail_exclusion_methods
+        .lock()
+        .unwrap()
+        .push("upsert_sync_report");
+    assert_eq!(
+        post_sync(&repo, Some(b"kiosk-1"), sync_body(id, "aaaa", ts(1)))
+            .await
+            .0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
 }

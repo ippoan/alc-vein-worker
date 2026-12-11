@@ -313,6 +313,34 @@ pub struct RecordTrimItem {
     pub created_by_user_id: Option<Uuid>,
 }
 
+/// 端末が送る「モジュールの枠に記録を書き直した」報告 (`POST /vein/device-sync-reports`。表は alc-migrations 241 の
+/// `vein_device_sync_reports`)。記録そのものは持たない (hash と版だけ)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewSyncReport {
+    pub device_id: String,
+    pub employee_id: Uuid,
+    /// 書いたモジュールの枠
+    pub slot: i32,
+    /// 書いた記録の hash ([`crate::routes::record_hash`] と同じ形)
+    pub record_hash: String,
+    /// 書いた記録の版 (サーバーが配った `updated_at`)
+    pub record_updated_at: DateTime<Utc>,
+    /// 端末が枠に書いた時刻 (端末の時計)
+    pub written_at: DateTime<Utc>,
+}
+
+/// 端末が最後に書いた報告 1 行 (乗務員 1 人の分。`GET /vein/templates/{id}/served-devices` の材料)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncReportRow {
+    pub device_id: String,
+    pub slot: i32,
+    pub record_hash: String,
+    pub record_updated_at: DateTime<Utc>,
+    pub written_at: DateTime<Utc>,
+    /// サーバーが報告を受けた時刻
+    pub reported_at: DateTime<Utc>,
+}
+
 impl From<VeinTemplateRow> for ModuleRecordItem {
     fn from(r: VeinTemplateRow) -> Self {
         Self {
@@ -732,6 +760,31 @@ pub mod sql {
     WHERE t.tenant_id = $1 AND t.device_id = $2 AND t.reverted_at IS NULL AND e.deleted_at IS NULL
     ORDER BY t.created_at, t.id"#;
 
+    /// 乗務員 $2 について、効いている「本を抜いた記録」を端末ごとに (生きている社員の分。古い順)。
+    /// $1 tenant_id / $2 employee_id → [`RECORD_TRIMS_ON_DEVICE`] と同じ列。
+    pub const RECORD_TRIMS_OF_EMPLOYEE: &str = r#"SELECT t.id, t.employee_id, t.device_id, t.removed_indexes, t.trimmed_record, t.created_at, t.created_by_user_id
+    FROM vein_record_trims t
+    JOIN employees e ON e.id = t.employee_id AND e.tenant_id = t.tenant_id
+    WHERE t.tenant_id = $1 AND t.employee_id = $2 AND t.reverted_at IS NULL AND e.deleted_at IS NULL
+    ORDER BY t.created_at, t.id"#;
+
+    /// 端末が書き直したことの報告を (テナント, 端末, 乗務員) ごとに 1 行だけ持つ (生きている社員だけ。居なければ 0 行)。
+    /// $1 tenant_id / $2 device_id / $3 employee_id / $4 slot / $5 record_hash / $6 record_updated_at / $7 written_at。表は alc-migrations 241
+    pub const UPSERT_SYNC_REPORT: &str = r#"INSERT INTO vein_device_sync_reports
+        (tenant_id, device_id, employee_id, slot, record_hash, record_updated_at, written_at)
+    SELECT e.tenant_id, $2, e.id, $4, $5, $6, $7 FROM employees e
+    WHERE e.tenant_id = $1 AND e.id = $3 AND e.deleted_at IS NULL
+    ON CONFLICT (tenant_id, device_id, employee_id) DO UPDATE
+    SET slot = EXCLUDED.slot, record_hash = EXCLUDED.record_hash, record_updated_at = EXCLUDED.record_updated_at,
+        written_at = EXCLUDED.written_at, reported_at = now()"#;
+
+    /// 乗務員 $2 の報告を端末ごとに (端末の昇順)。$1 tenant_id / $2 employee_id
+    /// → device_id, slot, record_hash, record_updated_at, written_at, reported_at。
+    pub const SYNC_REPORTS_OF_EMPLOYEE: &str = r#"SELECT r.device_id, r.slot, r.record_hash, r.record_updated_at, r.written_at, r.reported_at
+    FROM vein_device_sync_reports r
+    WHERE r.tenant_id = $1 AND r.employee_id = $2
+    ORDER BY r.device_id"#;
+
     /// テナントの効いている「本を抜いた記録」の一覧 (生きている社員の分。新しい順。記録は返さない)。
     /// $1 tenant_id → id, employee_id, name, device_id, removed_indexes, created_at, created_by_user_id。
     pub const LIST_RECORD_TRIMS: &str = r#"SELECT t.id, t.employee_id, e.name, t.device_id, t.removed_indexes, t.created_at, t.created_by_user_id
@@ -1028,6 +1081,28 @@ pub trait VeinTemplatesRepository: Send + Sync {
 
     /// テナントの効いている「本を抜いた記録」の一覧 (新しい順。記録は返さない)。
     async fn list_record_trims(&self, tenant_id: Uuid) -> Result<Vec<RecordTrimItem>, DbError>;
+
+    /// 乗務員 `employee_id` について、効いている「本を抜いた記録」を端末ごとに (古い順)。
+    async fn record_trims_of_employee(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+    ) -> Result<Vec<RecordTrimRow>, DbError>;
+
+    /// 端末が記録を書き直した報告を預かる ((テナント, 端末, 乗務員) ごとに最後の 1 行。上書き)。
+    /// `Ok(false)` = 生きている社員が居ない (404 に写す)。
+    async fn upsert_sync_report(
+        &self,
+        tenant_id: Uuid,
+        report: &NewSyncReport,
+    ) -> Result<bool, DbError>;
+
+    /// 乗務員 `employee_id` の報告を端末ごとに (端末の昇順)。
+    async fn sync_reports_of_employee(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+    ) -> Result<Vec<SyncReportRow>, DbError>;
 
     /// 乗務員を端末で一時的に外す (既にあれば上書き)。`Ok(None)` = 生きている社員が居ない (404 に写す)。返すのは (id, excluded_at)
     async fn upsert_device_exclusion(

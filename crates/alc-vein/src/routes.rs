@@ -58,7 +58,7 @@ use axum::{
     Extension, Json, Router,
 };
 use chrono::{DateTime, Utc};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -72,8 +72,8 @@ use crate::matcher::{self, CharaError, MAX_TEMPLATES};
 use crate::repo::{
     ApproveByEmployee, BaseRecord, BaseTrimInfo, BiometricConsentItem, CollisionNotice,
     DeviceApproval, DeviceRecordRow, ModuleRecordItem, NewMatchEvent, NewStudyCheckEvent,
-    RecordTrimRow, VeinTemplateItem, VeinTemplateRow, FORMAT_CHARA, FORMAT_MODULE,
-    HISTORY_ACCEPTED, HISTORY_STUDY, KEPT_HISTORY_LIMIT,
+    NewSyncReport, RecordTrimRow, SyncReportRow, VeinTemplateItem, VeinTemplateRow, FORMAT_CHARA,
+    FORMAT_MODULE, HISTORY_ACCEPTED, HISTORY_STUDY, KEPT_HISTORY_LIMIT,
 };
 use crate::VeinState;
 
@@ -163,6 +163,11 @@ pub fn tenant_router() -> Router<VeinState> {
             "/vein/templates/{employee_id}/base-trim/revert",
             post(revert_base_trim),
         )
+        .route(
+            "/vein/templates/{employee_id}/served-devices",
+            get(served_devices),
+        )
+        .route("/vein/device-sync-reports", post(post_sync_report))
         .merge(crate::auth_shots::router())
         .merge(crate::report::router())
 }
@@ -2340,7 +2345,305 @@ async fn create_base_trim(
     })))
 }
 
-/// 基の記録を、退避した元の記録に戻す (管理者だけ)。204、抜いていなければ 404 `base_trim_not_found`
+/// 配る記録の hash: base64 の文字列の SHA-256 の先頭 6 バイトを小文字の 16 進 12 文字で。端末も同じ式で出す
+/// (`crypto.subtle.digest('SHA-256', TextEncoder.encode(record))`)。記録そのものは送らず、版が同じかを見るのに使う。
+pub(crate) fn record_hash(record: &str) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(record.as_bytes())[..6]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+#[derive(Deserialize)]
+struct SyncReportBody {
+    employee_id: Uuid,
+    slot: i64,
+    record_hash: String,
+    record_updated_at: DateTime<Utc>,
+    written_at: DateTime<Utc>,
+}
+
+/// モジュールの枠の番号の上限 (本番の枠は 10〜100。余裕を持たせる)
+const SYNC_REPORT_SLOT_MAX: i64 = 1000;
+
+/// 端末が記録をモジュールの枠に書き直したことの報告 (端末の鍵。Refs ippoan/alc-app#745)。(端末, 乗務員) ごとに最後の 1 行を
+/// 上書きする。生体データは受けない (hash と版だけ)。`X-Device-Id` 必須 (422 `device_id_required`)、枠が 0〜1000 でない・
+/// hash が 1〜64 文字の英数字でないなら 422 `invalid_sync_report`、生きている乗務員が居なければ 404 `employee_not_found`。201 `{}`
+async fn post_sync_report(
+    State(state): State<VeinState>,
+    Extension(TenantId(tenant_id)): Extension<TenantId>,
+    headers: HeaderMap,
+    Json(body): Json<SyncReportBody>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let Some(device_id) = registered_device_id(&headers)? else {
+        return Err(unprocessable(
+            "device_id_required",
+            "X-Device-Id (端末の token) が要ります",
+        ));
+    };
+    let hash_ok = (1..=64).contains(&body.record_hash.len())
+        && body.record_hash.bytes().all(|b| b.is_ascii_alphanumeric());
+    if !(0..=SYNC_REPORT_SLOT_MAX).contains(&body.slot) || !hash_ok {
+        return Err(unprocessable(
+            "invalid_sync_report",
+            "slot は 0〜1000、record_hash は 1〜64 文字の英数字で送ってください",
+        ));
+    }
+    let report = NewSyncReport {
+        device_id,
+        employee_id: body.employee_id,
+        slot: body.slot as i32,
+        record_hash: body.record_hash,
+        record_updated_at: body.record_updated_at,
+        written_at: body.written_at,
+    };
+    let saved = state
+        .templates
+        .upsert_sync_report(tenant_id, &report)
+        .await
+        .map_err(|e| internal_error("vein upsert_sync_report", e))?;
+    if !saved {
+        return Err(not_found("employee_not_found"));
+    }
+    Ok((StatusCode::CREATED, Json(json!({}))))
+}
+
+/// 端末 1 台に配っている記録の見え方 (`GET /vein/templates/{employee_id}/served-devices` の 1 件)。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct ServedDevice {
+    device_id: String,
+    /// `base` (基の記録のまま) / `composed` (混ぜた記録) / `own` (端末ごとの記録) / `other` (`pick=own` で他の端末の記録) /
+    /// `trimmed` (端末ごとに本を抜いた記録) / `excluded` (この端末で一時的に外していて何も配らない)
+    record_kind: &'static str,
+    /// 配っている記録の件数 (本。読めなければ・配らなければ null)
+    record_count: Option<usize>,
+    /// 配っている記録の版 (配らなければ null)
+    updated_at: Option<DateTime<Utc>>,
+    record_hash: Option<String>,
+    /// 配っている記録から外してある本の位置 (0 始まり、元の記録の中での順。外していなければ空)
+    removed_indexes: Vec<i32>,
+    /// 基の記録から本を抜いていれば、それがこの端末の記録に効いているか。抜いていなければ null
+    base_trim: Option<ServedBaseTrim>,
+    sync: ServedSync,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct ServedBaseTrim {
+    removed_indexes: Vec<i32>,
+    /// 効いている = 端末へ基の記録 (抜いた後) をそのまま配っている。`excluded` は配らないので null
+    effective: Option<bool>,
+    /// 効いていない理由: `device_trim` (端末ごとの印が優先) / `device_record` (端末ごとの記録を混ぜて・選んで配っている)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    overridden_by: Option<&'static str>,
+}
+
+/// 端末が最後に書いた報告と、配っている版との比べ。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+struct ServedSync {
+    /// `synced` (配っている記録と hash が同じ) / `stale` (報告はあるが hash が違う = 古い版か別の記録) / `none` (報告なし、
+    /// または記録を配っていない)
+    state: &'static str,
+    slot: Option<i32>,
+    record_hash: Option<String>,
+    record_updated_at: Option<DateTime<Utc>>,
+    written_at: Option<DateTime<Utc>>,
+    reported_at: Option<DateTime<Utc>>,
+}
+
+/// [`served_device`] へ渡す、1 人の乗務員についての材料 (端末によらない分)。
+struct ServedBasis<'a> {
+    base: &'a VeinTemplateRow,
+    base_trim: Option<&'a BaseTrimInfo>,
+    /// この乗務員の端末ごとの記録 (全端末分)
+    own: &'a [&'a DeviceRecordRow],
+    pick_own: bool,
+}
+
+/// 端末 `device_id` へ配っている記録を [`serve_for_device`] と同じ規則で組み、見え方にする。
+/// `trim` = その端末の本を抜いた記録、`excluded` = その端末で一時的に外している、`report` = その端末の最後の報告。
+fn served_device(
+    basis: &ServedBasis<'_>,
+    device_id: &str,
+    trim: Option<&RecordTrimRow>,
+    excluded: bool,
+    report: Option<&SyncReportRow>,
+) -> ServedDevice {
+    let ServedBasis {
+        base,
+        base_trim,
+        own,
+        pick_own,
+    } = *basis;
+    let served =
+        (!excluded).then(|| serve_for_device(base.clone(), own, device_id, pick_own, trim));
+    let record_kind = match &served {
+        None => "excluded",
+        Some(s) if s.record_kind == Some("trimmed") => "trimmed",
+        Some(s) if s.composed => "composed",
+        Some(s) if s.record == base.template => "base",
+        Some(s) if s.source == Some("other") => "other",
+        Some(_) => "own",
+    };
+    let removed_indexes = match (record_kind, trim, base_trim) {
+        ("trimmed", Some(t), _) => t.removed_indexes.clone(),
+        ("base", _, Some(b)) => b.removed_indexes.clone(),
+        _ => Vec::new(),
+    };
+    let hash = served.as_ref().map(|s| record_hash(&s.record));
+    let state = match (report, &hash) {
+        (Some(r), Some(h)) if &r.record_hash == h => "synced",
+        (Some(_), Some(_)) => "stale",
+        _ => "none",
+    };
+    ServedDevice {
+        device_id: device_id.to_owned(),
+        record_kind,
+        record_count: served.as_ref().and_then(|s| record_count(&s.record)),
+        updated_at: served.as_ref().map(|s| s.updated_at),
+        record_hash: hash,
+        removed_indexes,
+        base_trim: base_trim.map(|b| ServedBaseTrim {
+            removed_indexes: b.removed_indexes.clone(),
+            effective: match record_kind {
+                "excluded" => None,
+                k => Some(k == "base"),
+            },
+            overridden_by: match record_kind {
+                "trimmed" => Some("device_trim"),
+                "composed" | "own" | "other" => Some("device_record"),
+                _ => None,
+            },
+        }),
+        sync: ServedSync {
+            state,
+            slot: report.map(|r| r.slot),
+            record_hash: report.map(|r| r.record_hash.clone()),
+            record_updated_at: report.map(|r| r.record_updated_at),
+            written_at: report.map(|r| r.written_at),
+            reported_at: report.map(|r| r.reported_at),
+        },
+    }
+}
+
+#[derive(Deserialize)]
+struct ServedDevicesQuery {
+    /// 端末の一覧 (カンマ区切り。画面が端末の一覧から渡す)。サーバーが知っている端末 (登録した端末・端末ごとの記録・印・報告)
+    /// には足される。形が不正な id は 422 `invalid_device_id`
+    device_ids: Option<String>,
+    /// `own` = 端末が `pick=own` で取る設定 ([`pick_for_device`] の規則で見る)。省略は混ぜる
+    pick: Option<String>,
+}
+
+/// 乗務員 1 人の記録を各端末へ何として配っているかと、端末が最後に書いた版 (管理者だけ。Refs ippoan/alc-app#745)。
+/// 端末ごとに [`serve_for_device`] を試して、配る種類・件数・版・基の外しが効いているかを返し、端末の報告
+/// (`POST /vein/device-sync-reports`) と突き合わせる。記録そのものは返さない。基が無ければ 404 `no_approved_module_record`
+async fn served_devices(
+    State(state): State<VeinState>,
+    Extension(TenantId(tenant_id)): Extension<TenantId>,
+    user: Option<Extension<AuthUser>>,
+    Path(employee_id): Path<Uuid>,
+    Query(query): Query<ServedDevicesQuery>,
+) -> Result<Json<Value>, ApiError> {
+    require_admin(user)?;
+    let pick_own = parse_pick(query.pick.as_deref())?;
+    let base = state
+        .templates
+        .list(tenant_id, FORMAT_MODULE)
+        .await
+        .map_err(|e| internal_error("vein served_devices list", e))?
+        .into_iter()
+        .find(|r| r.employee_id == employee_id)
+        .ok_or_else(|| not_found("no_approved_module_record"))?;
+    let base_trim = state
+        .templates
+        .base_record(tenant_id, employee_id)
+        .await
+        .map_err(|e| internal_error("vein served_devices base_record", e))?
+        .and_then(|b| b.trim);
+    let devices: Vec<DeviceRecordRow> = state
+        .templates
+        .list_device_records(tenant_id)
+        .await
+        .map_err(|e| internal_error("vein served_devices list_device_records", e))?
+        .into_iter()
+        .filter(|d| d.employee_id == employee_id)
+        .collect();
+    let trims = state
+        .templates
+        .record_trims_of_employee(tenant_id, employee_id)
+        .await
+        .map_err(|e| internal_error("vein served_devices record_trims", e))?;
+    let exclusions = state
+        .templates
+        .list_device_exclusions(tenant_id)
+        .await
+        .map_err(|e| internal_error("vein served_devices exclusions", e))?;
+    let reports = state
+        .templates
+        .sync_reports_of_employee(tenant_id, employee_id)
+        .await
+        .map_err(|e| internal_error("vein served_devices sync_reports", e))?;
+    let mut ids: std::collections::BTreeSet<String> = base
+        .registered_device_id
+        .iter()
+        .cloned()
+        .chain(devices.iter().map(|d| d.device_id.clone()))
+        .chain(trims.iter().map(|t| t.device_id.clone()))
+        .chain(
+            exclusions
+                .iter()
+                .filter(|x| x.employee_id == employee_id)
+                .map(|x| x.device_id.clone()),
+        )
+        .chain(reports.iter().map(|r| r.device_id.clone()))
+        .collect();
+    for raw in query.device_ids.as_deref().unwrap_or("").split(',') {
+        if raw.is_empty() {
+            continue;
+        }
+        if !valid_device_id(raw) {
+            return Err(unprocessable(
+                "invalid_device_id",
+                "device_ids は 1〜64 文字の英数字と : _ - だけをカンマで区切って送ってください",
+            ));
+        }
+        ids.insert(normalize_device_id(raw));
+    }
+    let own: Vec<&DeviceRecordRow> = devices.iter().collect();
+    let basis = ServedBasis {
+        base: &base,
+        base_trim: base_trim.as_ref(),
+        own: &own,
+        pick_own,
+    };
+    let served: Vec<ServedDevice> = ids
+        .iter()
+        .map(|id| {
+            served_device(
+                &basis,
+                id,
+                trims.iter().find(|t| &t.device_id == id),
+                exclusions
+                    .iter()
+                    .any(|x| x.employee_id == employee_id && &x.device_id == id),
+                reports.iter().find(|r| &r.device_id == id),
+            )
+        })
+        .collect();
+    Ok(Json(json!({
+        "employee_id": employee_id,
+        "base": {
+            "updated_at": base.updated_at,
+            "record_count": record_count(&base.template),
+            "record_hash": record_hash(&base.template),
+            "base_trim": base_trim.as_ref().map(base_trim_json),
+        },
+        "devices": served,
+    })))
+}
+
+/// 基の記録を、退避した元の記録に戻す (管理者だけ。)204、抜いていなければ 404 `base_trim_not_found`
 async fn revert_base_trim(
     State(state): State<VeinState>,
     Extension(TenantId(tenant_id)): Extension<TenantId>,

@@ -19,6 +19,8 @@ alc-core-wasm = { workspace = true }
 alc-worker-db = { workspace = true }
 # 認証ログの撮影の暗号化・復号 (`auth_shots`)
 alc-worker-crypto = { workspace = true }
+# 端末へ配る記録の hash (`routes::record_hash`。alc-worker-crypto が既に引いている版)
+sha2 = "0.10"
 async-trait = "0.1"
 axum = { version = "0.8", default-features = false, features = ["json", "query"] }
 base64 = "0.22"

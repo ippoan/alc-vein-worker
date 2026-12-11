@@ -35,8 +35,8 @@ use alc_vein::pg::PgVeinTemplates;
 use alc_vein::repo::{
     ApprovalItem, ApproveByEmployee, BaseRecord, BiometricConsentItem, CollisionNotice,
     ConsentExclusionItem, DeviceApproval, DeviceExclusionItem, DeviceRecordRow,
-    DeviceRecordStateRow, NewMatchEvent, NewStudyCheckEvent, PendingModuleItem, RecordTrimItem,
-    RecordTrimRow, VeinTemplateRow, VeinTemplatesRepository,
+    DeviceRecordStateRow, NewMatchEvent, NewStudyCheckEvent, NewSyncReport, PendingModuleItem,
+    RecordTrimItem, RecordTrimRow, SyncReportRow, VeinTemplateRow, VeinTemplatesRepository,
 };
 use alc_vein::report::Facts;
 use alc_worker_db::PgClient;
@@ -619,5 +619,32 @@ impl VeinTemplatesRepository for WorkerVeinTemplatesRepository {
 
     async fn list_record_trims(&self, tenant_id: Uuid) -> Result<Vec<RecordTrimItem>, DbError> {
         self.timed(self.inner.list_record_trims(tenant_id)).await
+    }
+
+    async fn record_trims_of_employee(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+    ) -> Result<Vec<RecordTrimRow>, DbError> {
+        self.timed(self.inner.record_trims_of_employee(tenant_id, employee_id))
+            .await
+    }
+
+    async fn upsert_sync_report(
+        &self,
+        tenant_id: Uuid,
+        report: &NewSyncReport,
+    ) -> Result<bool, DbError> {
+        self.timed(self.inner.upsert_sync_report(tenant_id, report))
+            .await
+    }
+
+    async fn sync_reports_of_employee(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+    ) -> Result<Vec<SyncReportRow>, DbError> {
+        self.timed(self.inner.sync_reports_of_employee(tenant_id, employee_id))
+            .await
     }
 }

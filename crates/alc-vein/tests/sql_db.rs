@@ -34,7 +34,7 @@ use alc_core_wasm::{AuthUser, DbError, TenantId};
 use alc_vein::auth_shots::{Candidate, Judgment, NewAuthShot};
 use alc_vein::matcher::{self, synth};
 use alc_vein::pg::PgVeinTemplates;
-use alc_vein::repo::{VeinTemplatesRepository, FORMAT_CHARA, FORMAT_MODULE};
+use alc_vein::repo::{NewSyncReport, VeinTemplatesRepository, FORMAT_CHARA, FORMAT_MODULE};
 use alc_vein::routes::tenant_router;
 use alc_vein::VeinState;
 use alc_worker_db::PgClient;
@@ -3473,4 +3473,140 @@ async fn mismatch_decision_counts_the_same_source_on_the_same_device_within_ten_
         decide(a, Source::AuthShots, "kiosk-4", t0 + min(1)).await,
         Decision::Send { .. }
     ));
+}
+
+/// 端末が記録を書き直した報告 (`vein_device_sync_reports`、alc-migrations 241。Refs ippoan/alc-app#745): 生きている社員にだけ入り、
+/// (端末, 乗務員) ごとに 1 行を上書きし、乗務員ごとに端末の昇順で読め、テナントを越えない。社員を消す (外部キー) と一緒に消える。
+/// 乗務員ごとの本を抜いた記録 (`record_trims_of_employee`) は、その乗務員の効いている行だけを古い順に返す。
+#[tokio::test(flavor = "multi_thread")]
+async fn sync_reports_and_record_trims_of_employee() {
+    let db = Embedded::start().await;
+    let mut prep = db.client(APP_ROLE).await;
+    let t = tenant(&mut prep.inner, "Sync A").await;
+    let other = tenant(&mut prep.inner, "Sync B").await;
+    let yamada = employee(&mut prep.inner, t, "山田").await;
+    let suzuki = employee(&mut prep.inner, t, "鈴木").await;
+    let gone = employee(&mut prep.inner, t, "退職").await;
+    soft_delete_employee(&mut prep.inner, t, gone).await;
+    prep.close().await;
+
+    let repo = db.repo(APP_ROLE).await;
+    let r = &repo.inner;
+    let at = |n: i64| chrono::DateTime::from_timestamp(1_700_000_000 + n, 0).unwrap();
+    let report = |employee_id: Uuid, device: &str, hash: &str, n: i64| NewSyncReport {
+        device_id: device.to_owned(),
+        employee_id,
+        slot: 12,
+        record_hash: hash.to_owned(),
+        record_updated_at: at(n),
+        written_at: at(n + 1),
+    };
+    // 生きている社員にだけ入る (消した人・居ない人は 0 行)
+    assert!(r
+        .upsert_sync_report(t, &report(yamada, "kiosk-2", "aaaa", 1))
+        .await
+        .unwrap());
+    assert!(!r
+        .upsert_sync_report(t, &report(gone, "kiosk-2", "aaaa", 1))
+        .await
+        .unwrap());
+    assert!(!r
+        .upsert_sync_report(t, &report(Uuid::new_v4(), "kiosk-2", "aaaa", 1))
+        .await
+        .unwrap());
+    // 別のテナントの社員には入らない
+    assert!(!r
+        .upsert_sync_report(other, &report(yamada, "kiosk-2", "aaaa", 1))
+        .await
+        .unwrap());
+    assert!(r
+        .upsert_sync_report(t, &report(yamada, "kiosk-1", "bbbb", 2))
+        .await
+        .unwrap());
+    assert!(r
+        .upsert_sync_report(t, &report(suzuki, "kiosk-1", "cccc", 3))
+        .await
+        .unwrap());
+    // 同じ (端末, 乗務員) は上書き (枠も変わる)
+    let mut again = report(yamada, "kiosk-2", "dddd", 10);
+    again.slot = 40;
+    assert!(r.upsert_sync_report(t, &again).await.unwrap());
+
+    let rows = r.sync_reports_of_employee(t, yamada).await.unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|x| (
+                x.device_id.as_str(),
+                x.slot,
+                x.record_hash.as_str(),
+                x.record_updated_at,
+                x.written_at
+            ))
+            .collect::<Vec<_>>(),
+        vec![
+            ("kiosk-1", 12, "bbbb", at(2), at(3)),
+            ("kiosk-2", 40, "dddd", at(10), at(11)),
+        ]
+    );
+    assert!(rows
+        .iter()
+        .all(|x| x.reported_at >= x.written_at - chrono::Duration::days(3650)));
+    assert_eq!(
+        r.sync_reports_of_employee(t, suzuki).await.unwrap().len(),
+        1
+    );
+    // 別のテナントからは見えない
+    assert!(r
+        .sync_reports_of_employee(other, yamada)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // 乗務員ごとの本を抜いた記録: 効いている行だけ、他の乗務員・別のテナントは出ない
+    let first = r
+        .create_record_trim(t, yamada, "kiosk-1", &[0], "AAEB", admin_id())
+        .await
+        .unwrap()
+        .unwrap();
+    let replaced = r
+        .create_record_trim(t, yamada, "kiosk-1", &[1], "AAEC", admin_id())
+        .await
+        .unwrap()
+        .unwrap();
+    let second = r
+        .create_record_trim(t, yamada, "kiosk-2", &[2], "AAED", admin_id())
+        .await
+        .unwrap()
+        .unwrap();
+    r.create_record_trim(t, suzuki, "kiosk-1", &[3], "AAEE", admin_id())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(first.id, replaced.id);
+    assert_eq!(
+        r.record_trims_of_employee(t, yamada).await.unwrap(),
+        vec![replaced, second]
+    );
+    assert!(r
+        .record_trims_of_employee(other, yamada)
+        .await
+        .unwrap()
+        .is_empty());
+    repo.close().await;
+
+    // 社員を消すと報告も消える (外部キーの CASCADE)
+    let su = db.superuser().await;
+    su.inner
+        .execute("DELETE FROM alc_api.employees WHERE id = $1", &[&yamada])
+        .await
+        .unwrap();
+    su.close().await;
+    let repo = db.repo(APP_ROLE).await;
+    assert!(repo
+        .inner
+        .sync_reports_of_employee(t, yamada)
+        .await
+        .unwrap()
+        .is_empty());
+    repo.close().await;
 }
