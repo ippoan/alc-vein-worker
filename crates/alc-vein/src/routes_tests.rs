@@ -2938,7 +2938,14 @@ async fn study_check_keep_drops_the_oldest_past_six() {
         &template_of_seeds(&[1, 2, 3, 4, 5, 6]),
         Some("kiosk-1"),
     );
-    add_device_record(&repo, id, "kiosk-2", &template_of_seeds(&[7]), 100);
+    // 配っている世代 (一番新しい) は本が満杯 (6 件)。満杯なら育てず、覚えに残す
+    add_device_record(
+        &repo,
+        id,
+        "kiosk-2",
+        &template_of_seeds(&[7, 7, 7, 7, 7, 7]),
+        100,
+    );
     let first = crate::refine::synthetic_study(&[1], &(1..=6).map(Some).collect::<Vec<_>>());
     let (status, v) = study_keep(&repo, id, b"kiosk-9", &first).await;
     assert_eq!(status, StatusCode::OK, "{v}");
@@ -8272,4 +8279,152 @@ async fn rejudge_uses_the_saved_record_even_when_the_person_has_no_generation_no
     // 撮影したときの本人の記録 (保存してある) で判定するので、通る
     assert_eq!(judged_by(&repo, "self").result, "match");
     assert_eq!(judged_by(&repo, "top10").result, "match");
+}
+
+// ---- 育てる: 越えた件を本へ移して、承認済みの新しい世代にする ----
+
+/// 乗務員を作り、古い世代 (種 `older`) の次に、配る世代 (種 `served`) を足す。
+fn employee_with_older_and_served(repo: &FakeRepo, older: &[u64], served: &[u64]) -> Uuid {
+    let id = repo.add_employee("山田");
+    add_gen_at(
+        repo,
+        id,
+        Some("kiosk-1"),
+        &template_of_seeds(older),
+        GEN_APPROVED,
+        Some(APPROVAL_ADMIN),
+        Some(50),
+    );
+    add_gen_at(
+        repo,
+        id,
+        Some("kiosk-1"),
+        &template_of_seeds(served),
+        GEN_APPROVED,
+        Some(APPROVAL_ADMIN),
+        Some(100),
+    );
+    id
+}
+
+#[tokio::test]
+async fn study_check_keep_grows_the_book_into_a_new_approved_generation() {
+    let repo = Arc::new(FakeRepo::default());
+    let id = employee_with_older_and_served(&repo, &[4, 5, 6], &[1, 2, 3]);
+    approved_module(&repo, "鈴木", &template_of_seeds(&[8, 8, 8]), None);
+    // 覚え: 本人 (4・5・4 の同じ件)・他の人だけ (8)・どちらでもない (9)
+    let study =
+        crate::refine::synthetic_study(&[1], &[Some(4), Some(5), Some(4), Some(8), Some(9)]);
+    let (status, v) = study_keep(&repo, id, b"kiosk-9", &study).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    // 本は 3 件 → 2 件足して 5 件。判定なしで承認済み (grow・strict_line)。移した件の位置は同じ件も両方
+    let grown = &v["grown"];
+    let g = repo.latest_gen(id);
+    assert_eq!(
+        (
+            g.generation,
+            g.status.as_str(),
+            g.origin.as_str(),
+            g.approval_kind.as_deref(),
+            g.entry_count
+        ),
+        (3, "approved", "grow", Some("strict_line"), 5)
+    );
+    assert_eq!(g.registered_device_id.as_deref(), Some("kiosk-9"));
+    assert!(g.trim.is_none());
+    assert_eq!(
+        (
+            &grown["generation"],
+            &grown["generation_id"],
+            &grown["updated_at"],
+            &grown["record"],
+            &grown["moved"]
+        ),
+        (
+            &json!(3),
+            &json!(g.id),
+            &json!(g.content_version),
+            &json!(g.record),
+            &json!([0, 1, 2])
+        )
+    );
+    assert_eq!(count_of(&g.record), 5);
+    // 登録の履歴 (拠点カメラ用) には足さない。移した件は覚えにも履歴にも残さない
+    assert!(repo.enroll_events.lock().unwrap().is_empty());
+    assert_eq!((&v["kept"], &v["kept_study"]), (&json!(0), &Value::Null));
+    assert!(repo.history.lock().unwrap().is_empty());
+    // 全端末にその世代を配る
+    for device in [&b"kiosk-1"[..], b"kiosk-9"] {
+        let (_, listed) = get_modules_as(&repo, device).await;
+        assert_eq!(item_of(&listed, id)["generation"], 3);
+    }
+    // 次の確かめでは、本に入った件は新しく足せない (本は 5 件で、同じ件は足さない) ので育たない
+    let (_, again) = study_keep(&repo, id, b"kiosk-9", &study).await;
+    assert!(again.get("grown").is_none(), "{again}");
+    assert_eq!(repo.gens_of(id).len(), 3);
+    // keep: false (照らすだけ) では育てない
+    let more = crate::refine::synthetic_study(&[1], &[Some(6)]);
+    let (_, v) = study_check(&repo, id, Some(b"kiosk-9"), &more).await;
+    assert!(v.get("grown").is_none());
+    assert_eq!(repo.gens_of(id).len(), 3);
+}
+
+#[tokio::test]
+async fn study_check_keep_grows_from_the_trimmed_record_and_never_when_the_book_is_full_or_not_approved(
+) {
+    let repo = Arc::new(FakeRepo::default());
+    // 印の効いている記録 (6 件から 2 件外して 4 件) を元にする。新しい世代に印は引き継がない
+    approved_module(&repo, "鈴木", &template_of_seeds(&[8, 8, 8]), None);
+    let id = employee_with_older_and_served(&repo, &[5, 5, 5, 5], &[1, 2, 3, 4, 6, 7]);
+    let served = repo.latest_gen(id);
+    assert_eq!(
+        gen_trim(&repo, served.id, json!([4, 5])).await.0,
+        StatusCode::OK
+    );
+    let study = crate::refine::synthetic_study(&[1], &[Some(5)]);
+    let (_, v) = study_keep(&repo, id, b"kiosk-9", &study).await;
+    let g = repo.latest_gen(id);
+    assert_eq!((g.generation, g.entry_count), (3, 5), "{v}");
+    assert!(g.trim.is_none());
+    assert_eq!(v["grown"]["moved"], json!([0]));
+    // 満杯 (6 件) なら覚えに残す (別の人。種を分けて、ほかの人と合わないようにする)
+    let full = employee_with_older_and_served(&repo, &[15, 15, 15, 15], &[11, 12, 13, 14, 16, 17]);
+    let full_study = crate::refine::synthetic_study(&[11], &[Some(15)]);
+    let (_, v) = study_keep(&repo, full, b"kiosk-9", &full_study).await;
+    assert!(v.get("grown").is_none(), "{v}");
+    assert_eq!(v["kept"], 1);
+    assert_eq!(repo.gens_of(full).len(), 2);
+    // この端末だけの承認待ちの世代 (pending_own) は育てない
+    let waiting = employee_with_older_and_served(&repo, &[25, 25, 25, 25], &[21, 22, 23]);
+    add_gen(
+        &repo,
+        waiting,
+        Some("kiosk-9"),
+        &template_of_seeds(&[21, 22, 23]),
+        GEN_PENDING,
+    );
+    let waiting_study = crate::refine::synthetic_study(&[21], &[Some(25)]);
+    let (_, v) = study_keep(&repo, waiting, b"kiosk-9", &waiting_study).await;
+    assert!(v.get("grown").is_none(), "{v}");
+    assert_eq!(repo.gens_of(waiting).len(), 3);
+}
+
+#[tokio::test]
+async fn study_check_keep_grow_reports_errors() {
+    let repo = Arc::new(FakeRepo::default());
+    let id = employee_with_older_and_served(&repo, &[4, 5, 6], &[1, 2, 3]);
+    let study = crate::refine::synthetic_study(&[1], &[Some(4)]);
+    // 世代を作る間に乗務員が消えた
+    repo.create_none.store(true, Ordering::SeqCst);
+    assert_eq!(
+        error_of(study_keep(&repo, id, b"kiosk-9", &study).await),
+        (StatusCode::NOT_FOUND, json!("employee_not_found"))
+    );
+    repo.create_none.store(false, Ordering::SeqCst);
+    repo.fail_device_upsert.store(true, Ordering::SeqCst);
+    assert_eq!(
+        study_keep(&repo, id, b"kiosk-9", &study).await.0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(repo.gens_of(id).len(), 2);
 }
