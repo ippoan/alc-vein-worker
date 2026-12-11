@@ -705,9 +705,12 @@ pub mod sql {
     // approval_kind, approved_at, revoked_at, revoke_reason, created_at, content_version,
     // 効いている印の id, removed_indexes, trimmed_record, 印の created_at, created_by_user_id (印が無ければ 5 つとも NULL)。
 
-    /// 配る世代: 乗務員ごとに、承認済みで一番番号が大きい世代と、それより新しい承認待ちの世代 (承認済みが無ければ承認待ち全部)。
-    /// 承認済みより古い承認待ちは配らないので引かない。削除済みの乗務員を除く、乗務員・番号の順。
-    /// $1 tenant_id / $2 employee_id (NULL なら全員) → GEN_COLS。
+    /// 配る世代の材料: 乗務員ごとに、(1) 承認済みで一番番号が大きい世代、(2) 端末ごとに、その端末で登録した承認済みで一番番号が大きい世代
+    /// (端末 $3 があればその端末の分だけ。NULL なら全部の端末の分)、(3) 承認待ちの世代のうち、その世代を登録した端末に配っている世代
+    /// (その端末で登録した承認済みの最新、無ければ (1)) より新しいもの。どれを誰に配るかは `generations::serve` が選ぶ
+    /// (端末 R には、R で登録した承認済みの最新があればそれ、無ければ (1)。R で登録した新しい承認待ちは R にだけ)。
+    /// 削除済みの乗務員を除く、乗務員・番号の順。
+    /// $1 tenant_id / $2 employee_id (NULL なら全員) / $3 device_id (NULL なら端末ごとの分は全部) → GEN_COLS。
     pub const SERVABLE_GENERATIONS: &str = r#"SELECT g.id, g.employee_id, g.generation, g.record, g.entry_count, g.registered_device_id, g.status, g.origin,
         g.approval_kind, g.approved_at, g.revoked_at, g.revoke_reason, g.created_at, g.content_version,
         t.id, t.removed_indexes, t.trimmed_record, t.created_at, t.created_by_user_id
@@ -720,9 +723,16 @@ pub mod sql {
         WHERE a.tenant_id = $1 AND a.status = 'approved'
         GROUP BY a.employee_id
     ) l ON l.employee_id = g.employee_id
+    LEFT JOIN (
+        SELECT d.employee_id, d.registered_device_id, MAX(d.generation) AS latest
+        FROM vein_record_generations d
+        WHERE d.tenant_id = $1 AND d.status = 'approved' AND d.registered_device_id IS NOT NULL
+            AND ($3::text IS NULL OR d.registered_device_id = $3)
+        GROUP BY d.employee_id, d.registered_device_id
+    ) pd ON pd.employee_id = g.employee_id AND pd.registered_device_id = g.registered_device_id
     WHERE g.tenant_id = $1 AND e.deleted_at IS NULL AND ($2::uuid IS NULL OR g.employee_id = $2)
-        AND ((g.status = 'approved' AND g.generation = l.latest)
-          OR (g.status = 'pending' AND g.generation > COALESCE(l.latest, 0)))
+        AND ((g.status = 'approved' AND (g.generation = l.latest OR g.generation = pd.latest))
+          OR (g.status = 'pending' AND g.generation > COALESCE(pd.latest, l.latest, 0)))
     ORDER BY g.employee_id, g.generation"#;
 
     /// 承認済みの世代 (取り消していない全部。見比べる相手)。$1 tenant_id → GEN_COLS。乗務員・番号の順。
@@ -1213,12 +1223,13 @@ pub trait VeinTemplatesRepository: Send + Sync {
     /// 乗務員のテンプレート (と旧い端末ごとの記録・世代) を消す。`Ok(false)` = 登録が無い。
     async fn delete(&self, tenant_id: Uuid, employee_id: Uuid) -> Result<bool, DbError>;
 
-    /// 配る世代 ([`sql::SERVABLE_GENERATIONS`]): 乗務員ごとに、承認済みで一番番号が大きい世代と、それより新しい承認待ちの世代。
-    /// `employee_id` があればその 1 人だけ。乗務員・番号の順。
+    /// 配る世代の材料 ([`sql::SERVABLE_GENERATIONS`]): 承認済みの最新・端末ごとの承認済みの最新・それより新しい承認待ち。
+    /// `employee_id` があればその 1 人だけ。`device_id` があればその端末の分だけ (無ければ全部の端末の分)。乗務員・番号の順。
     async fn servable_generations(
         &self,
         tenant_id: Uuid,
         employee_id: Option<Uuid>,
+        device_id: Option<&str>,
     ) -> Result<Vec<GenerationRow>, DbError>;
 
     /// 承認済みの世代の全部 (見比べる相手。乗務員・番号の順)。

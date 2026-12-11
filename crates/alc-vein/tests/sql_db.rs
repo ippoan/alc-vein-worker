@@ -854,26 +854,34 @@ async fn generations_are_served_one_per_person_and_follow_approval() {
     let plain = list_from(None, "").await;
     assert_eq!(plain[0]["record"], rec2b);
     assert_eq!(plain[0]["updated_at"], second["updated_at"]);
-    for device in ["kiosk-1", "kiosk-2", "kiosk-9"] {
+    // 端末ごとに配る: 足した端末 (kiosk-2) と世代を持たない端末 (kiosk-9) は新しい世代。世代 1 を登録した kiosk-1 は世代 1 のまま
+    for device in ["kiosk-2", "kiosk-9"] {
         let got = list_from(Some(device), "").await;
         assert_eq!(got[0]["record"], rec2b, "{device}");
         assert_eq!(got[0]["generation"], 3, "{device}");
         assert_eq!(got[0]["registered_device_id"], "kiosk-2", "{device}");
         assert_eq!(got[0]["composed"], false);
     }
+    assert_eq!(list_from(Some("kiosk-1"), "").await[0]["generation"], 1);
     // 古いアプリの pick は読んで捨てる
     let with_pick = list_from(Some("kiosk-9"), "?pick=own").await;
     assert_eq!(with_pick, list_from(Some("kiosk-9"), "").await);
-    // 3 台目を足すと全端末がその記録に切り替わる
+    // 3 台目 (kiosk-3) を足すと、足した端末と世代を持たない端末がその記録に切り替わる。kiosk-1・kiosk-2 は自分で登録した世代のまま
     assert_eq!(
         put_device("kiosk-3", yamada, rec3.clone()).await.0,
         StatusCode::OK
     );
-    for device in ["kiosk-1", "kiosk-2", "kiosk-9"] {
+    for (device, record, generation) in [
+        ("kiosk-3", &rec3, 4),
+        ("kiosk-9", &rec3, 4),
+        ("kiosk-2", &rec2b, 3),
+        ("kiosk-1", &base, 1),
+    ] {
         let got = list_from(Some(device), "").await;
         assert_eq!(
             (got[0]["record"].clone(), got[0]["generation"].clone()),
-            (json!(rec3), json!(4))
+            (json!(record), json!(generation)),
+            "{device}"
         );
     }
 
@@ -963,7 +971,9 @@ async fn generations_are_served_one_per_person_and_follow_approval() {
     let (status, put) = send(r, a, "PUT", &uri, Some(json!({ "record": base }))).await;
     assert_eq!(status, StatusCode::OK, "{put}");
     assert_eq!(put["generation"], 5);
-    assert_eq!(list_from(Some("kiosk-1"), "").await[0]["generation"], 4);
+    // (kiosk-1 は自分で登録した世代 1 のまま。世代を持たない端末は 4 のまま)
+    assert_eq!(list_from(Some("kiosk-1"), "").await[0]["generation"], 1);
+    assert_eq!(list_from(Some("kiosk-9"), "").await[0]["generation"], 4);
     // 鈴木の承認待ちは kiosk-1 で登録したので、?generations=1 の kiosk-1 には鈴木の世代も載る (山田は 4 のまま)
     let with_pending = list_from(Some("kiosk-1"), "?generations=1").await;
     assert_eq!(with_pending.len(), 2);
@@ -1204,7 +1214,10 @@ async fn approve_by_employee_checks_the_approver_and_pins_the_version() {
     assert_eq!(again["generation"], 2);
     assert_eq!(pending_modules(r, a).await.len(), 1);
     assert_eq!(
-        r.servable_generations(a, Some(target)).await.unwrap().len(),
+        r.servable_generations(a, Some(target), None)
+            .await
+            .unwrap()
+            .len(),
         2
     );
     repo.close().await;
@@ -2023,7 +2036,8 @@ async fn device_registration_auto_approves_or_waits_per_device() {
     assert_eq!(approve_device("seat-1").await, StatusCode::NO_CONTENT);
     assert!(pending_modules(r, a).await.is_empty());
     // 世代 3 が承認済みの一番新しい世代になり、全端末が切り替わる
-    assert_eq!(served("bp-1", "").await["record"], json!(other));
+    // (端末ごとに配るので、自分で登録した承認済みの世代を持たない端末がそれを配られる)
+    assert_eq!(served("kiosk-77", "").await["record"], json!(other));
     assert_eq!(served("seat-1", "").await["generation_state"], "approved");
     // 運行管理者が承認した世代は manager。承認しても作った時刻は動かない (一覧の位置が変わらない)
     let listed = r.generations_since(a, epoch, 10).await.unwrap();
@@ -3730,13 +3744,30 @@ async fn generation_reads_serve_the_latest_approved_and_newer_pending() {
     let repo = db.repo(APP_ROLE).await;
     let r = &repo.inner;
 
-    // 配る世代: 山田は 2 (承認済みの最新) と 3 (それより新しい承認待ち。1・取り消しの 4 は出ない)、鈴木は承認待ち 2 つ、佐藤は 2 だけ
-    let served = r.servable_generations(a, None).await.unwrap();
-    let want = BTreeMap::from([(yamada, vec![2, 3]), (suzuki, vec![1, 2]), (sato, vec![2])]);
+    // 配る世代の材料 (端末を指さない = 全部の端末の分): 山田は 1 (kiosk-1 で登録した承認済みの最新)・2 (承認済みの最新)・3 (それより新しい承認待ち。取り消しの 4 は出ない)、鈴木は承認待ち 2 つ、佐藤は 2 だけ
+    let served = r.servable_generations(a, None, None).await.unwrap();
+    let want = BTreeMap::from([
+        (yamada, vec![1, 2, 3]),
+        (suzuki, vec![1, 2]),
+        (sato, vec![2]),
+    ]);
     assert_eq!(numbers(&served), want);
+    // 端末を指すと、その端末で登録した承認済みの最新の分だけ (kiosk-1 は世代 1 を持つ。kiosk-2 の最新は全体の最新と同じ 2。
+    // 端末を持たない世代・ほかの端末の世代は出ない)。承認待ちは登録した端末の「今の世代」より新しいものだけ
+    for (device, want) in [
+        ("kiosk-1", vec![1, 2, 3]),
+        ("kiosk-2", vec![2, 3]),
+        ("kiosk-9", vec![2, 3]),
+    ] {
+        let got = r
+            .servable_generations(a, Some(yamada), Some(device))
+            .await
+            .unwrap();
+        assert_eq!(numbers(&got)[&yamada], want, "{device}");
+    }
     let ids: Vec<Uuid> = served.iter().map(|g| g.id).collect();
     assert!(ids.contains(&y2) && ids.contains(&y3) && ids.contains(&s2));
-    assert!(!ids.contains(&y1) && !ids.contains(&y4));
+    assert!(ids.contains(&y1) && !ids.contains(&y4));
     // 行の中身: 承認済みの世代 (印つき) と承認待ちの世代
     let row2 = served.iter().find(|g| g.id == y2).unwrap();
     assert_eq!(
@@ -3782,22 +3813,22 @@ async fn generation_reads_serve_the_latest_approved_and_newer_pending() {
         (gone, vec![]),
         (foreign, vec![]),
     ] {
-        let got = r.servable_generations(a, Some(who)).await.unwrap();
+        let got = r.servable_generations(a, Some(who), None).await.unwrap();
         let got: Vec<i32> = got.iter().map(|g| g.generation).collect();
         assert_eq!(got, want);
     }
     assert!(r
-        .servable_generations(a, Some(Uuid::new_v4()))
+        .servable_generations(a, Some(Uuid::new_v4()), None)
         .await
         .unwrap()
         .is_empty());
     // ほかのテナントからは見えない
     assert_eq!(
-        numbers(&r.servable_generations(b, None).await.unwrap()),
+        numbers(&r.servable_generations(b, None, None).await.unwrap()),
         BTreeMap::from([(foreign, vec![1])])
     );
     assert!(r
-        .servable_generations(b, Some(yamada))
+        .servable_generations(b, Some(yamada), None)
         .await
         .unwrap()
         .is_empty());
@@ -4308,7 +4339,7 @@ async fn revoke_generation_keeps_the_last_approved_unless_allowed() {
     let (g2, _) = mk(r, a, made(yamada, None, &rec, ORIGIN_ADD_FINGER, strict)).await;
     let (g3, _) = mk(r, a, registered(yamada, Some("d1"), &rec)).await;
     let serving = |t: Uuid| async move {
-        let rows = r.servable_generations(t, Some(yamada)).await.unwrap();
+        let rows = r.servable_generations(t, Some(yamada), None).await.unwrap();
         rows.iter()
             .filter(|g| g.is_approved())
             .map(|g| g.generation)
@@ -5488,9 +5519,14 @@ async fn migration_244_moves_old_rows_into_generations_once() {
     su.close().await;
     // 移した世代は repo が読める (配る世代は印のある世代)
     let repo = db.repo(APP_ROLE).await;
-    let served = repo.inner.servable_generations(a, None).await.unwrap();
-    assert_eq!(served.len(), 1);
-    assert_eq!(served[0].served_record(), trimmed);
+    let served = repo
+        .inner
+        .servable_generations(a, None, None)
+        .await
+        .unwrap();
+    // 基 (印つき) と端末の記録は、登録した端末が違うので、どちらも端末ごとの材料に出る
+    assert_eq!(served.len(), 2);
+    assert!(served.iter().any(|g| g.served_record() == trimmed));
     repo.close().await;
     db.shutdown();
 }

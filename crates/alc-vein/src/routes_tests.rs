@@ -980,25 +980,38 @@ impl VeinTemplatesRepository for FakeRepo {
         &self,
         _tenant_id: Uuid,
         employee_id: Option<Uuid>,
+        device_id: Option<&str>,
     ) -> Result<Vec<GenerationRow>, DbError> {
         self.gen_check("servable_generations")?;
         if self.servable_empty.load(Ordering::SeqCst) {
             return Ok(vec![]);
         }
         let gens = self.gens.lock().unwrap();
+        // 乗務員ごと・(端末ごと) の承認済みの一番新しい番号 (SQL の l と pd)
+        let latest = |e: Uuid, device: Option<&str>| {
+            gens.iter()
+                .filter(|o| {
+                    o.employee_id == e
+                        && o.is_approved()
+                        && device.is_none_or(|d| o.registered_device_id.as_deref() == Some(d))
+                })
+                .map(|o| o.generation)
+                .max()
+        };
         let mut out: Vec<GenerationRow> = gens
             .iter()
             .filter(|g| {
                 self.is_live(g.employee_id) && employee_id.is_none_or(|e| e == g.employee_id)
             })
             .filter(|g| {
-                let latest = gens
-                    .iter()
-                    .filter(|o| o.employee_id == g.employee_id && o.is_approved())
-                    .map(|o| o.generation)
-                    .max();
-                (g.is_approved() && Some(g.generation) == latest)
-                    || (g.status == GEN_PENDING && g.generation > latest.unwrap_or(0))
+                let all = latest(g.employee_id, None);
+                let own = g
+                    .registered_device_id
+                    .as_deref()
+                    .filter(|d| device_id.is_none_or(|want| want == *d))
+                    .and_then(|d| latest(g.employee_id, Some(d)));
+                (g.is_approved() && (Some(g.generation) == all || Some(g.generation) == own))
+                    || (g.status == GEN_PENDING && g.generation > own.or(all).unwrap_or(0))
             })
             .cloned()
             .collect();
@@ -2675,7 +2688,8 @@ async fn module_list_serves_the_newest_approved_generation_to_every_device() {
     for_device["trimmed_employee_ids"] = json!([]);
     assert_eq!(get_modules_as(&repo, b"kiosk-1").await.1, for_device);
     assert_eq!(get_modules_as(&repo, b"kiosk-2").await.1, for_device);
-    // 別の端末で足した承認済みの世代が一番新しい。全員 (ヘッダ無しも) がそれを配られ、前の世代は履歴になる
+    // 別の端末 (kiosk-2) で足した承認済みの世代が一番新しい。ヘッダ無しと、その世代を登録した端末・登録した世代を持たない端末は
+    // それを配られる。世代 1 を登録した端末 (kiosk-1) は、その端末で撮った世代 1 のまま (端末ごとに配る)
     let newer = template_of_seed(2, 3);
     add_device_record(&repo, id, "kiosk-2", &newer, 5000);
     let g2 = repo.latest_gen(id);
@@ -2683,16 +2697,20 @@ async fn module_list_serves_the_newest_approved_generation_to_every_device() {
     let (_, v) = call(&repo, "GET", "/vein/module-templates", Value::Null).await;
     assert_eq!(v, after);
     assert_eq!(
-        get_modules_as(&repo, b"kiosk-1").await.1["templates"],
-        after["templates"]
-    );
-    assert_eq!(
         get_modules_as(&repo, b"kiosk-2").await.1["templates"],
         after["templates"]
     );
+    assert_eq!(
+        get_modules_as(&repo, b"kiosk-9").await.1["templates"],
+        after["templates"]
+    );
+    assert_eq!(
+        get_modules_as(&repo, b"kiosk-1").await.1["templates"],
+        before["templates"]
+    );
     // 古い `pick` は読んで捨てる
     let (_, v) = get_modules_query(&repo, b"kiosk-1", "pick=own").await;
-    assert_eq!(v["templates"], after["templates"]);
+    assert_eq!(v["templates"], before["templates"]);
 }
 
 #[tokio::test]
@@ -2769,7 +2787,13 @@ async fn a_pending_generation_is_served_only_to_the_device_that_registered_it() 
         .iter()
         .find(|t| t["employee_id"] == alone.to_string())
         .unwrap();
-    assert_eq!(t["generation"], repo.latest_gen(alone).generation);
+    // 登録した端末 (bp-1) には、そこで登録した承認済みの世代 (古い方)。それ以外の端末には一番新しい承認済み
+    assert_eq!(t["generation"], old.generation);
+    let (_, v) = get_modules_as(&repo, b"kiosk-9").await;
+    assert_eq!(
+        item_of(&v, alone)["generation"],
+        repo.latest_gen(alone).generation
+    );
 }
 
 #[tokio::test]
@@ -6740,12 +6764,13 @@ async fn add_finger_makes_an_approved_generation_without_the_approval_check() {
     assert_eq!(g.registered_device_id.as_deref(), Some("kiosk-2"));
     // 登録の履歴 (拠点カメラ用) には足さない
     assert!(repo.enroll_events.lock().unwrap().is_empty());
-    // 全端末に配る
-    for device in [&b"kiosk-1"[..], b"kiosk-2", b"kiosk-9"] {
+    // 端末ごとに配る: 足した端末と、登録した世代を持たない端末には新しい世代。世代 1 を登録した端末 (kiosk-1) は今までの世代 1
+    for (device, generation) in [(&b"kiosk-1"[..], 1), (b"kiosk-2", 2), (b"kiosk-9", 2)] {
         let (_, v) = get_modules_as(&repo, device).await;
-        assert_eq!(item_of(&v, id)["generation"], 2);
-        assert_eq!(item_of(&v, id)["record"], fresh);
+        assert_eq!(item_of(&v, id)["generation"], generation, "{device:?}");
     }
+    let (_, v) = get_modules_as(&repo, b"kiosk-9").await;
+    assert_eq!(item_of(&v, id)["record"], fresh);
     // この端末で外していた印は、足すと消える
     let uri = "/vein/device-exclusions";
     let body = json!({ "employee_id": id, "device_id": "kiosk-2" });
@@ -7027,9 +7052,10 @@ async fn approving_by_generation_id_switches_every_device_and_can_be_redone_afte
     );
     // 承認では版を変えない (登録した端末が書き直さない)
     assert_eq!(g.content_version, g2.content_version);
-    for device in [&b"bp-1"[..], b"kiosk-1"] {
+    // 端末ごとに配る: 登録した端末 (bp-1) と、世代を持たない端末は新しい世代。世代 1 を登録した端末 (kiosk-1) は世代 1 のまま
+    for (device, generation) in [(&b"bp-1"[..], 2), (b"kiosk-1", 1), (b"kiosk-9", 2)] {
         let (_, v) = get_modules_as(&repo, device).await;
-        assert_eq!(item_of(&v, id)["generation"], 2);
+        assert_eq!(item_of(&v, id)["generation"], generation, "{device:?}");
     }
     // 1 つ前に戻す: 最新の承認済み (2) を取り消し (rollback)、1 を配る
     let uri = format!("/vein/templates/{id}/rollback");
@@ -7060,7 +7086,7 @@ async fn approving_by_generation_id_switches_every_device_and_can_be_redone_afte
     );
     // 取り消した世代は承認し直せる (戻したことを取り消す)
     approve_gen(&repo, g2.id).await;
-    let (_, v) = get_modules_as(&repo, b"kiosk-1").await;
+    let (_, v) = get_modules_as(&repo, b"bp-1").await;
     assert_eq!(item_of(&v, id)["generation"], 2);
     let again = repo.gens_of(id).remove(1);
     assert_eq!((again.revoked_at, again.revoke_reason), (None, None));
@@ -8354,9 +8380,10 @@ async fn study_check_keep_grows_the_book_into_a_new_approved_generation() {
     assert_eq!((&v["kept"], &v["kept_study"]), (&json!(0), &Value::Null));
     assert!(repo.history.lock().unwrap().is_empty());
     // 全端末にその世代を配る
-    for device in [&b"kiosk-1"[..], b"kiosk-9"] {
+    // 育てた端末 (kiosk-9) と世代を持たない端末にはその世代。世代 1・2 を登録した端末 (kiosk-1) は自分の最新 (2)
+    for (device, generation) in [(&b"kiosk-9"[..], 3), (b"kiosk-5", 3), (b"kiosk-1", 2)] {
         let (_, listed) = get_modules_as(&repo, device).await;
-        assert_eq!(item_of(&listed, id)["generation"], 3);
+        assert_eq!(item_of(&listed, id)["generation"], generation, "{device:?}");
     }
     // 次の確かめでは、本に入った件は新しく足せない (本は 5 件で、同じ件は足さない) ので育たない
     let (_, again) = study_keep(&repo, id, b"kiosk-9", &study).await;
@@ -8556,4 +8583,174 @@ async fn grown_mails_are_one_per_person_per_hour_and_never_fail_the_growing() {
         .get("grown")
         .is_some());
     assert_eq!(mailer.sent.lock().unwrap().len(), 2);
+}
+
+// ---- 端末ごとに配る: その端末で登録した世代のうち承認済みで一番新しいもの。無ければ全体の最新 ----
+
+/// 端末 `device` に配っている世代の番号 (`generations=1` つき。配らなければ None)。
+async fn generation_for(repo: &Arc<FakeRepo>, device: &[u8], id: Uuid) -> Option<i64> {
+    let (_, v) = get_modules_query(repo, device, "generations=1").await;
+    v["templates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["employee_id"] == id.to_string())
+        .map(|t| t["generation"].as_i64().unwrap())
+}
+
+#[tokio::test]
+async fn each_device_gets_the_newest_approved_generation_it_registered_else_the_newest_overall() {
+    let repo = Arc::new(FakeRepo::default());
+    let id = repo.add_employee("山田");
+    let rec = |seed: u64| template_of_seeds(&[seed, seed, seed]);
+    let a = |device: &str, seed: u64, at: i64| {
+        add_gen_at(
+            &repo,
+            id,
+            Some(device),
+            &rec(seed),
+            GEN_APPROVED,
+            Some(APPROVAL_ADMIN),
+            Some(at),
+        )
+    };
+    let g1 = a("kiosk-1", 1, 100);
+    a("kiosk-2", 2, 110);
+    let g3 = a("kiosk-1", 3, 120);
+    // 登録した端末が無い世代 (登録した端末が分からない移行の行) は、どの端末の「自分の世代」にもならない
+    let g4 = add_gen_at(
+        &repo,
+        id,
+        None,
+        &rec(4),
+        GEN_APPROVED,
+        Some("migrated"),
+        Some(130),
+    );
+    // 端末ごと: 自分で登録した世代の中で一番新しいもの。無い端末は全体の最新 (管理者のログインも)
+    assert_eq!(generation_for(&repo, b"kiosk-1", id).await, Some(3));
+    assert_eq!(generation_for(&repo, b"kiosk-2", id).await, Some(2));
+    assert_eq!(generation_for(&repo, b"kiosk-9", id).await, Some(4));
+    let (_, v) = call(&repo, "GET", "/vein/module-templates", Value::Null).await;
+    assert_eq!(item_of(&v, id)["generation"], 4);
+    // served-devices も端末ごとの番号を出す
+    let (_, v) = served(&repo, id, "device_ids=kiosk-9").await;
+    for (device, generation) in [("kiosk-1", 3), ("kiosk-2", 2), ("kiosk-9", 4)] {
+        assert_eq!(device_of(&v, device)["generation"], generation, "{device}");
+    }
+    assert_eq!(v["base"]["generation"], 4);
+    // 世代単位の操作: 一番新しい世代 (4) を取り消すと、登録した世代を持たない端末は 3 になる。kiosk-1・kiosk-2 は変わらない
+    assert_eq!(
+        gen_post(&repo, Some("admin"), g4.id, "revoke", json!({}))
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(generation_for(&repo, b"kiosk-9", id).await, Some(3));
+    assert_eq!(generation_for(&repo, b"kiosk-2", id).await, Some(2));
+    // 自分の世代 (3) を取り消すと、kiosk-1 は自分の 1 に戻る
+    assert_eq!(
+        gen_post(&repo, Some("admin"), g3.id, "revoke", json!({}))
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(generation_for(&repo, b"kiosk-1", id).await, Some(1));
+    assert_eq!(generation_for(&repo, b"kiosk-9", id).await, Some(2));
+    let _ = g1;
+    // R で登録した承認待ちの世代は、今 R に配っている世代より新しければ R にだけ (generations=1)。古ければ配らない
+    let pending = add_gen_at(
+        &repo,
+        id,
+        Some("kiosk-2"),
+        &rec(5),
+        GEN_PENDING,
+        None,
+        Some(140),
+    );
+    assert_eq!(
+        generation_for(&repo, b"kiosk-2", id).await,
+        Some(pending.generation as i64)
+    );
+    assert_eq!(generation_for(&repo, b"kiosk-1", id).await, Some(1));
+    // 古い画面 (generations=1 無し) は承認待ちを知らない
+    let (_, v) = get_modules_as(&repo, b"kiosk-2").await;
+    assert_eq!(item_of(&v, id)["generation"], 2);
+    // kiosk-1 で登録した承認待ちが、その端末の承認済みより古い番号なら、配らない
+    let stale = add_gen_at(
+        &repo,
+        repo.add_employee("鈴木"),
+        Some("kiosk-1"),
+        &rec(6),
+        GEN_PENDING,
+        None,
+        Some(90),
+    );
+    let other = stale.employee_id;
+    add_gen_at(
+        &repo,
+        other,
+        Some("kiosk-1"),
+        &rec(7),
+        GEN_APPROVED,
+        Some(APPROVAL_ADMIN),
+        Some(150),
+    );
+    assert_eq!(generation_for(&repo, b"kiosk-1", other).await, Some(2));
+}
+
+#[tokio::test]
+async fn growing_starts_from_the_generation_served_to_that_device() {
+    let repo = Arc::new(FakeRepo::default());
+    approved_module(&repo, "鈴木", &template_of_seeds(&[8, 8, 8]), None);
+    let id = repo.add_employee("山田");
+    let rec = |seeds: &[u64]| template_of_seeds(seeds);
+    add_gen_at(
+        &repo,
+        id,
+        Some("kiosk-1"),
+        &rec(&[4, 5, 6]),
+        GEN_APPROVED,
+        Some(APPROVAL_ADMIN),
+        Some(50),
+    );
+    add_gen_at(
+        &repo,
+        id,
+        Some("kiosk-1"),
+        &rec(&[1, 2, 3]),
+        GEN_APPROVED,
+        Some(APPROVAL_ADMIN),
+        Some(100),
+    );
+    // ほかの端末の世代 (本が満杯で、全体の最新)。kiosk-1 にはこれを配らない
+    add_gen_at(
+        &repo,
+        id,
+        Some("kiosk-2"),
+        &rec(&[1, 2, 3, 4, 5, 6]),
+        GEN_APPROVED,
+        Some(APPROVAL_ADMIN),
+        Some(110),
+    );
+    let study = crate::refine::synthetic_study(&[1], &[Some(4), Some(5)]);
+    // kiosk-1 の照合: kiosk-1 の世代 (3 枚の本) を元に 5 枚へ育ち、育った世代は kiosk-1 の世代になる
+    let (_, v) = study_keep(&repo, id, b"kiosk-1", &study).await;
+    let g = repo.latest_gen(id);
+    assert_eq!(
+        (
+            g.generation,
+            g.entry_count,
+            g.registered_device_id.as_deref()
+        ),
+        (4, 5, Some("kiosk-1")),
+        "{v}"
+    );
+    assert_eq!(generation_for(&repo, b"kiosk-1", id).await, Some(4));
+    // kiosk-2 は自分の世代 (満杯) のまま。ほかの端末は全体の最新 (育った世代 4)
+    assert_eq!(generation_for(&repo, b"kiosk-2", id).await, Some(3));
+    assert_eq!(generation_for(&repo, b"kiosk-9", id).await, Some(4));
+    // kiosk-2 の照合: 本が満杯なので育たない
+    let (_, v) = study_keep(&repo, id, b"kiosk-2", &study).await;
+    assert!(v.get("grown").is_none(), "{v}");
 }

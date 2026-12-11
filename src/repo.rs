@@ -481,9 +481,13 @@ impl VeinTemplatesRepository for WorkerVeinTemplatesRepository {
         &self,
         tenant_id: Uuid,
         employee_id: Option<Uuid>,
+        device_id: Option<&str>,
     ) -> Result<Vec<GenerationRow>, DbError> {
-        self.timed(self.inner.servable_generations(tenant_id, employee_id))
-            .await
+        self.timed(
+            self.inner
+                .servable_generations(tenant_id, employee_id, device_id),
+        )
+        .await
     }
 
     async fn approved_generations(&self, tenant_id: Uuid) -> Result<Vec<GenerationRow>, DbError> {

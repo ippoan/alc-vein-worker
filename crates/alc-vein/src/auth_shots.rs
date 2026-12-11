@@ -1020,7 +1020,7 @@ async fn post_auth_shot(
     // 端末が持っているのは、配っている世代 (印が効いていれば抜いた後の記録。Refs ippoan/alc-app#745)
     let gens = state
         .templates
-        .servable_generations(tenant_id, None)
+        .servable_generations(tenant_id, None, Some(&device_id))
         .await
         .map_err(|e| internal_error("vein auth_shot servable_generations", e))?;
     let served = served_record(&gens, body.employee_id, &device_id, false);
@@ -1155,7 +1155,7 @@ async fn rejudge(
     shots.truncate(REJUDGE_LIMIT);
     let gens = state
         .templates
-        .servable_generations(tenant_id, None)
+        .servable_generations(tenant_id, None, None)
         .await
         .map_err(|e| internal_error("vein rejudge servable_generations", e))?;
     // 保存した記録が無い古い行は、端末が同じ撮影のあいだ今の相手の Library を使い回す
