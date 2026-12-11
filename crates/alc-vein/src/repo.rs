@@ -540,12 +540,14 @@ pub mod sql {
     LIMIT $3"#;
 
     /// 新しい順の状態と、method ごと (self / top10) の最新の判定 (撮影そのものは選ばない)。$1 tenant_id / $2 limit。
+    /// 最後の列は認証した乗務員の名前 (`employees` に無ければ NULL)。
     pub const LIST_AUTH_SHOT_STATUS: &str = r#"SELECT s.id, s.employee_id, s.device_id, s.firmware, s.module_result, s.module_slot,
         s.module_hit, s.module_score, s.module_thresholds, s.pick, s.shot_kind, s.captured_at, s.created_at, s.enroll_encrypted IS NOT NULL,
         j.logic_version, j.method, j.result, j.matched_employee_id, j.candidates::text, j.error, j.elapsed_us, j.created_at,
         t.logic_version, t.method, t.result, t.matched_employee_id, t.candidates::text, t.error, t.elapsed_us, t.created_at,
-        s.module_via, s.module_rule, s.module_fv_slot, s.module_fp_slot, s.module_fv_score
+        s.module_via, s.module_rule, s.module_fv_slot, s.module_fp_slot, s.module_fv_score, e.name
     FROM vein_auth_shots s
+    LEFT JOIN employees e ON e.id = s.employee_id AND e.tenant_id = s.tenant_id
     LEFT JOIN LATERAL (
         SELECT * FROM vein_auth_judgments x
         WHERE x.tenant_id = s.tenant_id AND x.shot_id = s.id AND x.method = 'self'

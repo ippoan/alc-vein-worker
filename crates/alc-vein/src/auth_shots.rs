@@ -292,6 +292,8 @@ pub struct StoredJudgment {
 pub struct AuthShotStatus {
     pub id: Uuid,
     pub employee_id: Uuid,
+    /// 認証した乗務員の名前 (`employees` に無ければ None)。社員 ID だけでは読めないので一覧に添える
+    pub employee_name: Option<String>,
     pub device_id: String,
     pub firmware: Option<String>,
     pub module_result: String,

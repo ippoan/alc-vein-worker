@@ -373,6 +373,7 @@ impl VeinTemplatesRepository for FakeRepo {
                 judgment_top10: latest(&judgments, s.id, "top10", *at),
                 id: s.id,
                 employee_id: s.employee_id,
+                employee_name: None,
                 device_id: s.device_id.clone(),
                 firmware: s.firmware.clone(),
                 module_result: s.module_result.clone(),
