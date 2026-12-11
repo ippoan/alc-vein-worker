@@ -63,6 +63,18 @@ private repo ippoan/vein-match への git 依存がある。ローカルは `gh 
   開発用の鍵で試すときも、本番で登録済みのテンプレートで照合できるようにするため (ユーザー決定 2026-10-19。ippoan/vein-match#20)。
   DB の `vein_templates.is_dev` (alc-migrations 179) は印が立たないので常に false。`ON CONFLICT` は 2 列 `(tenant_id, employee_id)`。
 
+## 記録の世代と守り (懸念を挙げる前に読む)
+
+module の記録は世代で持つ (`crates/alc-vein/src/generations.rs`、表は alc-migrations 243〜245。設計は ippoan/alc-app#745)。
+「守りが足りないのでは」と書く前に、下の守りがその懸念を既に塞いでいないかを確かめること。
+
+- **配る記録**: 全端末に、承認済みで番号が一番大きい世代 1 つ。登録した端末だけ、その端末の承認待ちの世代 (`?generations=1` の端末だけ)。
+- **登録 (新しい世代) の自動承認** (`auto_approve_blocked`・`others_passing`): 本人の承認済みの記録と `AUTO_APPROVE_MIN_MATCHES` (4) 件以上が合い、かつ他の人の承認済みの記録と合格の線で 1 件も合わないときだけ。欠ければ承認待ち (`too_few_matches` / `near_other` / `others_check_failed`)。
+- **育てる** (`refine::grow`、study-check の `keep: true`): 覚えの件のうち、本人と厳しい線で合い (`owner_pass`)、**他の全員の承認済みの記録と 1 件ずつ見比べて誰とも合わず** (`others.is_empty()`)、見比べ自体ができた (`others_checked`) 件だけを、本の空き (6 枚まで) の分だけ足す。照合は件ごとに比べるので、記録全体として他人に当たりやすくなることはこの条件で防いでいる。判定なしで承認済みの世代 (origin = grow) にするのはこのため。
+- **指を足す** (`add_finger`): 判定なしで承認済みの世代。足す件は端末側で厳しい線を通っている。
+- **印 (外す)**: 世代に付き全端末に効く。最大 2 枚・残り 4 枚以上 (`BASE_TRIM_MAX_REMOVED` / `BASE_TRIM_MIN_KEPT`)。
+- **組み直した記録** (育てる・印・新しい登録の流れ) は指紋互換の部分を持たない。照合は静脈の層 (FV) で通る (2026-12-11 の本番の認証ログで確認)。端末がその場で撮った記録 (native) は当面守り、書き換えない (端末側 keepsOwnRecordOver)。
+
 ## rev を上げる手順
 
 - **`alc-core-wasm`** と **`alc-worker-db`** (どちらも ippoan/alc-worker-kit。**2 つは同じ rev で一緒に上げる**): 直下の `Cargo.toml` の
