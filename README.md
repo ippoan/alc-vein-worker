@@ -299,8 +299,8 @@ cargo test -p alc-vein --test sql_db
 - 承認済みの一覧 `GET /vein/templates/approved` は承認済みだけを `employee_id` と `updated_at` で返し (テンプレートは返さない)、別テナント・
   削除済みの乗務員を載せない / 一覧と `DELETE /vein/templates/{employee_id}` は管理者だけ (管理者以外は 403)。管理者が付いた別テナントへの DELETE は 404
 - モジュールの記録は世代 (`vein_record_generations`・`vein_generation_trims`・`vein_generation_notes`、alc-migrations 243。Refs ippoan/alc-app#745) で持つ。
-  登録 (`PUT /vein/templates/{employee_id}/module`) は常に新しい世代 (番号は 1 から。同じ端末の前の承認待ちは取り消す) / 配るのは承認済みで
-  番号が一番大きい世代 1 つ (`GET /vein/module-templates`。`?generations=1` の画面にはその端末で登録した承認待ちの新しい世代も) /
+  登録 (`PUT /vein/templates/{employee_id}/module`) は常に新しい世代 (番号は 1 から。同じ端末の前の承認待ちは取り消す) / 配るのは端末ごとに、その端末で
+  登録した承認済みの一番新しい世代 (無ければ全体の承認済みの最新。`GET /vein/module-templates`。`?generations=1` の画面にはその端末で登録した承認待ちの新しい世代も) /
   承認・取り消し・1 つ前に戻す・承認し直し / 印は世代に付く (元の記録は書き換えず、効いているのは世代ごとに 1 つ。付け外しで世代の版が進む) /
   備考は追記と取り下げだけ (DB のトリガーが書き換えと DELETE を拒む) / chara の行 (`vein_templates`) は今までどおり別。
   旧い表 (`vein_templates` の module 行・`vein_device_records`・`vein_record_trims`) は読まない (戻せるように残してある)

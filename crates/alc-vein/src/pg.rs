@@ -877,11 +877,16 @@ pub async fn servable_generations(
     tx: &TenantTx<'_>,
     tenant_id: Uuid,
     employee_id: Option<Uuid>,
+    device_id: Option<&str>,
 ) -> Result<Vec<GenerationRow>, tokio_postgres::Error> {
     let rows = tx
         .query_typed(
             sql::SERVABLE_GENERATIONS,
-            &[(&tenant_id, Type::UUID), (&employee_id, Type::UUID)],
+            &[
+                (&tenant_id, Type::UUID),
+                (&employee_id, Type::UUID),
+                (&device_id, Type::TEXT),
+            ],
         )
         .await?;
     Ok(rows.iter().map(generation_row).collect())
@@ -2255,11 +2260,15 @@ impl VeinTemplatesRepository for PgVeinTemplates {
         &self,
         tenant_id: Uuid,
         employee_id: Option<Uuid>,
+        device_id: Option<&str>,
     ) -> Result<Vec<GenerationRow>, DbError> {
+        let device_id = device_id.map(str::to_owned);
         let mut client = self.client.lock().await;
         client
             .tenant_tx(tenant_id, move |tx| {
-                Box::pin(async move { servable_generations(tx, tenant_id, employee_id).await })
+                Box::pin(async move {
+                    servable_generations(tx, tenant_id, employee_id, device_id.as_deref()).await
+                })
             })
             .await
             .map_err(db_err)

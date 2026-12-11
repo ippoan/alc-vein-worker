@@ -127,29 +127,41 @@ pub(crate) struct Served<'a> {
 }
 
 /// 1 人の配る世代 (`gens` = [`crate::repo::VeinTemplatesRepository::servable_generations`] のその人の分) から、端末
-/// `requester` へ配る 1 つを選ぶ: 承認済みの一番新しい世代。ただし `with_pending` (`?generations=1` の新しい画面) で、
-/// その端末で登録した承認待ちの世代が承認済みより新しければ、それ (`pending_own`)。承認済みが無ければ承認待ちだけ。
+/// `requester` へ配る 1 つを選ぶ。**端末ごとに配る**: その端末 R で登録した世代のうち承認済みで一番新しいもの (登録・指を足す・
+/// R の照合で育てた世代・移行した元の端末の記録)。R で登録した世代が無ければ、全体の承認済みで一番新しいもの。
+/// ただし `with_pending` (`?generations=1` の新しい画面) で、R で登録した承認待ちの世代が、今 R に配る世代より新しければ、
+/// それ (`pending_own`。R にだけ)。承認済みが 1 つも無ければ承認待ちだけ。端末が分からない (管理者のログイン) ときは全体の最新。
+/// 別の端末で撮った記録は指の位置がずれて通りにくいので、端末で撮った記録を使う (Refs ippoan/alc-app#745)。
 pub(crate) fn serve<'a>(
     gens: &[&'a GenerationRow],
     requester: Option<&str>,
     with_pending: bool,
 ) -> Option<Served<'a>> {
-    let approved = gens
-        .iter()
-        .copied()
-        .filter(|g| g.is_approved())
-        .max_by_key(|g| g.generation);
+    // 配る世代: 端末 R には、R で登録した世代のうち承認済みで一番新しいもの。無ければ全体の承認済みの一番新しいもの
+    // (端末が分からない = 管理者のログインは後者だけ)。印・取り消し・戻すは世代単位 (取り消した世代は材料に入らない)
+    let approved = |device: Option<&str>| {
+        gens.iter()
+            .copied()
+            .filter(|g| {
+                g.is_approved()
+                    && device.is_none_or(|d| g.registered_device_id.as_deref() == Some(d))
+            })
+            .max_by_key(|g| g.generation)
+    };
+    let base = requester
+        .and_then(|d| approved(Some(d)))
+        .or_else(|| approved(None));
     let own_pending = requester.filter(|_| with_pending).and_then(|device| {
         gens.iter()
             .copied()
             .filter(|g| {
                 g.status == GEN_PENDING
                     && g.registered_device_id.as_deref() == Some(device)
-                    && approved.is_none_or(|a| g.generation > a.generation)
+                    && base.is_none_or(|b| g.generation > b.generation)
             })
             .max_by_key(|g| g.generation)
     });
-    match (own_pending, approved) {
+    match (own_pending, base) {
         (Some(generation), _) => Some(Served {
             generation,
             state: "pending_own",
@@ -216,7 +228,7 @@ async fn list_module_templates(
     let requester = registered_device_id(&headers)?;
     let gens = state
         .templates
-        .servable_generations(tenant_id, query.employee_id)
+        .servable_generations(tenant_id, query.employee_id, requester.as_deref())
         .await
         .map_err(|e| internal_error("vein list_module_templates", e))?;
     let people = by_employee(&gens);
@@ -601,7 +613,7 @@ async fn rotate_device_record(
     }
     let gens = state
         .templates
-        .servable_generations(tenant_id, Some(employee_id))
+        .servable_generations(tenant_id, Some(employee_id), Some(&requester))
         .await
         .map_err(|e| internal_error("vein rotate servable_generations", e))?;
     let refs: Vec<&GenerationRow> = gens.iter().collect();
@@ -707,7 +719,7 @@ async fn study_check(
         // 端末に配っている世代の記録 (GET /vein/module-templates と同じ選び方。印が効いていれば抜いた後の記録)
         let gens = state
             .templates
-            .servable_generations(tenant_id, Some(employee_id))
+            .servable_generations(tenant_id, Some(employee_id), Some(&requester))
             .await
             .map_err(|e| internal_error("vein study-check servable_generations", e))?;
         let refs: Vec<&GenerationRow> = gens.iter().collect();
@@ -1407,11 +1419,12 @@ async fn serving_generation(
 ) -> Result<GenerationRow, ApiError> {
     let gens = state
         .templates
-        .servable_generations(tenant_id, Some(employee_id))
+        .servable_generations(tenant_id, Some(employee_id), None)
         .await
         .map_err(|e| internal_error("vein serving_generation", e))?;
     gens.into_iter()
-        .find(GenerationRow::is_approved)
+        .filter(GenerationRow::is_approved)
+        .max_by_key(|g| g.generation)
         .ok_or_else(|| not_found("no_approved_module_record"))
 }
 
@@ -1465,7 +1478,7 @@ async fn served_generation(
 ) -> Result<GenerationRow, ApiError> {
     let gens = state
         .templates
-        .servable_generations(tenant_id, Some(employee_id))
+        .servable_generations(tenant_id, Some(employee_id), Some(device_id))
         .await
         .map_err(|e| internal_error("vein served_generation", e))?;
     let refs: Vec<&GenerationRow> = gens.iter().collect();
@@ -1783,7 +1796,7 @@ async fn served_devices(
     require_admin(user)?;
     let gens = state
         .templates
-        .servable_generations(tenant_id, Some(employee_id))
+        .servable_generations(tenant_id, Some(employee_id), None)
         .await
         .map_err(|e| internal_error("vein served_devices servable_generations", e))?;
     if gens.is_empty() {
