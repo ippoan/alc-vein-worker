@@ -7,8 +7,9 @@
 //! - `PUT /vein/templates/{employee_id}/module/devices` `{"record": base64}` → その端末で撮った記録を端末ごとに足す
 //!   (`X-Device-Id` 必須。承認済みの module の行が在る乗務員だけ。承認は要らない。Refs ippoan/alc-app#558)
 //! - `GET /vein/module-templates` → 承認済みのモジュールの記録の一覧 (端末が書き戻して、モジュール自身に照合させる)。
-//!   `X-Device-Id` があれば、その端末向けに「その端末の 3 件 + 他の端末の最新の 3 件」へ混ぜて返す。
-//!   `?pick=own` なら混ぜずに 1 件を選ぶ (その端末で撮った記録、無ければ他の端末の最新。`source` = `own` / `other`)。
+//!   `X-Device-Id` があれば、その端末向けに混ぜずに 1 件を選んで返す (その端末で撮った記録 = `source: "own"`。無ければ
+//!   他の端末の最新と元の行の新しいほう: 他の端末のものなら `source: "other"` + `source_device_id`、元の行なら `source` 無し)。
+//!   古いアプリが付ける `pick` は読んで捨てる (どの値でも同じ記録を返す)。
 //!   `?employee_id=<uuid>` でその 1 人だけに絞る (端末が免許証で決まった人の版を確かめる)
 //! - `GET /vein/module-templates/pending` → 承認待ちのモジュールの記録の一覧 (端末の token で。中身は返さない)
 //! - `POST /vein/templates/{employee_id}/approve-by-employee` `{"approver_employee_id", "updated_at"}` → 運行管理者
@@ -91,9 +92,6 @@ pub const MAX_MODULE_RECORDS: usize = MAX_TEMPLATES;
 /// 端末ごとの記録の自動承認に要る、登録した記録の件のうち承認済みの記録と合う件の数 (6 件中 4 件。2026-11-07 オーナー決定)。
 /// 件が 4 件に満たない記録は全部合っても届かない (承認待ちになる)。
 pub const AUTO_APPROVE_MIN_MATCHES: usize = 4;
-
-/// 端末向けに混ぜる記録の、1 つの出どころから取る件数 (自分の 3 件 + 他の端末の 3 件 = 記録の上限の 6 件)。
-const MIX_TAKE: usize = 3;
 
 pub fn tenant_router() -> Router<VeinState> {
     Router::new()
@@ -317,8 +315,6 @@ struct RotateBody {
     /// (省略したときは覚えから選ぶ経路だけ。Refs ippoan/alc-app#813)。どちらも無ければ 400 `record_required`
     #[serde(default)]
     record: Option<String>,
-    /// 端末が今どちらの組み方で取っているか (`own` なら [`pick_for_device`]、無ければ [`compose_for_device`])
-    pick: Option<String>,
     /// モジュールの覚え込みの記録 (`VEIN SYNC READ <id> STUDY`、base64)。在れば撮った 1 本ではなく、覚えから本人の件を
     /// 選んで入れ替える ([`crate::refine`])
     study_record: Option<String>,
@@ -331,8 +327,6 @@ struct StudyCheckBody {
     /// 越えた件をその端末の覚えに足し、組んだ覚え込みの記録を返す (無し / `false` は照らすだけ)
     #[serde(default)]
     keep: bool,
-    /// `keep` のとき、端末が今どちらの組み方で取っているか (`own` なら [`pick_for_device`]、無ければ [`compose_for_device`])
-    pick: Option<String>,
     /// 確かめた枠 (10〜100。日報の覚えの確かめに載せる。古い画面は送らない)
     #[serde(default)]
     slot: Option<i64>,
@@ -963,94 +957,13 @@ async fn list_templates(
     })))
 }
 
-/// 端末向けの記録の組み方のうち、混ぜる出どころ 1 つ (base64 の記録と、いつの記録か)。
-struct MixSource<'a> {
-    /// 撮った端末。元の行 (vein_templates) は登録した端末が分からないことがある。
-    device_id: Option<&'a str>,
-    /// 元の行 (vein_templates) か。端末ごとの記録 (vein_device_records) なら false。
-    is_base: bool,
-    record: &'a str,
-    updated_at: DateTime<Utc>,
-}
-
-/// 元の行 `base` と、その乗務員の端末ごとの記録 `devices` から、端末 `requester` へ配る 1 件を組む
-/// (Refs ippoan/alc-app#558)。
-/// - 自分 = `requester` で撮った記録 (端末ごとの記録、無ければ元の行がその端末のもの)。
-///   他 = 自分でない出どころのうち `requester` の端末でない最新 (`updated_at`) のもの。
-/// - 自分と他が揃えば、自分の 3 件 + 他の 3 件に混ぜる (`updated_at` は 2 つの新しいほう)。
-/// - 自分が無く端末ごとの記録が在れば、新しい順の 2 つを 3 件 + 3 件に混ぜる。
-/// - 端末ごとの記録が無い・自分だけで他が無いときは `base` のまま。
-/// - 読めない・混ぜられないときは warn を出して `base` のまま。
-/// - ただし自分の端末ごとの記録が [`MAXREG`] 件揃っていれば、それ自体を混ぜずに返す (照合のたびに入れ替えた記録
-///   [`rotate_device_record`] は、もう他の端末の件を含む。混ぜ直すと入れ替えた件を捨てる)。
-fn compose_for_device(
-    base: VeinTemplateRow,
-    devices: &[&DeviceRecordRow],
-    requester: &str,
-) -> ModuleRecordItem {
-    let mut sources = vec![MixSource {
-        device_id: base.registered_device_id.as_deref(),
-        is_base: true,
-        record: &base.template,
-        updated_at: base.updated_at,
-    }];
-    sources.extend(devices.iter().map(|d| MixSource {
-        device_id: Some(d.device_id.as_str()),
-        is_base: false,
-        record: &d.record,
-        updated_at: d.updated_at,
-    }));
-    // 新しい順 (同時刻は元の行が先。sort は安定)
-    sources.sort_by_key(|s| std::cmp::Reverse(s.updated_at));
-    let from_requester = |s: &MixSource| s.device_id == Some(requester);
-    let mine = sources
-        .iter()
-        .position(|s| !s.is_base && from_requester(s))
-        .or_else(|| sources.iter().position(|s| s.is_base && from_requester(s)));
-    let pair = match mine {
-        Some(m) => sources
-            .iter()
-            .position(|s| !from_requester(s))
-            .map(|o| (m, o)),
-        None => (!devices.is_empty()).then_some((0, 1)),
-    };
-    if let Some(m) = mine.filter(|&m| !sources[m].is_base) {
-        if record_count(sources[m].record) == Some(MAXREG) {
-            return ModuleRecordItem {
-                employee_id: base.employee_id,
-                record: sources[m].record.to_owned(),
-                updated_at: sources[m].updated_at,
-                registered_device_id: base.registered_device_id.clone(),
-                composed: false,
-                source: None,
-                record_kind: None,
-            };
-        }
-    }
-    let Some((a, b)) = pair else {
-        return base.into();
-    };
-    let updated_at = sources[a].updated_at.max(sources[b].updated_at);
-    match mix_records(sources[a].record, sources[b].record) {
-        Some(record) => ModuleRecordItem {
-            employee_id: base.employee_id,
-            record,
-            updated_at,
-            registered_device_id: base.registered_device_id,
-            composed: true,
-            source: None,
-            record_kind: None,
-        },
-        None => {
-            let employee_id = base.employee_id;
-            tracing::warn!("vein module-templates: {employee_id} の記録を混ぜられず元のまま返す");
-            base.into()
-        }
-    }
-}
-
-/// `pick=own` の 1 件 (Refs ippoan/alc-app-s3#352): 混ぜずに、`requester` で撮った記録 (端末ごとの記録、無ければ
-/// 元の行がその端末のもの) を選ぶ。無ければ出どころのうち最新 (`updated_at`) のもの。
+/// 元の行 `base` と、その乗務員の端末ごとの記録 `devices` から、端末 `requester` へ配る 1 件を選ぶ。混ぜない
+/// (記録の件を 2 つの出どころから組み合わせない。Refs ippoan/alc-app-s3#352)。
+/// 1. `requester` で撮った記録 (端末ごとの記録、無ければ元の行がその端末のもの) = `own`。
+/// 2. 無ければ、他の端末の記録のうち最新と元の行を比べ、他の端末のほうが新しければそれ (`other` = 引き継ぎ。
+///    `source_device_id` に撮った端末)、そうでなければ元の行 (`source` は出さない)。
+///
+/// 自分の記録は件数に関わらずそのまま返す (照合のたびに入れ替えた記録 [`rotate_device_record`] も同じ)。
 fn pick_for_device(
     base: VeinTemplateRow,
     devices: &[&DeviceRecordRow],
@@ -1060,15 +973,17 @@ fn pick_for_device(
         .iter()
         .filter(|d| d.device_id == requester)
         .max_by_key(|d| d.updated_at);
-    // 自分が無ければ、元の行と端末ごとの記録のうち最新 (同時刻は元の行。[`compose_for_device`] の並べ方と同じ)
-    let newest = devices
+    let newest_other = devices
         .iter()
         .max_by_key(|d| d.updated_at)
         .filter(|d| d.updated_at > base.updated_at);
     let (chosen, source) = match own {
-        Some(d) => (Some(d), "own"),
-        None if base.registered_device_id.as_deref() == Some(requester) => (None, "own"),
-        None => (newest, "other"),
+        Some(d) => (Some(d), Some("own")),
+        None if base.registered_device_id.as_deref() == Some(requester) => (None, Some("own")),
+        None => match newest_other {
+            Some(d) => (Some(d), Some("other")),
+            None => (None, None),
+        },
     };
     let mut item: ModuleRecordItem = match chosen {
         Some(d) => ModuleRecordItem {
@@ -1078,32 +993,23 @@ fn pick_for_device(
             registered_device_id: base.registered_device_id,
             composed: false,
             source: None,
+            source_device_id: (source == Some("other")).then(|| d.device_id.clone()),
             record_kind: None,
         },
         None => base.into(),
     };
-    item.source = Some(source);
+    item.source = source;
     item
-}
-
-/// base64 の記録 2 つから先頭 [`MIX_TAKE`] 件ずつを取り、混ぜた記録を base64 で返す。読めなければ `None`。
-fn mix_records(a: &str, b: &str) -> Option<String> {
-    let a = STANDARD.decode(a).ok()?;
-    let b = STANDARD.decode(b).ok()?;
-    let mixed = vein_match_search::mix_templates(&[(&a, MIX_TAKE), (&b, MIX_TAKE)]).ok()?;
-    Some(STANDARD.encode(mixed))
 }
 
 #[derive(Debug, Deserialize)]
 struct ModuleTemplatesQuery {
-    /// `own` だけ受ける (混ぜずに 1 件を選ぶ。[`pick_for_device`])
-    pick: Option<String>,
     /// この乗務員だけに絞る
     employee_id: Option<Uuid>,
 }
 
 /// 承認済みのモジュールの記録の一覧 (端末のモジュールへ書き戻す元)。`X-Device-Id` があれば、その端末向けに
-/// [`compose_for_device`] で組む (`?pick=own` なら [`pick_for_device`] で選ぶ。端末ごとの記録は 1 回の問い合わせで
+/// [`pick_for_device`] で選ぶ (端末ごとの記録は 1 回の問い合わせで
 /// 全員分)。無ければ (管理者のログイン) 元の行のまま。`?employee_id=` はその 1 人に絞る (居なければ空の一覧)。
 ///
 /// `X-Device-Id` があるとき、その端末で一時的に外している乗務員 (`POST /vein/device-exclusions`) の記録は返さない。
@@ -1121,7 +1027,6 @@ async fn list_module_templates(
     Query(query): Query<ModuleTemplatesQuery>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    let pick_own = parse_pick(query.pick.as_deref())?;
     let requester = registered_device_id(&headers)?;
     let mut rows = state
         .templates
@@ -1159,7 +1064,7 @@ async fn list_module_templates(
                 .filter(|d| d.employee_id == base.employee_id)
                 .collect();
             let trim = trims.iter().find(|t| t.employee_id == base.employee_id);
-            serve_for_device(base, &own, &requester, pick_own, trim)
+            serve_for_device(base, &own, &requester, trim)
         })
         .collect();
     let mut out = json!({ "templates": templates });
@@ -1177,26 +1082,13 @@ async fn list_module_templates(
     Ok(Json(out))
 }
 
-/// `pick` の値: 無し = 混ぜる、`own` = 混ぜずに選ぶ。他は 422 `invalid_pick`
-pub(crate) fn parse_pick(pick: Option<&str>) -> Result<bool, ApiError> {
-    match pick {
-        None => Ok(false),
-        Some("own") => Ok(true),
-        Some(_) => Err(unprocessable(
-            "invalid_pick",
-            "pick は own だけ指定できます",
-        )),
-    }
-}
-
-/// 端末 `requester` へ配る 1 件 (`pick_own` なら [`pick_for_device`]、でなければ [`compose_for_device`])。
-/// その端末で本を抜いた記録 `trim` が効いていれば、それを混ぜ直さずに返す (`record_kind: "trimmed"`。混ぜると
-/// 抜いた本が戻る。Refs ippoan/alc-app#745)
+/// 端末 `requester` へ配る 1 件 ([`pick_for_device`])。
+/// その端末で本を抜いた記録 `trim` が効いていれば、それをそのまま返す (`record_kind: "trimmed"`。
+/// Refs ippoan/alc-app#745)
 pub(crate) fn serve_for_device(
     base: VeinTemplateRow,
     devices: &[&DeviceRecordRow],
     requester: &str,
-    pick_own: bool,
     trim: Option<&RecordTrimRow>,
 ) -> ModuleRecordItem {
     if let Some(t) = trim {
@@ -1207,14 +1099,11 @@ pub(crate) fn serve_for_device(
             registered_device_id: base.registered_device_id,
             composed: false,
             source: None,
+            source_device_id: None,
             record_kind: Some("trimmed"),
         };
     }
-    if pick_own {
-        pick_for_device(base, devices, requester)
-    } else {
-        compose_for_device(base, devices, requester)
-    }
+    pick_for_device(base, devices, requester)
 }
 
 /// 照合が通った端末の 1 本で、その端末へ配っている記録の一番古い 1 本を入れ替え、その端末の記録として預かる
@@ -1238,7 +1127,6 @@ async fn rotate_device_record(
             "X-Device-Id (端末の token) が要ります",
         ));
     };
-    let pick_own = parse_pick(body.pick.as_deref())?;
     match &body.record {
         Some(record) => validate_module_record(record)?,
         None if body.study_record.is_none() => {
@@ -1296,7 +1184,7 @@ async fn rotate_device_record(
         .filter(|d| d.employee_id == employee_id)
         .collect();
     let base_record = base.template.clone();
-    let served = serve_for_device(base, &own, &requester, pick_own, None);
+    let served = serve_for_device(base, &own, &requester, None);
     if let Some(study) = body.study_record {
         let approved: Vec<&str> =
             approved_records(&base_record, devices.iter(), employee_id).collect();
@@ -1381,7 +1269,7 @@ async fn rotate_device_record(
 /// 1 件だけの記録で足す。そのうえで、その端末に配っている登録部と、その端末で越えた覚えの件 (同じ件を除いて新しい方から
 /// 6 件、古い順) で組んだ記録を `kept_study` (base64、mode 0 = 層なし。件が無ければ null) と `kept` (件数) で返す
 /// (共通の記録は変えない)。
-/// 端末 token に返る範囲は `GET /vein/module-templates` と同じ (`pick` もそちらと同じ)。Refs ippoan/alc-app#817
+/// 端末 token に返る範囲は `GET /vein/module-templates` と同じ 。Refs ippoan/alc-app#817
 async fn study_check(
     State(state): State<VeinState>,
     Extension(TenantId(tenant_id)): Extension<TenantId>,
@@ -1451,7 +1339,6 @@ async fn study_check(
     });
     let mut kept_count = None;
     if body.keep {
-        let pick_own = parse_pick(body.pick.as_deref())?;
         // 端末に配っている記録 (GET /vein/module-templates と同じ組み方。本を抜いた記録が効いていればそれ)
         let trims = state
             .templates
@@ -1463,7 +1350,7 @@ async fn study_check(
             .filter(|d| d.employee_id == employee_id)
             .collect();
         let trim = trims.iter().find(|t| t.employee_id == employee_id);
-        let served = serve_for_device(base.clone(), &own, &requester, pick_own, trim);
+        let served = serve_for_device(base.clone(), &own, &requester, trim);
         let history = state
             .templates
             .list_device_record_history(
@@ -2036,14 +1923,12 @@ fn unreadable_record() -> ApiError {
     unprocessable("unreadable_record", "記録を本に分けられません")
 }
 
-/// 本を抜く元: 乗務員 `employee_id` の、端末 `device_id` へ配る記録 (本を抜いた記録を除いた、元の組み方。`pick_own` は
-/// 端末の組み方)。承認済みの module の記録の一覧も返す (相手の材料に使う)。記録が無ければ 404 `no_approved_module_record`。
+/// 本を抜く元: 乗務員 `employee_id` の、端末 `device_id` へ配る記録 (本を抜いた記録を除いた、元の組み方)。承認済みの module の記録の一覧も返す (相手の材料に使う)。記録が無ければ 404 `no_approved_module_record`。
 async fn untrimmed_record(
     state: &VeinState,
     tenant_id: Uuid,
     employee_id: Uuid,
     device_id: &str,
-    pick_own: bool,
 ) -> Result<(Vec<VeinTemplateRow>, ModuleRecordItem), ApiError> {
     let bases = state
         .templates
@@ -2064,7 +1949,7 @@ async fn untrimmed_record(
         .iter()
         .filter(|d| d.employee_id == employee_id)
         .collect();
-    let served = serve_for_device(base, &own, device_id, pick_own, None);
+    let served = serve_for_device(base, &own, device_id, None);
     Ok((bases, served))
 }
 
@@ -2076,15 +1961,13 @@ struct TrimCandidatesQuery {
     device_id: String,
     /// 重複した登録しようとした人 (A)。省略すると相手の材料は探さず、B の本ごとの「他の本との点数」だけを出す
     partner_id: Option<Uuid>,
-    /// 端末の組み方 (`own` = [`pick_for_device`]。無ければ [`compose_for_device`])
-    pick: Option<String>,
 }
 
 /// 本ごとの点数 (管理者だけ。Refs ippoan/alc-app#745)。B (`employee_id`) の、その端末へ配っている記録 (本を抜いた記録が
 /// 効いていれば、その元の記録) を 1 本ずつに分け、本ごとに [`crate::auth_shots::entry_scores`] で「B の他の本との点数」と
 /// 「A (`partner_id`) の材料との点数」を出す。A の材料は A の承認済みの module の記録 (`partner_source: "record"`)、
 /// 無ければ重複の通知で撮った A の 1 本 (`"capture"`)、どちらも無ければ `null` (`partner` も null)。
-/// `record_kind` は元の記録の組み方 (`composed` = 混ぜた / `own`・`other` = `pick=own` で選んだ / `stored` = 預かったまま)。
+/// `record_kind` は元の記録の出どころ (`own`・`other` = 選んだ / `stored` = 元の行のまま)。
 /// `partner_id` を省略したときは A の材料を探さず (`enrolling_capture` も呼ばない)、`partner_source` は `null`、各本の
 /// `partner` は null・`suggested` は false になる (B の本どうしの点数 `self` だけで、似ていない本を管理者が選ぶ)。
 /// B の記録が無ければ 404 `no_approved_module_record`、本に分けられなければ 422 `unreadable_record`、
@@ -2096,7 +1979,6 @@ async fn record_trim_candidates(
     Query(query): Query<TrimCandidatesQuery>,
 ) -> Result<Json<Value>, ApiError> {
     require_admin(user)?;
-    let pick_own = parse_pick(query.pick.as_deref())?;
     let device_id = check_device_id(&query.device_id)?;
     let (employee_id, partner_id) = (query.employee_id, query.partner_id);
     if partner_id == Some(employee_id) {
@@ -2105,8 +1987,7 @@ async fn record_trim_candidates(
             "本を抜く人と重複した相手が同じです",
         ));
     }
-    let (bases, served) =
-        untrimmed_record(&state, tenant_id, employee_id, &device_id, pick_own).await?;
+    let (bases, served) = untrimmed_record(&state, tenant_id, employee_id, &device_id).await?;
     let active = state
         .templates
         .record_trims_on_device(tenant_id, &device_id)
@@ -2125,11 +2006,7 @@ async fn record_trim_candidates(
     .await?;
     let templates = crate::auth_shots::entry_scores(&served.record, partner.as_deref())
         .ok_or_else(unreadable_record)?;
-    let record_kind = match (served.composed, served.source) {
-        (true, _) => "composed",
-        (false, Some(source)) => source,
-        (false, None) => "stored",
-    };
+    let record_kind = served.source.unwrap_or("stored");
     let active_trim = active.map(
         |t| json!({ "id": t.id, "removed_indexes": t.removed_indexes, "created_at": t.created_at }),
     );
@@ -2211,6 +2088,24 @@ fn trim_record(record: &str, remove: &[usize]) -> Result<(String, Vec<i32>), Api
 pub const BASE_TRIM_MAX_REMOVED: usize = 2;
 pub const BASE_TRIM_MIN_KEPT: usize = 4;
 
+/// 本を抜く口の共通の上限 (基の記録も端末ごとの印も同じ): 抜いた本が [`BASE_TRIM_MAX_REMOVED`] 本を超える・残りが
+/// [`BASE_TRIM_MIN_KEPT`] 本に満たなければ 422 (`too_many_removed` / `too_few_remaining`)。
+fn check_trim_limits(removed: &[i32], trimmed: &str) -> Result<(), ApiError> {
+    if removed.len() > BASE_TRIM_MAX_REMOVED {
+        return Err(unprocessable(
+            "too_many_removed",
+            "一度に抜けるのは 2 本までです",
+        ));
+    }
+    if record_count(trimmed).is_none_or(|n| n < BASE_TRIM_MIN_KEPT) {
+        return Err(unprocessable(
+            "too_few_remaining",
+            "残りが 4 本以上になるように抜いてください",
+        ));
+    }
+    Ok(())
+}
+
 /// 基の記録を読む (管理者の口の共通): 承認済みの module の行が無ければ 404 `no_approved_module_record`。
 async fn base_record_of(
     state: &VeinState,
@@ -2240,7 +2135,7 @@ struct BaseTrimCandidatesQuery {
     partner_id: Option<Uuid>,
 }
 
-/// 基の記録の本ごとの点数 (管理者だけ。Refs ippoan/alc-app#745)。基の記録は端末に依らない (端末ごとの `pick`・`device_id` は
+/// 基の記録の本ごとの点数 (管理者だけ。Refs ippoan/alc-app#745)。基の記録は端末に依らない (端末ごとの `device_id` は
 /// 要らない)。本を抜いていれば、退避してある元の記録の本を並べる (位置は元の記録の中での順で、抜いた本は `base_trim` の
 /// `removed_indexes`)。点数の出し方は [`record_trim_candidates`] と同じ。`record_kind` は `"base"`。
 /// 基が無ければ 404 `no_approved_module_record`、本に分けられなければ 422 `unreadable_record`、
@@ -2304,18 +2199,7 @@ async fn create_base_trim(
     let base = base_record_of(&state, tenant_id, employee_id).await?;
     let source = base.original_record.as_deref().unwrap_or(&base.template);
     let (trimmed, removed) = trim_record(source, &body.removed_indexes)?;
-    if removed.len() > BASE_TRIM_MAX_REMOVED {
-        return Err(unprocessable(
-            "too_many_removed",
-            "一度に抜けるのは 2 本までです",
-        ));
-    }
-    if record_count(&trimmed).is_none_or(|n| n < BASE_TRIM_MIN_KEPT) {
-        return Err(unprocessable(
-            "too_few_remaining",
-            "残りが 4 本以上になるように抜いてください",
-        ));
-    }
+    check_trim_limits(&removed, &trimmed)?;
     let (updated_at, trimmed_at) = state
         .templates
         .base_trim(
@@ -2413,9 +2297,12 @@ async fn post_sync_report(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 struct ServedDevice {
     device_id: String,
-    /// `base` (基の記録のまま) / `composed` (混ぜた記録) / `own` (端末ごとの記録) / `other` (`pick=own` で他の端末の記録) /
+    /// `base` (基の記録のまま) / `own` (端末の記録) / `other` (他の端末の記録を引き継いでいる) /
     /// `trimmed` (端末ごとに本を抜いた記録) / `excluded` (この端末で一時的に外していて何も配らない)
     record_kind: &'static str,
+    /// `record_kind` が `other` (引き継ぎ) のとき、その記録を撮った端末
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_device_id: Option<String>,
     /// 配っている記録の件数 (本。読めなければ・配らなければ null)
     record_count: Option<usize>,
     /// 配っている記録の版 (配らなければ null)
@@ -2457,7 +2344,6 @@ struct ServedBasis<'a> {
     base_trim: Option<&'a BaseTrimInfo>,
     /// この乗務員の端末ごとの記録 (全端末分)
     own: &'a [&'a DeviceRecordRow],
-    pick_own: bool,
 }
 
 /// 端末 `device_id` へ配っている記録を [`serve_for_device`] と同じ規則で組み、見え方にする。
@@ -2473,14 +2359,11 @@ fn served_device(
         base,
         base_trim,
         own,
-        pick_own,
     } = *basis;
-    let served =
-        (!excluded).then(|| serve_for_device(base.clone(), own, device_id, pick_own, trim));
+    let served = (!excluded).then(|| serve_for_device(base.clone(), own, device_id, trim));
     let record_kind = match &served {
         None => "excluded",
         Some(s) if s.record_kind == Some("trimmed") => "trimmed",
-        Some(s) if s.composed => "composed",
         Some(s) if s.record == base.template => "base",
         Some(s) if s.source == Some("other") => "other",
         Some(_) => "own",
@@ -2499,6 +2382,10 @@ fn served_device(
     ServedDevice {
         device_id: device_id.to_owned(),
         record_kind,
+        source_device_id: served
+            .as_ref()
+            .filter(|_| record_kind == "other")
+            .and_then(|s| s.source_device_id.clone()),
         record_count: served.as_ref().and_then(|s| record_count(&s.record)),
         updated_at: served.as_ref().map(|s| s.updated_at),
         record_hash: hash,
@@ -2511,7 +2398,7 @@ fn served_device(
             },
             overridden_by: match record_kind {
                 "trimmed" => Some("device_trim"),
-                "composed" | "own" | "other" => Some("device_record"),
+                "own" | "other" => Some("device_record"),
                 _ => None,
             },
         }),
@@ -2531,8 +2418,6 @@ struct ServedDevicesQuery {
     /// 端末の一覧 (カンマ区切り。画面が端末の一覧から渡す)。サーバーが知っている端末 (登録した端末・端末ごとの記録・印・報告)
     /// には足される。形が不正な id は 422 `invalid_device_id`
     device_ids: Option<String>,
-    /// `own` = 端末が `pick=own` で取る設定 ([`pick_for_device`] の規則で見る)。省略は混ぜる
-    pick: Option<String>,
 }
 
 /// 乗務員 1 人の記録を各端末へ何として配っているかと、端末が最後に書いた版 (管理者だけ。Refs ippoan/alc-app#745)。
@@ -2546,7 +2431,6 @@ async fn served_devices(
     Query(query): Query<ServedDevicesQuery>,
 ) -> Result<Json<Value>, ApiError> {
     require_admin(user)?;
-    let pick_own = parse_pick(query.pick.as_deref())?;
     let base = state
         .templates
         .list(tenant_id, FORMAT_MODULE)
@@ -2615,7 +2499,6 @@ async fn served_devices(
         base: &base,
         base_trim: base_trim.as_ref(),
         own: &own,
-        pick_own,
     };
     let served: Vec<ServedDevice> = ids
         .iter()
@@ -2678,14 +2561,12 @@ struct TrimBody {
     device_id: String,
     /// 抜く本の位置 (0 始まり。`GET /vein/record-trims/candidates` の `index`)
     remove_indexes: Vec<usize>,
-    /// 候補を出したときと同じ組み方 (`own` か無し)
-    #[serde(default)]
-    pick: Option<String>,
 }
 
 /// 本を抜く (管理者だけ。Refs ippoan/alc-app#745)。B の、その端末へ配っている元の記録 ([`untrimmed_record`]) から
 /// `remove_indexes` の本を抜いて組み直し ([`trim_record`])、その端末で効いている行があれば元に戻してから新しい行を入れる。
-/// 以後その端末へはそれを混ぜ直さずに配る。B の記録が無ければ 404 `no_approved_module_record`、生きている社員が居なければ
+/// 以後その端末へはそれをそのまま配る。基の記録と同じ上限 ([`BASE_TRIM_MAX_REMOVED`] 本まで・残り [`BASE_TRIM_MIN_KEPT`] 本以上。
+/// 超えると 422 `too_many_removed` / `too_few_remaining`)。B の記録が無ければ 404 `no_approved_module_record`、生きている社員が居なければ
 /// 404 `employee_not_found`。200 `{"id", "employee_id", "device_id", "removed_indexes", "created_at", "created_by_user_id"}`
 async fn create_record_trim(
     State(state): State<VeinState>,
@@ -2694,11 +2575,10 @@ async fn create_record_trim(
     Json(body): Json<TrimBody>,
 ) -> Result<Json<Value>, ApiError> {
     let created_by = require_admin(user)?;
-    let pick_own = parse_pick(body.pick.as_deref())?;
     let device_id = check_device_id(&body.device_id)?;
-    let (_, served) =
-        untrimmed_record(&state, tenant_id, body.employee_id, &device_id, pick_own).await?;
+    let (_, served) = untrimmed_record(&state, tenant_id, body.employee_id, &device_id).await?;
     let (trimmed, removed) = trim_record(&served.record, &body.remove_indexes)?;
+    check_trim_limits(&removed, &trimmed)?;
     let row = state
         .templates
         .create_record_trim(

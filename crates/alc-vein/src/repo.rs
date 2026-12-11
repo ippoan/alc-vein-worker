@@ -221,12 +221,15 @@ pub struct ModuleRecordItem {
     pub updated_at: DateTime<Utc>,
     /// 登録した端末の id (JSON では null か文字列)。常に元の行 (vein_templates) のもの。
     pub registered_device_id: Option<String>,
-    /// 要求した端末のために、端末ごとの記録を混ぜて組んだ記録なら true。
+    /// 常に false (混ぜることは無くなった。古いアプリの型が持っているので残す)。
     pub composed: bool,
-    /// `pick=own` で選んだ出どころ (`own` = 要求した端末で撮った記録 / `other` = 他の端末の最新)。
-    /// `pick` を付けない要求では JSON に出さない。
+    /// 配った出どころ (`own` = 要求した端末で撮った記録 / `other` = 他の端末の記録を引き継いだ)。
+    /// 元の行のままのときは JSON に出さない。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<&'static str>,
+    /// `source` が `other` のとき、その記録を撮った端末 (引き継ぎ元)。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_device_id: Option<String>,
     /// 記録の種類。`trimmed` = 管理者が本を抜いた記録 ([`RecordTrimRow`]) をそのまま返した (混ぜ直していない)。
     /// それ以外は JSON に出さない (Refs ippoan/alc-app#745)
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -350,6 +353,7 @@ impl From<VeinTemplateRow> for ModuleRecordItem {
             registered_device_id: r.registered_device_id,
             composed: false,
             source: None,
+            source_device_id: None,
             record_kind: None,
         }
     }

@@ -2463,12 +2463,6 @@ fn count_of(b64: &str) -> u8 {
     vein_match_search::parse_template(&t).unwrap().0.count
 }
 
-/// 期待値: `a` の 3 件の後ろに `b` の 3 件を並べた記録 (base64)。
-fn mixed_of(a: &str, b: &str) -> String {
-    let (a, b) = (STANDARD.decode(a).unwrap(), STANDARD.decode(b).unwrap());
-    STANDARD.encode(vein_match_search::mix_templates(&[(&a, 3), (&b, 3)]).unwrap())
-}
-
 /// 承認済みの module の行を作る (`device` はその行の登録した端末)。
 fn approved_module(repo: &FakeRepo, name: &str, record: &str, device: Option<&str>) -> Uuid {
     let id = repo.add_employee(name);
@@ -2629,7 +2623,10 @@ async fn module_list_without_device_id_or_device_records_is_unchanged() {
     let mut for_device = before.clone();
     for_device["excluded_employee_ids"] = json!([]);
     for_device["trimmed_employee_ids"] = json!([]);
-    assert_eq!(get_modules_as(&repo, b"kiosk-1").await.1, for_device);
+    // 元の行をそれを撮った端末へ返すときは自分の記録 (`source: own`)、他の端末へは元の行のまま (`source` 無し)
+    let mut for_kiosk_1 = for_device.clone();
+    for_kiosk_1["templates"][0]["source"] = json!("own");
+    assert_eq!(get_modules_as(&repo, b"kiosk-1").await.1, for_kiosk_1);
     assert_eq!(get_modules_as(&repo, b"kiosk-2").await.1, for_device);
     // ヘッダ無しは端末ごとの記録が在っても混ぜない
     add_device_record(&repo, id, "kiosk-2", &template_of_seed(2, 3), 200);
@@ -2648,107 +2645,6 @@ async fn module_list_rejects_invalid_device_id_and_db_errors() {
         get_modules_as(&repo, b"kiosk-1").await.0,
         StatusCode::INTERNAL_SERVER_ERROR
     );
-}
-
-#[tokio::test]
-async fn module_list_mixes_own_and_the_newest_other_for_the_requester() {
-    let repo = Arc::new(FakeRepo::default());
-    // 元の行 = kiosk-1 の 3 件。kiosk-2 (古い) と kiosk-3 (新しい) の端末ごとの記録
-    let base = template_of_seed(1, 3);
-    let id = approved_module(&repo, "山田", &base, Some("kiosk-1"));
-    add_device_record(&repo, id, "kiosk-2", &template_of_seed(2, 3), 200);
-    add_device_record(&repo, id, "kiosk-3", &template_of_seed(3, 3), 300);
-    // 別の乗務員 (端末ごとの記録が無い) はそのまま
-    let alone = approved_module(&repo, "鈴木", &template_of_seed(9, 3), Some("kiosk-1"));
-
-    // kiosk-1 向け: 自分 = 元の行の 3 件、他 = 最新の kiosk-3 の 3 件
-    let (status, v) = get_modules_as(&repo, b"kiosk-1").await;
-    assert_eq!(status, StatusCode::OK);
-    let item = &v["templates"][0];
-    assert_eq!(item["employee_id"], id.to_string());
-    assert_eq!(item["composed"], true);
-    assert_eq!(item["registered_device_id"], "kiosk-1");
-    assert_eq!(item["updated_at"], json!(ts(300)));
-    let mixed = item["record"].as_str().unwrap();
-    assert_eq!(count_of(mixed), 6);
-    let expect = mixed_of(&base, &template_of_seed(3, 3));
-    assert_eq!(mixed, expect);
-    assert_eq!(v["templates"][1]["employee_id"], alone.to_string());
-    assert_eq!(v["templates"][1]["composed"], false);
-
-    // kiosk-2 向け: 自分 = kiosk-2 の端末ごとの記録、他 = 自分でない最新 = kiosk-3
-    let (_, v) = get_modules_as(&repo, b"kiosk-2").await;
-    let item = &v["templates"][0];
-    assert_eq!(item["composed"], true);
-    assert_eq!(item["updated_at"], json!(ts(300)));
-    assert_eq!(
-        item["record"],
-        mixed_of(&template_of_seed(2, 3), &template_of_seed(3, 3))
-    );
-    // kiosk-3 向け: 他 = 自分でない最新 = kiosk-2 (200) より新しい元の行 (100) ではなく kiosk-2
-    let (_, v) = get_modules_as(&repo, b"kiosk-3").await;
-    let item = &v["templates"][0];
-    assert_eq!(item["updated_at"], json!(ts(300)));
-    assert_eq!(
-        item["record"],
-        mixed_of(&template_of_seed(3, 3), &template_of_seed(2, 3))
-    );
-}
-
-#[tokio::test]
-async fn module_list_without_an_own_record_mixes_the_two_newest() {
-    let repo = Arc::new(FakeRepo::default());
-    let base = template_of_seed(1, 3);
-    let id = approved_module(&repo, "山田", &base, Some("kiosk-1"));
-    add_device_record(&repo, id, "kiosk-2", &template_of_seed(2, 3), 200);
-    add_device_record(&repo, id, "kiosk-3", &template_of_seed(3, 3), 300);
-    // 元の行が登録した端末が分からなくても同じ
-    let unknown = approved_module(&repo, "鈴木", &base, None);
-    add_device_record(&repo, unknown, "kiosk-2", &template_of_seed(2, 3), 150);
-
-    let (_, v) = get_modules_as(&repo, b"kiosk-9").await;
-    let item = &v["templates"][0];
-    assert_eq!(item["composed"], true);
-    assert_eq!(item["updated_at"], json!(ts(300)));
-    assert_eq!(
-        item["record"],
-        mixed_of(&template_of_seed(3, 3), &template_of_seed(2, 3))
-    );
-    let item = &v["templates"][1];
-    assert_eq!(item["composed"], true);
-    assert_eq!(item["updated_at"], json!(ts(150)));
-    assert_eq!(item["record"], mixed_of(&template_of_seed(2, 3), &base));
-}
-
-#[tokio::test]
-async fn module_list_with_only_the_requesters_own_records_is_unchanged() {
-    let repo = Arc::new(FakeRepo::default());
-    // 元の行も端末ごとの記録も kiosk-1 のもの = 他が無い
-    let base = template_of_seed(1, 3);
-    let id = approved_module(&repo, "山田", &base, Some("kiosk-1"));
-    add_device_record(&repo, id, "kiosk-1", &template_of_seed(2, 3), 200);
-    let (_, v) = get_modules_as(&repo, b"kiosk-1").await;
-    let item = &v["templates"][0];
-    assert_eq!(item["composed"], false);
-    assert_eq!(item["record"], base);
-}
-
-#[tokio::test]
-async fn module_list_falls_back_to_the_base_when_mixing_fails() {
-    let repo = Arc::new(FakeRepo::default());
-    // base64 として読めない記録 / テンプレートとして読めない記録
-    let base = template_of_seed(1, 3);
-    let a = approved_module(&repo, "山田", &base, Some("kiosk-1"));
-    add_device_record(&repo, a, "kiosk-2", "!!!", 200);
-    let b = approved_module(&repo, "鈴木", &base, Some("kiosk-1"));
-    add_device_record(&repo, b, "kiosk-2", &record(8), 200);
-    let (status, v) = get_modules_as(&repo, b"kiosk-1").await;
-    assert_eq!(status, StatusCode::OK);
-    for item in v["templates"].as_array().unwrap() {
-        assert_eq!(item["composed"], false);
-        assert_eq!(item["record"], base);
-        assert_eq!(item["updated_at"], json!(ts(100)));
-    }
 }
 
 #[tokio::test]
@@ -2784,67 +2680,125 @@ async fn get_modules_query(
 }
 
 #[tokio::test]
-async fn module_list_pick_own_returns_the_requesters_record_unmixed() {
+async fn module_list_serves_the_requesters_own_record_as_it_is_and_never_mixes() {
+    let repo = Arc::new(FakeRepo::default());
+    // 元の行 = kiosk-1 の 3 件。kiosk-2 (古い) と kiosk-3 (新しい) の端末ごとの記録 (3 件 = 6 件に満たない)
+    let base = template_of_seed(1, 3);
+    let id = approved_module(&repo, "山田", &base, Some("kiosk-1"));
+    add_device_record(&repo, id, "kiosk-2", &template_of_seed(2, 3), 200);
+    add_device_record(&repo, id, "kiosk-3", &template_of_seed(3, 3), 300);
+    // 別の乗務員 (端末ごとの記録が無い) は元の行のまま
+    let alone = approved_module(&repo, "鈴木", &template_of_seed(9, 3), Some("kiosk-2"));
+
+    // kiosk-1 向け: 元の行がその端末のもの = 自分。他の端末のほうが新しくても、6 件に満たなくても混ぜない
+    let (status, v) = get_modules_as(&repo, b"kiosk-1").await;
+    assert_eq!(status, StatusCode::OK);
+    let item = &v["templates"][0];
+    assert_eq!(item["employee_id"], id.to_string());
+    assert_eq!(item["composed"], false);
+    assert_eq!(item["source"], "own");
+    assert!(item.get("source_device_id").is_none());
+    assert_eq!(item["registered_device_id"], "kiosk-1");
+    assert_eq!(item["updated_at"], json!(ts(100)));
+    assert_eq!(item["record"], base);
+    assert_eq!(v["templates"][1]["employee_id"], alone.to_string());
+    assert_eq!(v["templates"][1]["composed"], false);
+    assert_eq!(v["templates"][1]["record"], template_of_seed(9, 3));
+
+    // kiosk-2 向け: kiosk-2 の端末ごとの記録 (3 件) がそのまま。kiosk-3 のほうが新しくても混ぜない
+    let (_, v) = get_modules_as(&repo, b"kiosk-2").await;
+    let item = &v["templates"][0];
+    assert_eq!(item["composed"], false);
+    assert_eq!(item["source"], "own");
+    assert_eq!(item["updated_at"], json!(ts(200)));
+    assert_eq!(item["record"], template_of_seed(2, 3));
+    assert_eq!(count_of(item["record"].as_str().unwrap()), 3);
+    // 別の乗務員は kiosk-2 が登録した元の行 = 自分
+    assert_eq!(v["templates"][1]["source"], "own");
+
+    // kiosk-3 向け: kiosk-3 の端末ごとの記録
+    let (_, v) = get_modules_as(&repo, b"kiosk-3").await;
+    let item = &v["templates"][0];
+    assert_eq!(item["source"], "own");
+    assert_eq!(item["updated_at"], json!(ts(300)));
+    assert_eq!(item["record"], template_of_seed(3, 3));
+}
+
+#[tokio::test]
+async fn module_list_with_several_own_records_takes_the_newest_of_them() {
     let repo = Arc::new(FakeRepo::default());
     let base = template_of_seed(1, 6);
     let id = approved_module(&repo, "山田", &base, Some("kiosk-1"));
     add_device_record(&repo, id, "kiosk-2", &template_of_seed(2, 6), 200);
     add_device_record(&repo, id, "kiosk-2", &template_of_seed(4, 6), 250);
     add_device_record(&repo, id, "kiosk-3", &template_of_seed(3, 6), 300);
-
-    // kiosk-2 向け: kiosk-2 の端末ごとの記録の新しいほう (他の端末のほうが新しくても混ぜない)
-    let (status, v) = get_modules_query(&repo, b"kiosk-2", "pick=own").await;
-    assert_eq!(status, StatusCode::OK);
+    let (_, v) = get_modules_as(&repo, b"kiosk-2").await;
     let item = &v["templates"][0];
     assert_eq!(item["record"], template_of_seed(4, 6));
     assert_eq!(item["updated_at"], json!(ts(250)));
-    assert_eq!(item["composed"], false);
-    assert_eq!(item["source"], "own");
-    assert_eq!(item["registered_device_id"], "kiosk-1");
-
-    // kiosk-1 向け: 端末ごとの記録は無いが元の行が kiosk-1 で撮ったもの
-    let (_, v) = get_modules_query(&repo, b"kiosk-1", "pick=own").await;
-    let item = &v["templates"][0];
-    assert_eq!(item["record"], base);
-    assert_eq!(item["updated_at"], json!(ts(100)));
     assert_eq!(item["source"], "own");
 }
 
 #[tokio::test]
-async fn module_list_pick_own_without_an_own_record_takes_the_newest_other() {
+async fn module_list_without_an_own_record_inherits_the_newer_other_or_keeps_the_base() {
     let repo = Arc::new(FakeRepo::default());
     let base = template_of_seed(1, 6);
-    // 端末ごとの記録のほうが新しい
+    // 他の端末のほうが新しい = 引き継ぎ (一番新しい kiosk-3 から)
     let a = approved_module(&repo, "山田", &base, Some("kiosk-1"));
     add_device_record(&repo, a, "kiosk-2", &template_of_seed(2, 6), 200);
     add_device_record(&repo, a, "kiosk-3", &template_of_seed(3, 6), 300);
-    // 元の行と同時刻 = 元の行
+    // 元の行と同時刻 = 元の行 (登録した端末が分からなくても同じ)
     let b = approved_module(&repo, "鈴木", &base, None);
     add_device_record(&repo, b, "kiosk-2", &template_of_seed(2, 6), 100);
-    // 端末ごとの記録が無い
+    // 他の端末のほうが古い = 元の行
+    let c = approved_module(&repo, "高橋", &base, Some("kiosk-1"));
+    add_device_record(&repo, c, "kiosk-2", &template_of_seed(2, 6), 50);
+    // 端末ごとの記録が無い = 元の行
     approved_module(&repo, "佐藤", &base, Some("kiosk-1"));
 
-    let (_, v) = get_modules_query(&repo, b"kiosk-9", "pick=own").await;
+    let (_, v) = get_modules_as(&repo, b"kiosk-9").await;
     let items = v["templates"].as_array().unwrap();
     assert_eq!(items[0]["record"], template_of_seed(3, 6));
     assert_eq!(items[0]["updated_at"], json!(ts(300)));
+    assert_eq!(items[0]["source"], "other");
+    assert_eq!(items[0]["source_device_id"], "kiosk-3");
     for item in items {
-        assert_eq!(item["source"], "other");
         assert_eq!(item["composed"], false);
     }
-    assert_eq!(items[1]["record"], base);
-    assert_eq!(items[2]["record"], base);
+    for item in &items[1..] {
+        assert_eq!(item["record"], base);
+        assert_eq!(item["updated_at"], json!(ts(100)));
+        assert!(item.get("source").is_none());
+        assert!(item.get("source_device_id").is_none());
+    }
 }
 
 #[tokio::test]
-async fn module_list_filters_by_employee_and_rejects_an_unknown_pick() {
+async fn module_list_ignores_pick_from_old_apps() {
+    let repo = Arc::new(FakeRepo::default());
+    let base = template_of_seed(1, 6);
+    let id = approved_module(&repo, "山田", &base, Some("kiosk-1"));
+    add_device_record(&repo, id, "kiosk-2", &template_of_seed(2, 6), 200);
+    add_device_record(&repo, id, "kiosk-3", &template_of_seed(3, 6), 300);
+    for device in [&b"kiosk-1"[..], b"kiosk-2", b"kiosk-9"] {
+        let (status, plain) = get_modules_as(&repo, device).await;
+        assert_eq!(status, StatusCode::OK);
+        for pick in ["pick=own", "pick=mixed", "pick="] {
+            let (status, v) = get_modules_query(&repo, device, pick).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(v, plain);
+        }
+    }
+}
+
+#[tokio::test]
+async fn module_list_filters_by_employee() {
     let repo = Arc::new(FakeRepo::default());
     let base = template_of_seed(1, 6);
     approved_module(&repo, "山田", &base, Some("kiosk-1"));
     let b = approved_module(&repo, "鈴木", &template_of_seed(2, 6), Some("kiosk-1"));
 
-    let (status, v) =
-        get_modules_query(&repo, b"kiosk-1", &format!("pick=own&employee_id={b}")).await;
+    let (status, v) = get_modules_query(&repo, b"kiosk-1", &format!("employee_id={b}")).await;
     assert_eq!(status, StatusCode::OK);
     let items = v["templates"].as_array().unwrap();
     assert_eq!(items.len(), 1);
@@ -2861,10 +2815,6 @@ async fn module_list_filters_by_employee_and_rejects_an_unknown_pick() {
     let (_, v) = call(&repo, "GET", &uri, Value::Null).await;
     assert_eq!(v["templates"].as_array().unwrap().len(), 1);
     assert!(v["templates"][0].get("source").is_none());
-
-    let (status, v) = get_modules_query(&repo, b"kiosk-1", "pick=mixed").await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(v["error"], "invalid_pick");
 }
 
 /// `X-Device-Id` つきで `POST …/module/devices/rotate`。
@@ -2908,15 +2858,6 @@ async fn rotate_requires_device_id_valid_input_and_an_approved_row() {
     let (status, v) = rotate(&repo, id, None, json!({ "record": fresh })).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(v["error"], "device_id_required");
-    let (status, v) = rotate(
-        &repo,
-        id,
-        Some(b"kiosk-9"),
-        json!({ "record": fresh, "pick": "mixed" }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(v["error"], "invalid_pick");
     for bad in ["!!!".to_string(), String::new(), record(8)] {
         let (status, v) = rotate(&repo, id, Some(b"kiosk-9"), json!({ "record": bad })).await;
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
@@ -2949,7 +2890,6 @@ async fn rotate_puts_the_fresh_one_first_and_drops_the_oldest_once_full() {
     // 他の端末 (kiosk-1) で登録した 4 件。kiosk-9 には自分の記録が無い
     let base = template_of_seeds(&[1, 2, 3, 4]);
     let id = approved_module(&repo, "山田", &base, Some("kiosk-1"));
-    let pick = json!("own");
     let mut served = base.clone();
 
     // 1 回目: 撮った 1 件 + 配っている元の行の 4 件 = 5 件 (まだ落とさない)
@@ -2957,7 +2897,7 @@ async fn rotate_puts_the_fresh_one_first_and_drops_the_oldest_once_full() {
         &repo,
         id,
         Some(b"kiosk-9"),
-        json!({ "record": template_of_seeds(&[11, 99]), "pick": pick }),
+        json!({ "record": template_of_seeds(&[11, 99]) }),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
@@ -2966,8 +2906,8 @@ async fn rotate_puts_the_fresh_one_first_and_drops_the_oldest_once_full() {
     let c = |s: u64| charas_of(&template_of_seeds(&[s])).remove(0);
     // 撮った記録は先頭の 1 件だけを使う
     assert_eq!(charas_of(&first), vec![c(11), c(1), c(2), c(3), c(4)]);
-    // その端末の記録として預かり、pick=own はそれを返す
-    let (_, listed) = get_modules_query(&repo, b"kiosk-9", "pick=own").await;
+    // その端末の記録として預かり、その端末へはそれを返す
+    let (_, listed) = get_modules_as(&repo, b"kiosk-9").await;
     assert_eq!(listed["templates"][0]["record"], first);
     assert_eq!(listed["templates"][0]["source"], "own");
     assert_eq!(listed["templates"][0]["updated_at"], v["updated_at"]);
@@ -2987,7 +2927,7 @@ async fn rotate_puts_the_fresh_one_first_and_drops_the_oldest_once_full() {
             &repo,
             id,
             Some(b"kiosk-9"),
-            json!({ "record": template_of_seeds(&[seed]), "pick": pick }),
+            json!({ "record": template_of_seeds(&[seed]) }),
         )
         .await;
         assert_eq!(status, StatusCode::OK);
@@ -3008,7 +2948,7 @@ async fn rotate_puts_the_fresh_one_first_and_drops_the_oldest_once_full() {
 }
 
 #[tokio::test]
-async fn rotate_without_pick_starts_from_the_composed_record_and_compose_keeps_a_full_own_record() {
+async fn rotate_starts_from_the_inherited_record_and_the_rotated_record_is_served_as_it_is() {
     let repo = Arc::new(FakeRepo::default());
     let id = approved_module(
         &repo,
@@ -3019,7 +2959,7 @@ async fn rotate_without_pick_starts_from_the_composed_record_and_compose_keeps_a
     add_device_record(&repo, id, "kiosk-2", &template_of_seeds(&[4, 5, 6]), 200);
     let c = |s: u64| charas_of(&template_of_seeds(&[s])).remove(0);
 
-    // kiosk-9 に配っているのは新しい 2 つを混ぜた記録 (kiosk-2 の 3 件 + 元の行の 3 件)
+    // kiosk-9 に配っているのは引き継ぎの記録 (元の行より新しい kiosk-2 の 3 件。混ぜない)
     let (status, v) = rotate(
         &repo,
         id,
@@ -3029,26 +2969,36 @@ async fn rotate_without_pick_starts_from_the_composed_record_and_compose_keeps_a
     .await;
     assert_eq!(status, StatusCode::OK);
     let rotated = v["record"].as_str().unwrap().to_string();
-    assert_eq!(
-        charas_of(&rotated),
-        vec![c(11), c(4), c(5), c(6), c(1), c(2)]
-    );
+    assert_eq!(charas_of(&rotated), vec![c(11), c(4), c(5), c(6)]);
 
-    // 6 件揃った自分の記録は混ぜ直さずに返す (混ぜると入れ替えた件を捨てる)
+    // 自分の記録になった (件数が 6 件に満たなくてもそのまま返す)
     let (_, listed) = get_modules_as(&repo, b"kiosk-9").await;
     let item = &listed["templates"][0];
     assert_eq!(item["record"], rotated);
     assert_eq!(item["composed"], false);
+    assert_eq!(item["source"], "own");
     assert_eq!(item["updated_at"], v["updated_at"]);
     assert_eq!(item["registered_device_id"], "kiosk-1");
-    // 他の端末向けは今までどおり混ぜる (kiosk-1 = 自分の元の行 3 件 + 他の最新 = kiosk-9 の先頭 3 件)
+    // 他の端末向けは変わらない: kiosk-1 は自分の元の行のまま (混ぜない)、kiosk-2 は自分の記録
     let (_, listed) = get_modules_as(&repo, b"kiosk-1").await;
     let item = &listed["templates"][0];
-    assert_eq!(item["composed"], true);
+    assert_eq!(item["composed"], false);
+    assert_eq!(item["source"], "own");
     assert_eq!(
         charas_of(item["record"].as_str().unwrap()),
-        vec![c(1), c(2), c(3), c(11), c(4), c(5)]
+        vec![c(1), c(2), c(3)]
     );
+    let (_, listed) = get_modules_as(&repo, b"kiosk-2").await;
+    assert_eq!(
+        charas_of(listed["templates"][0]["record"].as_str().unwrap()),
+        vec![c(4), c(5), c(6)]
+    ); // 記録を持たない端末へは、入れ替えた記録 (一番新しい) を引き継ぎとして返す
+    let (_, listed) = get_modules_as(&repo, b"kiosk-8").await;
+    let item = &listed["templates"][0];
+    assert_eq!(item["record"], rotated);
+    assert_eq!(item["source"], "other");
+    assert_eq!(item["source_device_id"], "kiosk-9");
+    assert_eq!(item["composed"], false);
 }
 
 /// 覚え込みの記録を添えて rotate (撮った 1 本は使われない)。
@@ -3400,12 +3350,7 @@ async fn study_check_keep_checks_the_input_and_errors() {
     let repo = Arc::new(FakeRepo::default());
     let id = approved_module(&repo, "山田", &template_of_seeds(&[1, 1, 1]), None);
     let study = crate::refine::synthetic_study(&[1], &[Some(1)]);
-    // pick は rotate と同じ
-    let body = json!({ "study_record": study, "keep": true, "pick": "nope" });
-    assert_eq!(
-        error_of(study_check_body(&repo, id, Some(b"kiosk-9"), body).await),
-        (StatusCode::UNPROCESSABLE_ENTITY, json!("invalid_pick"))
-    );
+    // 古いアプリの pick は読んで捨てる (どの値でも 422 にしない)
     let body = json!({ "study_record": study, "keep": true, "pick": "own" });
     let (status, v) = study_check_body(&repo, id, Some(b"kiosk-9"), body).await;
     assert_eq!((status, &v["kept"]), (StatusCode::OK, &json!(1)), "{v}");
@@ -3760,12 +3705,11 @@ async fn auth_shot_pick_own_and_optional_fields() {
             (None, None, &None, &None)
         );
     }
+    // 古いアプリの pick は読んで捨てる (どの値でも 422 にせず、列には送られたまま書く)
     body["pick"] = json!("mix");
     let (status, v) = post_shot(&repo, body).await;
-    assert_eq!(
-        (status, v["error"].as_str()),
-        (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid_pick"))
-    );
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(repo.shots.lock().unwrap()[1].0.pick.as_deref(), Some("mix"));
 }
 
 #[tokio::test]
@@ -6178,10 +6122,10 @@ async fn enroll_collision_names_the_device_but_links_the_raw_id() {
 
 // ---- 重複の相手の記録から紛れた本を抜く (Refs ippoan/alc-app#745) ----
 
-/// B の記録 (99 の指 2 本 + 紛れた A = 7 の指 1 本。並びはこの順) と、A の 7 の指の記録。
+/// B の記録 (99 の指 5 本 + 紛れた A = 7 の指 1 本 (位置 2)。6 本) と、A の 7 の指の記録。
 fn mixed_b_and_a() -> (String, String) {
     (
-        template_of_seeds(&[99, 99, 7]),
+        template_of_seeds(&[99, 99, 7, 99, 99, 99]),
         template_of_seeds(&[7, 7, 7]),
     )
 }
@@ -6250,13 +6194,13 @@ async fn candidates_score_each_entry_against_the_others_and_the_partner() {
         (
             &json!(b),
             &json!("kiosk-1"),
-            &json!("stored"),
+            &json!("own"),
             &Value::Null,
             &Value::Null
         )
     );
     let entries = v["templates"].as_array().unwrap();
-    assert_eq!(entries.len(), 3, "{v}");
+    assert_eq!(entries.len(), 6, "{v}");
     for (i, e) in entries.iter().enumerate() {
         assert_eq!(
             (&e["index"], &e["partner"], &e["suggested"]),
@@ -6264,9 +6208,19 @@ async fn candidates_score_each_entry_against_the_others_and_the_partner() {
         );
         assert_eq!(e["self"]["scores"].as_array().unwrap().len(), 3);
     }
-    // 99 の 2 本は互いに合格し、紛れた 7 の本は B のどの本にも合格しない
+    // 99 の 5 本は互いに合格し、紛れた 7 の本は B のどの本にも合格しない
     let self_pass: Vec<&Value> = entries.iter().map(|e| &e["self"]["pass"]).collect();
-    assert_eq!(self_pass, vec![&json!(true), &json!(true), &json!(false)]);
+    assert_eq!(
+        self_pass,
+        vec![
+            &json!(true),
+            &json!(true),
+            &json!(false),
+            &json!(true),
+            &json!(true),
+            &json!(true)
+        ]
+    );
 
     // 重複の通知で撮った A の 1 本 (別の端末の行でも使う)
     *repo.mailer.lock().unwrap() = Some(Arc::new(FakeMailer::default()));
@@ -6288,7 +6242,14 @@ async fn candidates_score_each_entry_against_the_others_and_the_partner() {
         .collect();
     assert_eq!(
         partner_pass,
-        vec![&json!(false), &json!(false), &json!(true)]
+        vec![
+            &json!(false),
+            &json!(false),
+            &json!(true),
+            &json!(false),
+            &json!(false),
+            &json!(false)
+        ]
     );
     let suggested: Vec<&Value> = v["templates"]
         .as_array()
@@ -6296,7 +6257,17 @@ async fn candidates_score_each_entry_against_the_others_and_the_partner() {
         .iter()
         .map(|e| &e["suggested"])
         .collect();
-    assert_eq!(suggested, vec![&json!(false), &json!(false), &json!(true)]);
+    assert_eq!(
+        suggested,
+        vec![
+            &json!(false),
+            &json!(false),
+            &json!(true),
+            &json!(false),
+            &json!(false),
+            &json!(false)
+        ]
+    );
     // 合否の内訳: 相手に合格した本は chara_verify が通り (規則あり)、粗い比較の点数が線の内側にある
     let p = &v["templates"][2]["partner"];
     assert_eq!(p["verified"], true, "{v}");
@@ -6363,7 +6334,7 @@ async fn candidates_without_partner_score_only_against_own_entries() {
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(v["partner_source"], Value::Null, "{v}");
     let entries = v["templates"].as_array().unwrap();
-    assert_eq!(entries.len(), 3, "{v}");
+    assert_eq!(entries.len(), 6, "{v}");
     for (i, e) in entries.iter().enumerate() {
         assert_eq!(
             (&e["index"], &e["partner"], &e["suggested"]),
@@ -6372,7 +6343,17 @@ async fn candidates_without_partner_score_only_against_own_entries() {
     }
     // 他の本との点数は partner_id 指定のときと同じ (紛れた 7 の本だけ合格しない)
     let self_pass: Vec<&Value> = entries.iter().map(|e| &e["self"]["pass"]).collect();
-    assert_eq!(self_pass, vec![&json!(true), &json!(true), &json!(false)]);
+    assert_eq!(
+        self_pass,
+        vec![
+            &json!(true),
+            &json!(true),
+            &json!(false),
+            &json!(true),
+            &json!(true),
+            &json!(true)
+        ]
+    );
 
     // 相手が自分自身の 400 は partner_id を指定したときだけ
     let (status, v) = candidates(
@@ -6388,27 +6369,37 @@ async fn candidates_follow_the_way_the_device_is_served() {
     let repo = Arc::new(FakeRepo::default());
     let base = template_of_seeds(&[99, 99, 99]);
     let b = approved_module(&repo, "鈴木", &base, Some("kiosk-1"));
-    add_device_record(&repo, b, "kiosk-2", &template_of_seeds(&[99, 7, 99]), 200);
+    add_device_record(
+        &repo,
+        b,
+        "kiosk-2",
+        &template_of_seeds(&[99, 7, 99, 99]),
+        200,
+    );
     let a = repo.add_employee("山田");
     let q = |device: &str, pick: &str| {
         format!("employee_id={b}&device_id={device}&partner_id={a}{pick}")
     };
-    // 混ぜて組んだ記録 (kiosk-1 の自分 3 本 + kiosk-2 の 3 本)
+    // kiosk-1: 元の行がその端末のもの (混ぜない。3 本)
     let (_, v) = candidates(&repo, &q("kiosk-1", "")).await;
-    assert_eq!(
-        (&v["record_kind"], v["templates"].as_array().unwrap().len()),
-        (&json!("composed"), 6)
-    );
-    // pick=own: その端末で撮った記録
-    let (_, v) = candidates(&repo, &q("kiosk-2", "&pick=own")).await;
     assert_eq!(
         (&v["record_kind"], v["templates"].as_array().unwrap().len()),
         (&json!("own"), 3)
     );
-    let (status, v) = candidates(&repo, &q("kiosk-2", "&pick=mixed")).await;
+    // kiosk-2: その端末で撮った記録 (4 本)。古いアプリの pick は読んで捨てる
+    for pick in ["", "&pick=own", "&pick=mixed"] {
+        let (status, v) = candidates(&repo, &q("kiosk-2", pick)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            (&v["record_kind"], v["templates"].as_array().unwrap().len()),
+            (&json!("own"), 4)
+        );
+    }
+    // kiosk-3: 元の行より新しい kiosk-2 の記録の引き継ぎ
+    let (_, v) = candidates(&repo, &q("kiosk-3", "")).await;
     assert_eq!(
-        (status, &v["error"]),
-        (StatusCode::UNPROCESSABLE_ENTITY, &json!("invalid_pick"))
+        (&v["record_kind"], v["templates"].as_array().unwrap().len()),
+        (&json!("other"), 4)
     );
 }
 
@@ -6481,8 +6472,8 @@ async fn trimming_serves_the_rest_to_that_device_only_and_can_be_reverted() {
     assert!(v["created_at"].is_string() && v.get("trimmed_record").is_none());
     let trim_id = v["id"].clone();
     let trimmed = repo.trims.lock().unwrap()[0].trimmed_record.clone();
-    // 残りは B の 2 本: A の指は合わず、B の指は合う
-    assert_eq!(count_of(&trimmed), 2);
+    // 残りは B の 5 本: A の指は合わず、B の指は合う
+    assert_eq!(count_of(&trimmed), 5);
     assert_eq!(
         auth_shots::count_passing_entries(&a_record, &trimmed),
         Some((0, 3))
@@ -6511,6 +6502,7 @@ async fn trimming_serves_the_rest_to_that_device_only_and_can_be_reverted() {
     );
     assert_eq!(served(&v, a).get("record_kind"), None);
     assert_eq!(v["trimmed_employee_ids"], json!([b]));
+    // 古いアプリの pick は読んで捨てる
     let (_, v) = get_modules_query(&repo, b"kiosk-1", "pick=own").await;
     assert_eq!(served(&v, b)["record"], json!(trimmed));
     for (who, flag) in [(b, true), (a, false)] {
@@ -6534,7 +6526,7 @@ async fn trimming_serves_the_rest_to_that_device_only_and_can_be_reverted() {
         &format!("employee_id={b}&device_id=kiosk-1&partner_id={a}"),
     )
     .await;
-    assert_eq!(v["templates"].as_array().unwrap().len(), 3);
+    assert_eq!(v["templates"].as_array().unwrap().len(), 6);
     assert_eq!(
         (
             &v["active_trim"]["id"],
@@ -6594,6 +6586,12 @@ async fn trimming_rejects_bad_input_and_reports_db_errors() {
     let (b_record, _) = mixed_b_and_a();
     let b = approved_module(&repo, "鈴木", &b_record, Some("kiosk-1"));
     let junk = approved_module(&repo, "読めない", &record(4), Some("kiosk-1"));
+    let five = approved_module(
+        &repo,
+        "高橋",
+        &template_of_seeds(&[1, 2, 3, 4, 5]),
+        Some("kiosk-1"),
+    );
     let nobody = Uuid::new_v4();
     let cases = [
         (
@@ -6627,16 +6625,32 @@ async fn trimming_rejects_bad_input_and_reports_db_errors() {
         (
             b,
             "kiosk-1",
-            json!([3]),
+            json!([6]),
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_remove_indexes",
         ),
         (
             b,
             "kiosk-1",
-            json!([0, 1, 2]),
+            json!([0, 1, 2, 3, 4, 5]),
             StatusCode::BAD_REQUEST,
             "cannot_remove_all",
+        ),
+        // 基の記録と同じ上限: 3 本は抜けない (2 本まで)
+        (
+            b,
+            "kiosk-1",
+            json!([0, 1, 2]),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "too_many_removed",
+        ),
+        // 5 本から 2 本抜くと残りが 4 本に満たない
+        (
+            five,
+            "kiosk-1",
+            json!([0, 1]),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "too_few_remaining",
         ),
     ];
     for (who, device, remove, status, code) in cases {
@@ -6648,11 +6662,14 @@ async fn trimming_rejects_bad_input_and_reports_db_errors() {
     }
     let body =
         json!({ "employee_id": b, "device_id": "kiosk-1", "remove_indexes": [2], "pick": "mixed" });
+    // 古いアプリの pick は読んで捨てる (どの値でも抜ける)
     assert_eq!(
-        error_of(call_as(&repo, Some("admin"), "POST", "/vein/record-trims", body).await),
-        (StatusCode::UNPROCESSABLE_ENTITY, json!("invalid_pick"))
+        call_as(&repo, Some("admin"), "POST", "/vein/record-trims", body)
+            .await
+            .0,
+        StatusCode::OK
     );
-    // pick=own (その端末の組み方) でも抜ける
+    // pick=own でも同じ
     let body =
         json!({ "employee_id": b, "device_id": "kiosk-1", "remove_indexes": [2], "pick": "own" });
     assert_eq!(
@@ -6735,11 +6752,17 @@ async fn re_registering_on_that_device_reverts_the_trim() {
             .collect()
     };
     // 端末での登録 (端末ごとの記録) はその端末の分だけ戻す
-    let (status, v) = register_from(&repo, b, b"kiosk-1", &template_of_seeds(&[99, 99, 99])).await;
+    let (status, v) = register_from(
+        &repo,
+        b,
+        b"kiosk-1",
+        &template_of_seeds(&[99, 99, 99, 99, 99, 99]),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(trimmed_devices(&repo), vec!["kiosk-2"]);
     // 端末の指を足す口も
-    let (status, _) = put_device(&repo, b, Some(b"kiosk-2"), &template_of_seeds(&[99])).await;
+    let (status, _) = put_device(&repo, b, Some(b"kiosk-2"), &template_of_seeds(&[99; 6])).await;
     assert_eq!(status, StatusCode::OK);
     assert!(trimmed_devices(&repo).is_empty());
     // 戻せなければ 500
@@ -6751,7 +6774,7 @@ async fn re_registering_on_that_device_reverts_the_trim() {
         .lock()
         .unwrap()
         .push("revert_active_record_trim");
-    let (status, _) = put_device(&repo, b, Some(b"kiosk-3"), &template_of_seeds(&[99])).await;
+    let (status, _) = put_device(&repo, b, Some(b"kiosk-3"), &template_of_seeds(&[99; 6])).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
 }
 
@@ -8100,10 +8123,8 @@ async fn served_devices_is_admin_only_and_validates_the_query() {
         let (status, _) = call_as(&repo, role, "GET", &uri, Value::Null).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{role:?}");
     }
-    assert_eq!(
-        error_of(served(&repo, id, "pick=mix").await),
-        (StatusCode::UNPROCESSABLE_ENTITY, json!("invalid_pick"))
-    );
+    // 古いアプリの pick は読んで捨てる
+    assert_eq!(served(&repo, id, "pick=mix").await.0, StatusCode::OK);
     assert_eq!(
         error_of(served(&repo, id, "device_ids=kiosk-2,bad%20id").await),
         (StatusCode::UNPROCESSABLE_ENTITY, json!("invalid_device_id"))
@@ -8144,14 +8165,14 @@ async fn served_devices_shows_what_each_device_gets_and_whether_the_base_trim_to
     assert_eq!(d["sync"]["state"], "none");
     assert_eq!(d["sync"]["written_at"], Value::Null);
 
+    // kiosk-4: 端末ごとの印 (抜いた記録) が優先 = 効いていない (基を抜く前の 6 本から 1 本抜く)
+    let (status, v) = trim(&repo, id, "kiosk-4", json!([0])).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
     // 基から 5・6 本目 (位置 4・5) を抜く。端末ごとの記録・印が無い端末は基のまま効いている
     let (status, _) = base_trim(&repo, id, json!([4, 5])).await;
     assert_eq!(status, StatusCode::OK);
     let trimmed_base = repo.template_of(id);
     let base_updated = repo.rows.lock().unwrap()[0].updated_at;
-    // kiosk-4: 端末ごとの印 (抜いた記録) が優先 = 効いていない
-    let (status, v) = trim(&repo, id, "kiosk-4", json!([0])).await;
-    assert_eq!(status, StatusCode::OK, "{v}");
     // kiosk-5: この乗務員を一時的に外している = 何も配らない
     let body = json!({ "employee_id": id, "device_id": "kiosk-5" });
     let (status, v) = call_as(
@@ -8214,7 +8235,7 @@ async fn served_devices_shows_what_each_device_gets_and_whether_the_base_trim_to
     let d = device_of(&v, "kiosk-4");
     assert_eq!(d["record_kind"], "trimmed");
     assert_eq!(d["removed_indexes"], json!([0]));
-    assert_eq!(d["record_count"], json!(3));
+    assert_eq!(d["record_count"], json!(5));
     assert_eq!(
         d["base_trim"],
         json!({ "removed_indexes": [4, 5], "effective": false, "overridden_by": "device_trim" })
@@ -8229,12 +8250,25 @@ async fn served_devices_shows_what_each_device_gets_and_whether_the_base_trim_to
     // 他の乗務員の印は出ない (基のまま)
     assert_eq!(device_of(&v, "kiosk-6")["record_kind"], "base");
 
-    // 端末ごとの記録 (kiosk-3 が抜く前に撮った 4 枚) が在ると、印の無い端末へは混ぜて配る = 基の外しは効かない
-    add_device_record(&repo, id, "kiosk-3", &template_of_seeds(&[7, 7, 8, 8]), 150);
+    // 端末ごとの記録 (kiosk-3 が基を抜く前に撮った 4 枚。基より新しい) が在ると、kiosk-3 はそれ (own)、
+    // 印の無い他の端末へはそれを引き継いで配る = 基の外しは効かない
+    add_device_record(
+        &repo,
+        id,
+        "kiosk-3",
+        &template_of_seeds(&[7, 7, 8, 8]),
+        200_000_000,
+    );
     let (_, v) = served(&repo, id, "device_ids=kiosk-3").await;
-    for kiosk in ["kiosk-1", "kiosk-2", "kiosk-3"] {
+    let d = device_of(&v, "kiosk-3");
+    assert_eq!(d["record_kind"], "own");
+    assert_eq!(d["source_device_id"], Value::Null);
+    let d = device_of(&v, "kiosk-2");
+    assert_eq!(d["record_kind"], "other");
+    assert_eq!(d["source_device_id"], "kiosk-3");
+    assert_eq!(d["record_count"], json!(4));
+    for kiosk in ["kiosk-2", "kiosk-3"] {
         let d = device_of(&v, kiosk);
-        assert_eq!(d["record_kind"], "composed", "{kiosk}");
         assert_eq!(d["removed_indexes"], json!([]));
         assert_eq!(
             d["base_trim"],
@@ -8242,12 +8276,16 @@ async fn served_devices_shows_what_each_device_gets_and_whether_the_base_trim_to
             "{kiosk}"
         );
     }
+    // kiosk-1 は基を撮った端末 = 自分の記録 (基) をそのまま配る (他の端末の記録は引き継がない)
+    let d = device_of(&v, "kiosk-1");
+    assert_eq!(d["record_kind"], "base");
+    assert_eq!(d["source_device_id"], Value::Null);
     // 印の端末は変わらない
     assert_eq!(device_of(&v, "kiosk-4")["record_kind"], "trimmed");
 }
 
 #[tokio::test]
-async fn served_devices_with_pick_own_names_the_device_record_that_is_served() {
+async fn served_devices_names_the_device_the_record_is_inherited_from() {
     let repo = Arc::new(FakeRepo::default());
     let id = approved_module(
         &repo,
@@ -8258,12 +8296,19 @@ async fn served_devices_with_pick_own_names_the_device_record_that_is_served() {
     // kiosk-2 の端末ごとの記録 (自分のもの) と、kiosk-3 が撮った新しい記録 (kiosk-4 から見れば他の端末の最新)
     add_device_record(&repo, id, "kiosk-2", &template_of_seeds(&[7, 7, 7]), 150);
     add_device_record(&repo, id, "kiosk-3", &template_of_seeds(&[7, 7]), 200);
-    let (_, v) = served(&repo, id, "pick=own&device_ids=kiosk-4").await;
+    let (_, v) = served(&repo, id, "device_ids=kiosk-4").await;
     assert_eq!(device_of(&v, "kiosk-1")["record_kind"], "base");
     assert_eq!(device_of(&v, "kiosk-2")["record_kind"], "own");
     assert_eq!(device_of(&v, "kiosk-2")["record_count"], json!(3));
     assert_eq!(device_of(&v, "kiosk-4")["record_kind"], "other");
     assert_eq!(device_of(&v, "kiosk-4")["record_count"], json!(2));
+    // 引き継ぎのときだけ、撮った端末を返す
+    assert_eq!(device_of(&v, "kiosk-4")["source_device_id"], "kiosk-3");
+    assert!(device_of(&v, "kiosk-2").get("source_device_id").is_none());
+    assert!(device_of(&v, "kiosk-1").get("source_device_id").is_none());
+    // 古いアプリの pick は読んで捨てる
+    let (_, with_pick) = served(&repo, id, "pick=own&device_ids=kiosk-4").await;
+    assert_eq!(with_pick, v);
     // 基を抜いていなければ base_trim は null
     assert_eq!(device_of(&v, "kiosk-4")["base_trim"], Value::Null);
 }
