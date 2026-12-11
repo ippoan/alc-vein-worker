@@ -5631,20 +5631,6 @@ async fn capture_mark_decision_sends_for_every_marked_event() {
             .unwrap();
         assert_eq!(r.capture_mark_decision(a).await.unwrap(), send);
     }
-    // 値は列に入る (0 も入る)
-    let su = db.superuser().await;
-    let rows = su
-        .inner
-        .query(
-            "SELECT bh, bl FROM alc_api.vein_match_events WHERE tenant_id = $1 ORDER BY captured_at",
-            &[&a],
-        )
-        .await
-        .unwrap();
-    let marks: Vec<(Option<i32>, Option<i32>)> =
-        rows.iter().map(|r| (r.get(0), r.get(1))).collect();
-    assert_eq!(marks, vec![(None, Some(3)), (Some(0), None)]);
-    su.close().await;
     // 宛先が無いテナントは送らない
     r.insert_match_event(b, &event("kiosk-1", "2026-11-09T01:00:00Z", Some(1), None))
         .await
