@@ -19,6 +19,7 @@
 
 pub mod auth_shots;
 pub mod enroll_report;
+pub mod generations;
 pub mod matcher;
 pub mod mismatch_alert;
 pub mod pg;

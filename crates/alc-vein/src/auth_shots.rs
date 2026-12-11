@@ -33,11 +33,10 @@ use vein_match_search::{
     chara_verify, rank_top, shot_shifts, template_to_charas, Library, Pass, Rule, TEMPLATE_MAGIC,
 };
 
+use crate::generations::serve;
 use crate::matcher::MAX_TEMPLATES;
-use crate::repo::{DeviceRecordRow, RecordTrimRow, VeinTemplateRow, FORMAT_MODULE};
-use crate::routes::{
-    bad_request, forbidden, registered_device_id, serve_for_device, MAX_MODULE_RECORD_BYTES,
-};
+use crate::repo::GenerationRow;
+use crate::routes::{bad_request, forbidden, registered_device_id, MAX_MODULE_RECORD_BYTES};
 use crate::VeinState;
 
 /// 開発者のログインだけが開く口の印。auth-worker が開発者の Google ログインのときだけ付け直す
@@ -713,12 +712,7 @@ pub(crate) fn others_matching(
         .collect())
 }
 
-/// 記録 `record_b64` と特徴量 `chara` の 1:1: 合格 ([`passes`]) か と、粗い比較の点数。比べられなければ `None`。
-pub(crate) fn strict_check(record_b64: &str, chara: &[u8]) -> Option<(bool, Option<u32>)> {
-    strict_check_scored(record_b64, chara).map(|(pass, coarse, _)| (pass, coarse))
-}
-
-/// [`strict_check`] と同じ 1:1 に、`chara_verify` の s2 を添える: (合格か, 粗い比較の点数, s2)。比べられなければ `None`。
+/// 記録 `record_b64` と特徴量 `chara` の 1:1: (合格 ([`passes`]) か, 粗い比較の点数, `chara_verify` の s2)。比べられなければ `None`。
 pub(crate) fn strict_check_scored(
     record_b64: &str,
     chara: &[u8],
@@ -951,54 +945,47 @@ fn replace_own(records: &mut Vec<(Uuid, String)>, employee_id: Uuid, own: String
     }
 }
 
-/// 端末 `device_id` へ配る、全員ぶんの記録 (承認済みの module の行がある乗務員。登録順)。
-/// `trims` はその端末で効いている「本を抜いた記録」(Refs ippoan/alc-app#745)。
+/// 端末 `device_id` へ配る、全員ぶんの記録 (承認済みの世代がある乗務員。`gens` = 配る世代、乗務員の順)。
+/// 世代の印が効いていれば抜いた後の記録 (端末が持っているのはそれ。Refs ippoan/alc-app#745)。`ignore_trim` なら元の記録。
 fn served_records(
-    bases: &[VeinTemplateRow],
-    devices: &[DeviceRecordRow],
+    gens: &[GenerationRow],
     device_id: &str,
-    trims: &[RecordTrimRow],
+    ignore_trim: bool,
 ) -> Vec<(Uuid, String)> {
-    bases
-        .iter()
-        .map(|b| {
-            (
-                b.employee_id,
-                serve_one(b.clone(), devices, device_id, trims),
-            )
-        })
-        .collect()
+    let mut out: Vec<(Uuid, String)> = Vec::new();
+    let mut start = 0;
+    while start < gens.len() {
+        let id = gens[start].employee_id;
+        let end = gens[start..]
+            .iter()
+            .position(|g| g.employee_id != id)
+            .map_or(gens.len(), |n| start + n);
+        let mine: Vec<&GenerationRow> = gens[start..end].iter().collect();
+        if let Some(served) = serve(&mine, Some(device_id), true) {
+            let g = served.generation;
+            let record = if ignore_trim {
+                &g.record
+            } else {
+                g.served_record()
+            };
+            out.push((id, record.to_owned()));
+        }
+        start = end;
+    }
+    out
 }
 
-/// 乗務員 `employee_id` の、端末 `device_id` へ配る記録 (base64)。承認済みの module の行が無ければ `None`。
+/// 乗務員 `employee_id` の、端末 `device_id` へ配る記録 (base64)。配る世代が無ければ `None`。
 fn served_record(
-    bases: &[VeinTemplateRow],
-    devices: &[DeviceRecordRow],
+    gens: &[GenerationRow],
     employee_id: Uuid,
     device_id: &str,
-    trims: &[RecordTrimRow],
+    ignore_trim: bool,
 ) -> Option<String> {
-    let base = bases.iter().find(|r| r.employee_id == employee_id)?.clone();
-    Some(serve_one(base, devices, device_id, trims))
-}
-
-/// `base` の乗務員の、端末 `device_id` へ配る記録 (base64)。その端末で本を抜いた記録が効いていればそれ。
-fn serve_one(
-    base: VeinTemplateRow,
-    devices: &[DeviceRecordRow],
-    device_id: &str,
-    trims: &[RecordTrimRow],
-) -> String {
-    let own: Vec<&DeviceRecordRow> = devices
-        .iter()
-        .filter(|d| d.employee_id == base.employee_id)
-        .collect();
-    // その人の印 (どの端末のものでも。引き継ぎ元の端末の印も配る記録を選ぶのに使う)
-    let mine: Vec<&RecordTrimRow> = trims
-        .iter()
-        .filter(|t| t.employee_id == base.employee_id)
-        .collect();
-    serve_for_device(base, &own, device_id, &mine).record
+    served_records(gens, device_id, ignore_trim)
+        .into_iter()
+        .find(|(id, _)| *id == employee_id)
+        .map(|(_, r)| r)
 }
 
 /// 鍵が取れていない (worker が Secrets Store から取れなかった)。保存も判定し直しもしない。
@@ -1030,29 +1017,19 @@ async fn post_auth_shot(
         )
     })?;
     let key = state.auth_shot_key.as_deref().ok_or_else(key_missing)?;
-    let bases = state
+    // 端末が持っているのは、配っている世代 (印が効いていれば抜いた後の記録。Refs ippoan/alc-app#745)
+    let gens = state
         .templates
-        .list(tenant_id, FORMAT_MODULE)
+        .servable_generations(tenant_id, None)
         .await
-        .map_err(|e| internal_error("vein auth_shot list", e))?;
-    let devices = state
-        .templates
-        .list_device_records(tenant_id)
-        .await
-        .map_err(|e| internal_error("vein auth_shot list_device_records", e))?;
-    // その端末 (引き継いでいる端末なら引き継ぎ元) で本を抜いた記録が効いていれば、端末が持っているのはそれ (Refs ippoan/alc-app#745)
-    let trims = state
-        .templates
-        .record_trims_of_tenant(tenant_id)
-        .await
-        .map_err(|e| internal_error("vein auth_shot record_trims_of_tenant", e))?;
-    let served = served_record(&bases, &devices, body.employee_id, &device_id, &trims);
+        .map_err(|e| internal_error("vein auth_shot servable_generations", e))?;
+    let served = served_record(&gens, body.employee_id, &device_id, false);
     let judgment = judge_self(
         body.employee_id,
         served.as_deref().ok_or("no_approved_record"),
         Some(&shot),
     );
-    let gallery = build_gallery(&served_records(&bases, &devices, &device_id, &trims));
+    let gallery = build_gallery(&served_records(&gens, &device_id, false));
     let judgment_top10 = judge_top10(&gallery, Some(&shot), true);
     let record = NewAuthShot {
         id: Uuid::new_v4(),
@@ -1126,26 +1103,16 @@ async fn verify_shot(
             "shot は base64 の生のテンプレートか 0xbdbd の特徴量で送ってください",
         )
     })?;
-    let bases = state
+    // 本人の承認済みの世代の記録 (どれでも。取り消した世代は含めない)
+    let approved = state
         .templates
-        .list(tenant_id, FORMAT_MODULE)
+        .approved_generations(tenant_id)
         .await
-        .map_err(|e| internal_error("vein verify_shot list", e))?;
-    let devices = state
-        .templates
-        .list_device_records(tenant_id)
-        .await
-        .map_err(|e| internal_error("vein verify_shot list_device_records", e))?;
-    let records: Vec<&str> = bases
+        .map_err(|e| internal_error("vein verify_shot approved_generations", e))?;
+    let records: Vec<&str> = approved
         .iter()
-        .filter(|b| b.employee_id == body.employee_id)
-        .map(|b| b.template.as_str())
-        .chain(
-            devices
-                .iter()
-                .filter(|d| d.employee_id == body.employee_id)
-                .map(|d| d.record.as_str()),
-        )
+        .filter(|g| g.employee_id == body.employee_id)
+        .map(GenerationRow::served_record)
         .collect();
     let best = records
         .iter()
@@ -1186,16 +1153,11 @@ async fn rejudge(
         .map_err(|e| internal_error("vein rejudge list_auth_shots", e))?;
     let more = shots.len() > REJUDGE_LIMIT;
     shots.truncate(REJUDGE_LIMIT);
-    let bases = state
+    let gens = state
         .templates
-        .list(tenant_id, FORMAT_MODULE)
+        .servable_generations(tenant_id, None)
         .await
-        .map_err(|e| internal_error("vein rejudge list", e))?;
-    let devices = state
-        .templates
-        .list_device_records(tenant_id)
-        .await
-        .map_err(|e| internal_error("vein rejudge list_device_records", e))?;
+        .map_err(|e| internal_error("vein rejudge servable_generations", e))?;
     // 保存した記録が無い古い行は、端末が同じ撮影のあいだ今の相手の Library を使い回す
     // (粗い比較は Library を変えない)。保存した記録がある行は、本人の記録だけ差し替えて組む
     let mut galleries: HashMap<String, Result<Gallery, &'static str>> = HashMap::new();
@@ -1210,7 +1172,7 @@ async fn rejudge(
             .as_deref()
             .map(|enc| decrypt_secret(enc, key).map_err(|_| "unreadable_enroll"));
         // 本を抜いた記録 (端末ごと・後から戻せる) は見ない: 撮影したときの記録は保存した記録 (snapshot) が持つ
-        let current = served_record(&bases, &devices, s.employee_id, &s.device_id, &[]);
+        let current = served_record(&gens, s.employee_id, &s.device_id, true);
         let record = match &snapshot {
             Some(Ok(r)) => Ok(r.as_str()),
             Some(Err(reason)) => Err(*reason),
@@ -1220,16 +1182,16 @@ async fn rejudge(
         let top10_judgment = match snapshot {
             Some(snapshot) => {
                 let gallery = snapshot.and_then(|own| {
-                    let mut records = served_records(&bases, &devices, &s.device_id, &[]);
+                    let mut records = served_records(&gens, &s.device_id, true);
                     replace_own(&mut records, s.employee_id, own);
                     build_gallery(&records)
                 });
                 judge_top10(&gallery, shot.as_ref(), false)
             }
             None => {
-                let gallery = galleries.entry(s.device_id.clone()).or_insert_with(|| {
-                    build_gallery(&served_records(&bases, &devices, &s.device_id, &[]))
-                });
+                let gallery = galleries
+                    .entry(s.device_id.clone())
+                    .or_insert_with(|| build_gallery(&served_records(&gens, &s.device_id, true)));
                 let mut j = judge_top10(gallery, shot.as_ref(), false);
                 // 保存した記録が無い行は今の記録で判定したので、印を残す
                 j.logic_version.push_str(CURRENT_ENROLL_MARK);

@@ -18,6 +18,10 @@ path = "crates/alc-vein/src/matcher.rs"
 [[files]]
 path = "crates/alc-vein/src/routes.rs"
 
+# 世代の口 (配る世代の選び方・登録・承認・取り消し・戻す・印・備考・端末の見え方。Refs ippoan/alc-app#745)
+[[files]]
+path = "crates/alc-vein/src/generations.rs"
+
 # trait と SQL の定数。実行行は VeinTemplateRow → VeinTemplateItem の変換だけ
 [[files]]
 path = "crates/alc-vein/src/repo.rs"

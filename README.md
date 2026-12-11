@@ -290,7 +290,7 @@ bash scripts/fetch-migrations.sh                # 先に要る (テストが con
 cargo test -p alc-vein --test sql_db
 ```
 
-確かめること (10 本。CI は `10 passed; 0 failed; 0 ignored` を固定で見るので、減らすと落ちる):
+確かめること (39 本。CI は `39 passed; 0 failed; 0 ignored` を固定で見るので、減らすと落ちる):
 
 - 登録 → 照合で当たる → 学習後のテンプレートが書き戻される / 同じ乗務員の登録は 1 行を上書き / 読んだ後に登録し直されていたら
   書き戻しは 0 行 / 別テナントから見えない・削除済みの乗務員の除外・DELETE の行数 (backend に在った `tests/vein_templates_test.rs` の代わり)
@@ -298,13 +298,12 @@ cargo test -p alc-vein --test sql_db
   版違い・承認済み・別テナントの承認は 409 / 管理者以外は 403 (Refs ippoan/alc-app#436)
 - 承認済みの一覧 `GET /vein/templates/approved` は承認済みだけを `employee_id` と `updated_at` で返し (テンプレートは返さない)、別テナント・
   削除済みの乗務員を載せない / 一覧と `DELETE /vein/templates/{employee_id}` は管理者だけ (管理者以外は 403)。管理者が付いた別テナントへの DELETE は 404
-- モジュールの記録 (`PUT /vein/templates/{employee_id}/module`、`template_format = 'module'`、alc-migrations 182) は形式の列で
-  chara の行と分かれる: 承認済みだけが `GET /vein/module-templates` に出て、identify・`GET /vein/templates`・chara の人数には載らない /
-  形式を問わず承認・削除でき、chara で登録し直すと chara に戻る / 人数は形式ごと (module も 500 人まで。端末の枠 91 個は使い回す。口の 409 は `routes_tests.rs`) (Refs ippoan/alc-app#436)
-- 端末ごとの記録 (`PUT /vein/templates/{employee_id}/module/devices`、`vein_device_records`、alc-migrations 196): 承認済みの module の行が在る
-  乗務員にだけ足せる (無ければ 409) / 同じ端末は差し替え / `X-Device-Id` つきの `GET /vein/module-templates` が端末向けに
-  「その端末の 3 件 + 他の端末の最新 3 件」へ混ぜる (`composed: true`。ヘッダ無しは元の行のまま) / 別テナントに出ない /
-  元の行が承認待ちに戻ると一覧から外れ、`DELETE` で一緒に消える (Refs ippoan/alc-app#558)
+- モジュールの記録は世代 (`vein_record_generations`・`vein_generation_trims`・`vein_generation_notes`、alc-migrations 243。Refs ippoan/alc-app#745) で持つ。
+  登録 (`PUT /vein/templates/{employee_id}/module`) は常に新しい世代 (番号は 1 から。同じ端末の前の承認待ちは取り消す) / 配るのは承認済みで
+  番号が一番大きい世代 1 つ (`GET /vein/module-templates`。`?generations=1` の画面にはその端末で登録した承認待ちの新しい世代も) /
+  承認・取り消し・1 つ前に戻す・承認し直し / 印は世代に付く (元の記録は書き換えず、効いているのは世代ごとに 1 つ。付け外しで世代の版が進む) /
+  備考は追記と取り下げだけ (DB のトリガーが書き換えと DELETE を拒む) / chara の行 (`vein_templates`) は今までどおり別。
+  旧い表 (`vein_templates` の module 行・`vein_device_records`・`vein_record_trims`) は読まない (戻せるように残してある)
 - 端末の記録の履歴 (`vein_device_record_history`、alc-migrations 230) は足すだけで、削除しても残る / 1 人の 1 端末の 1 種類を新しい順に
   上限まで読める (`POST /vein/templates/{employee_id}/module/devices/study-check` の `keep: true` が、その端末で越えた覚えの件
   (kind = accepted) を足していく元。別の端末・別の種類・別テナントは混ざらない) (Refs ippoan/alc-app#817)

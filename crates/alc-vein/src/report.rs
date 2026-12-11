@@ -112,22 +112,26 @@ pub mod sql {
              AND r.tenant_id = $2 AND r.enabled AND r.email IS NOT NULL \
          WHERE g.name = $1 AND g.tenant_id = $2";
 
-    /// 前日に登録・更新された module の記録 (初回の記録と端末ごとの記録。削除済みの乗務員を除く、古い順)。
-    /// $1 tenant_id / $2 始め (以上) / $3 終わり (未満) → employee_id, name, record, 端末ごとの記録か, updated_at,
-    /// 記録を撮った端末の id (初回の記録は `registered_device_id` で NULL のことがある)。
+    /// 前日に作った module の世代 (承認待ち・承認済み・取り消しのどれも。削除済みの乗務員を除く、古い順)。
+    /// $1 tenant_id / $2 始め (以上) / $3 終わり (未満) → employee_id, name, record (配る記録 = 印が効いていれば抜いた後),
+    /// 2 世代目以降なら TRUE (日報の文では「端末ごとの記録」と言う。文面は今のまま), 作った時刻, 登録した端末の id (分からない世代は NULL)。
     pub const ENROLLED: &str =
-        "SELECT v.employee_id, e.name, v.template, FALSE, v.updated_at, v.registered_device_id \
-         FROM vein_templates v \
-         JOIN employees e ON e.id = v.employee_id AND e.tenant_id = v.tenant_id \
-         WHERE v.tenant_id = $1 AND e.deleted_at IS NULL AND v.template_format = 'module' \
-           AND v.updated_at >= $2 AND v.updated_at < $3 \
-         UNION ALL \
-         SELECT d.employee_id, e.name, d.record, TRUE, d.updated_at, d.device_id \
-         FROM vein_device_records d \
-         JOIN employees e ON e.id = d.employee_id AND e.tenant_id = d.tenant_id \
-         WHERE d.tenant_id = $1 AND e.deleted_at IS NULL \
-           AND d.updated_at >= $2 AND d.updated_at < $3 \
+        "SELECT g.employee_id, e.name, COALESCE(t.trimmed_record, g.record), g.generation > 1, g.created_at, g.registered_device_id \
+         FROM vein_record_generations g \
+         JOIN employees e ON e.id = g.employee_id AND e.tenant_id = g.tenant_id \
+         LEFT JOIN vein_generation_trims t ON t.tenant_id = g.tenant_id AND t.generation_id = g.id AND t.reverted_at IS NULL \
+         WHERE g.tenant_id = $1 AND e.deleted_at IS NULL \
+           AND g.created_at >= $2 AND g.created_at < $3 \
          ORDER BY 5, 1";
+
+    /// 見比べる相手: 承認済みの世代の記録 (配る記録。削除済みの乗務員を除く)。$1 tenant_id → employee_id, name, record。
+    pub const OTHERS: &str =
+        "SELECT g.employee_id, e.name, COALESCE(t.trimmed_record, g.record) \
+         FROM vein_record_generations g \
+         JOIN employees e ON e.id = g.employee_id AND e.tenant_id = g.tenant_id \
+         LEFT JOIN vein_generation_trims t ON t.tenant_id = g.tenant_id AND t.generation_id = g.id AND t.reverted_at IS NULL \
+         WHERE g.tenant_id = $1 AND e.deleted_at IS NULL AND g.status = 'approved' \
+         ORDER BY g.employee_id, g.generation";
 
     /// 前日の認証ログの件数。$1 tenant_id / $2 始め / $3 終わり。
     pub const SHOT_COUNT: &str = "SELECT COUNT(*) FROM vein_auth_shots \

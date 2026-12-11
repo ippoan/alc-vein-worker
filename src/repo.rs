@@ -33,10 +33,11 @@ use alc_core_wasm::DbError;
 use alc_vein::auth_shots::{AuthShotStatus, Judgment, NewAuthShot, StoredShot};
 use alc_vein::pg::PgVeinTemplates;
 use alc_vein::repo::{
-    ApprovalItem, ApproveByEmployee, BaseRecord, BiometricConsentItem, CollisionNotice,
-    ConsentExclusionItem, DeviceApproval, DeviceExclusionItem, DeviceRecordRow,
-    DeviceRecordStateRow, NewMatchEvent, NewStudyCheckEvent, NewSyncReport, PendingModuleItem,
-    RecordTrimItem, RecordTrimRow, SyncReportRow, VeinTemplateRow, VeinTemplatesRepository,
+    ApprovalItem, ApproveByEmployee, Approver, BiometricConsentItem, CollisionNotice,
+    ConsentExclusionItem, CreatedGeneration, DeviceExclusionItem, GenSelector, GenerationNote,
+    GenerationRow, GenerationTrim, NewGeneration, NewMatchEvent, NewStudyCheckEvent, NewSyncReport,
+    NoteCount, NoteSearch, PendingModuleItem, RecordTrimItem, RevokeOutcome, SyncReportRow,
+    VeinTemplateRow, VeinTemplatesRepository,
 };
 use alc_vein::report::Facts;
 use alc_worker_db::PgClient;
@@ -119,68 +120,6 @@ impl VeinTemplatesRepository for WorkerVeinTemplatesRepository {
         self.timed(self.inner.list(tenant_id, format)).await
     }
 
-    async fn list_by_approval(
-        &self,
-        tenant_id: Uuid,
-        approved: bool,
-    ) -> Result<Vec<ApprovalItem>, DbError> {
-        self.timed(self.inner.list_by_approval(tenant_id, approved))
-            .await
-    }
-
-    async fn approve(
-        &self,
-        tenant_id: Uuid,
-        employee_id: Uuid,
-        approved_by: Uuid,
-        updated_at: DateTime<Utc>,
-        device_id: Option<&str>,
-    ) -> Result<bool, DbError> {
-        self.timed(
-            self.inner
-                .approve(tenant_id, employee_id, approved_by, updated_at, device_id),
-        )
-        .await
-    }
-
-    async fn list_pending_modules(
-        &self,
-        tenant_id: Uuid,
-    ) -> Result<Vec<PendingModuleItem>, DbError> {
-        self.timed(self.inner.list_pending_modules(tenant_id)).await
-    }
-
-    async fn approve_by_employee(
-        &self,
-        tenant_id: Uuid,
-        employee_id: Uuid,
-        approver_employee_id: Uuid,
-        updated_at: DateTime<Utc>,
-        device_id: Option<&str>,
-    ) -> Result<ApproveByEmployee, DbError> {
-        self.timed(self.inner.approve_by_employee(
-            tenant_id,
-            employee_id,
-            approver_employee_id,
-            updated_at,
-            device_id,
-        ))
-        .await
-    }
-
-    async fn registration_count(
-        &self,
-        tenant_id: Uuid,
-        employee_id: Uuid,
-        format: &str,
-    ) -> Result<(i64, bool), DbError> {
-        self.timed(
-            self.inner
-                .registration_count(tenant_id, employee_id, format),
-        )
-        .await
-    }
-
     async fn update_learned(
         &self,
         tenant_id: Uuid,
@@ -192,42 +131,6 @@ impl VeinTemplatesRepository for WorkerVeinTemplatesRepository {
             self.inner
                 .update_learned(tenant_id, id, template, read_updated_at),
         )
-        .await
-    }
-
-    async fn upsert_device_record(
-        &self,
-        tenant_id: Uuid,
-        employee_id: Uuid,
-        device_id: &str,
-        record: &str,
-        approval: DeviceApproval,
-    ) -> Result<Option<DateTime<Utc>>, DbError> {
-        self.timed(self.inner.upsert_device_record(
-            tenant_id,
-            employee_id,
-            device_id,
-            record,
-            approval,
-        ))
-        .await
-    }
-
-    async fn replace_device_record(
-        &self,
-        tenant_id: Uuid,
-        employee_id: Uuid,
-        device_id: &str,
-        previous: &str,
-        record: &str,
-    ) -> Result<Option<DateTime<Utc>>, DbError> {
-        self.timed(self.inner.replace_device_record(
-            tenant_id,
-            employee_id,
-            device_id,
-            previous,
-            record,
-        ))
         .await
     }
 
@@ -261,27 +164,6 @@ impl VeinTemplatesRepository for WorkerVeinTemplatesRepository {
             limit,
         ))
         .await
-    }
-
-    async fn list_device_records(&self, tenant_id: Uuid) -> Result<Vec<DeviceRecordRow>, DbError> {
-        self.timed(self.inner.list_device_records(tenant_id)).await
-    }
-
-    async fn list_device_records_since(
-        &self,
-        tenant_id: Uuid,
-        since: DateTime<Utc>,
-        limit: i64,
-    ) -> Result<Vec<DeviceRecordStateRow>, DbError> {
-        self.timed(
-            self.inner
-                .list_device_records_since(tenant_id, since, limit),
-        )
-        .await
-    }
-
-    async fn delete(&self, tenant_id: Uuid, employee_id: Uuid) -> Result<bool, DbError> {
-        self.timed(self.inner.delete(tenant_id, employee_id)).await
     }
 
     async fn insert_auth_shot(
@@ -532,109 +414,6 @@ impl VeinTemplatesRepository for WorkerVeinTemplatesRepository {
         .await
     }
 
-    async fn base_record(
-        &self,
-        tenant_id: Uuid,
-        employee_id: Uuid,
-    ) -> Result<Option<BaseRecord>, DbError> {
-        self.timed(self.inner.base_record(tenant_id, employee_id))
-            .await
-    }
-
-    async fn base_trim(
-        &self,
-        tenant_id: Uuid,
-        employee_id: Uuid,
-        expected_updated_at: DateTime<Utc>,
-        trimmed_record: &str,
-        removed_indexes: &[i32],
-        trimmed_by_user_id: Uuid,
-    ) -> Result<Option<(DateTime<Utc>, DateTime<Utc>)>, DbError> {
-        self.timed(self.inner.base_trim(
-            tenant_id,
-            employee_id,
-            expected_updated_at,
-            trimmed_record,
-            removed_indexes,
-            trimmed_by_user_id,
-        ))
-        .await
-    }
-
-    async fn base_trim_revert(
-        &self,
-        tenant_id: Uuid,
-        employee_id: Uuid,
-    ) -> Result<Option<DateTime<Utc>>, DbError> {
-        self.timed(self.inner.base_trim_revert(tenant_id, employee_id))
-            .await
-    }
-
-    async fn create_record_trim(
-        &self,
-        tenant_id: Uuid,
-        employee_id: Uuid,
-        device_id: &str,
-        removed_indexes: &[i32],
-        trimmed_record: &str,
-        created_by_user_id: Uuid,
-    ) -> Result<Option<RecordTrimRow>, DbError> {
-        self.timed(self.inner.create_record_trim(
-            tenant_id,
-            employee_id,
-            device_id,
-            removed_indexes,
-            trimmed_record,
-            created_by_user_id,
-        ))
-        .await
-    }
-
-    async fn revert_record_trim(&self, tenant_id: Uuid, id: Uuid) -> Result<bool, DbError> {
-        self.timed(self.inner.revert_record_trim(tenant_id, id))
-            .await
-    }
-
-    async fn revert_active_record_trim(
-        &self,
-        tenant_id: Uuid,
-        employee_id: Uuid,
-        device_id: &str,
-    ) -> Result<(), DbError> {
-        self.timed(
-            self.inner
-                .revert_active_record_trim(tenant_id, employee_id, device_id),
-        )
-        .await
-    }
-
-    async fn record_trims_on_device(
-        &self,
-        tenant_id: Uuid,
-        device_id: &str,
-    ) -> Result<Vec<RecordTrimRow>, DbError> {
-        self.timed(self.inner.record_trims_on_device(tenant_id, device_id))
-            .await
-    }
-
-    async fn list_record_trims(&self, tenant_id: Uuid) -> Result<Vec<RecordTrimItem>, DbError> {
-        self.timed(self.inner.list_record_trims(tenant_id)).await
-    }
-
-    async fn record_trims_of_tenant(&self, tenant_id: Uuid) -> Result<Vec<RecordTrimRow>, DbError> {
-        self.timed(self.inner.record_trims_of_tenant(tenant_id))
-            .await
-    }
-
-    async fn record_trims_of_employee(
-        &self,
-        tenant_id: Uuid,
-        employee_id: Uuid,
-    ) -> Result<Vec<RecordTrimRow>, DbError> {
-        self.timed(self.inner.record_trims_of_employee(tenant_id, employee_id))
-            .await
-    }
-
     async fn upsert_sync_report(
         &self,
         tenant_id: Uuid,
@@ -650,6 +429,230 @@ impl VeinTemplatesRepository for WorkerVeinTemplatesRepository {
         employee_id: Uuid,
     ) -> Result<Vec<SyncReportRow>, DbError> {
         self.timed(self.inner.sync_reports_of_employee(tenant_id, employee_id))
+            .await
+    }
+
+    async fn approve(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+        approved_by: Uuid,
+        updated_at: DateTime<Utc>,
+    ) -> Result<bool, DbError> {
+        self.timed(
+            self.inner
+                .approve(tenant_id, employee_id, approved_by, updated_at),
+        )
+        .await
+    }
+
+    async fn list_by_approval(
+        &self,
+        tenant_id: Uuid,
+        approved: bool,
+    ) -> Result<Vec<ApprovalItem>, DbError> {
+        self.timed(self.inner.list_by_approval(tenant_id, approved))
+            .await
+    }
+
+    async fn registration_count(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+    ) -> Result<(i64, bool), DbError> {
+        self.timed(self.inner.registration_count(tenant_id, employee_id))
+            .await
+    }
+
+    async fn module_registration_count(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+    ) -> Result<(i64, bool), DbError> {
+        self.timed(self.inner.module_registration_count(tenant_id, employee_id))
+            .await
+    }
+
+    async fn delete(&self, tenant_id: Uuid, employee_id: Uuid) -> Result<bool, DbError> {
+        self.timed(self.inner.delete(tenant_id, employee_id)).await
+    }
+
+    async fn servable_generations(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Option<Uuid>,
+    ) -> Result<Vec<GenerationRow>, DbError> {
+        self.timed(self.inner.servable_generations(tenant_id, employee_id))
+            .await
+    }
+
+    async fn approved_generations(&self, tenant_id: Uuid) -> Result<Vec<GenerationRow>, DbError> {
+        self.timed(self.inner.approved_generations(tenant_id)).await
+    }
+
+    async fn generations_of_employee(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+    ) -> Result<Vec<GenerationRow>, DbError> {
+        self.timed(self.inner.generations_of_employee(tenant_id, employee_id))
+            .await
+    }
+
+    async fn generation_by_id(
+        &self,
+        tenant_id: Uuid,
+        generation_id: Uuid,
+    ) -> Result<Option<GenerationRow>, DbError> {
+        self.timed(self.inner.generation_by_id(tenant_id, generation_id))
+            .await
+    }
+
+    async fn generations_since(
+        &self,
+        tenant_id: Uuid,
+        since: DateTime<Utc>,
+        limit: i64,
+    ) -> Result<Vec<GenerationRow>, DbError> {
+        self.timed(self.inner.generations_since(tenant_id, since, limit))
+            .await
+    }
+
+    async fn create_generation(
+        &self,
+        tenant_id: Uuid,
+        new: &NewGeneration,
+    ) -> Result<Option<CreatedGeneration>, DbError> {
+        self.timed(self.inner.create_generation(tenant_id, new))
+            .await
+    }
+
+    async fn approve_generation(
+        &self,
+        tenant_id: Uuid,
+        selector: &GenSelector,
+        approver: Approver,
+    ) -> Result<ApproveByEmployee, DbError> {
+        self.timed(self.inner.approve_generation(tenant_id, selector, approver))
+            .await
+    }
+
+    async fn revoke_generation(
+        &self,
+        tenant_id: Uuid,
+        generation_id: Uuid,
+        revoked_by: Uuid,
+        reason: &'static str,
+        allow_empty: bool,
+    ) -> Result<RevokeOutcome, DbError> {
+        self.timed(self.inner.revoke_generation(
+            tenant_id,
+            generation_id,
+            revoked_by,
+            reason,
+            allow_empty,
+        ))
+        .await
+    }
+
+    async fn list_pending_modules(
+        &self,
+        tenant_id: Uuid,
+    ) -> Result<Vec<PendingModuleItem>, DbError> {
+        self.timed(self.inner.list_pending_modules(tenant_id)).await
+    }
+
+    async fn set_generation_trim(
+        &self,
+        tenant_id: Uuid,
+        generation_id: Uuid,
+        removed_indexes: &[i32],
+        trimmed_record: &str,
+        created_by: Uuid,
+    ) -> Result<Option<GenerationTrim>, DbError> {
+        self.timed(self.inner.set_generation_trim(
+            tenant_id,
+            generation_id,
+            removed_indexes,
+            trimmed_record,
+            created_by,
+        ))
+        .await
+    }
+
+    async fn revert_generation_trim(
+        &self,
+        tenant_id: Uuid,
+        trim_id: Uuid,
+        reverted_by: Uuid,
+    ) -> Result<bool, DbError> {
+        self.timed(
+            self.inner
+                .revert_generation_trim(tenant_id, trim_id, reverted_by),
+        )
+        .await
+    }
+
+    async fn list_generation_trims(&self, tenant_id: Uuid) -> Result<Vec<RecordTrimItem>, DbError> {
+        self.timed(self.inner.list_generation_trims(tenant_id))
+            .await
+    }
+
+    async fn add_generation_note(
+        &self,
+        tenant_id: Uuid,
+        generation_id: Uuid,
+        body: &str,
+        tags: &[String],
+        author_user_id: Uuid,
+    ) -> Result<Option<GenerationNote>, DbError> {
+        self.timed(self.inner.add_generation_note(
+            tenant_id,
+            generation_id,
+            body,
+            tags,
+            author_user_id,
+        ))
+        .await
+    }
+
+    async fn generation_notes(
+        &self,
+        tenant_id: Uuid,
+        generation_id: Uuid,
+    ) -> Result<Vec<GenerationNote>, DbError> {
+        self.timed(self.inner.generation_notes(tenant_id, generation_id))
+            .await
+    }
+
+    async fn search_generation_notes(
+        &self,
+        tenant_id: Uuid,
+        search: &NoteSearch,
+    ) -> Result<Vec<GenerationNote>, DbError> {
+        self.timed(self.inner.search_generation_notes(tenant_id, search))
+            .await
+    }
+
+    async fn retract_generation_note(
+        &self,
+        tenant_id: Uuid,
+        note_id: Uuid,
+        retracted_by: Uuid,
+    ) -> Result<bool, DbError> {
+        self.timed(
+            self.inner
+                .retract_generation_note(tenant_id, note_id, retracted_by),
+        )
+        .await
+    }
+
+    async fn generation_note_counts(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+    ) -> Result<Vec<NoteCount>, DbError> {
+        self.timed(self.inner.generation_note_counts(tenant_id, employee_id))
             .await
     }
 }
