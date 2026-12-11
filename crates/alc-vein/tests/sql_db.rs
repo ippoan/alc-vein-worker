@@ -28,13 +28,19 @@
 
 mod embedded;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use alc_core_wasm::{AuthUser, DbError, TenantId};
 use alc_vein::auth_shots::{Candidate, Judgment, NewAuthShot};
 use alc_vein::matcher::{self, synth};
 use alc_vein::pg::PgVeinTemplates;
-use alc_vein::repo::{NewSyncReport, VeinTemplatesRepository, FORMAT_CHARA, FORMAT_MODULE};
+use alc_vein::repo::{
+    ApproveByEmployee, Approver, GenApproval, GenSelector, GenerationRow, NewGeneration,
+    NewSyncReport, NoteSearch, RevokeOutcome, VeinTemplatesRepository, APPROVAL_AUTO,
+    APPROVAL_STRICT_LINE, FORMAT_CHARA, FORMAT_MODULE, ORIGIN_ADD_FINGER, ORIGIN_GROW,
+    ORIGIN_REGISTER,
+};
 use alc_vein::routes::tenant_router;
 use alc_vein::VeinState;
 use alc_worker_db::PgClient;
@@ -405,9 +411,9 @@ async fn tenant_isolation_and_deleted_employees() {
         StatusCode::NOT_FOUND
     );
     // PUT の上限判定の人数も削除済みを数えない (identify と同じ条件)
-    let counted = r.registration_count(a, yamada, FORMAT_CHARA).await;
+    let counted = r.registration_count(a, yamada).await;
     assert_eq!(counted.unwrap(), (1, true));
-    let counted = r.registration_count(a, tanaka, FORMAT_CHARA).await;
+    let counted = r.registration_count(a, tanaka).await;
     assert_eq!(counted.unwrap(), (1, false));
 
     // テンプレートの削除: 204 → 2 回目は 404。別テナントからは消せない
@@ -512,10 +518,7 @@ async fn registration_is_pending_until_an_admin_approves() {
         json!([{ "employee_id": yamada, "updated_at": put["updated_at"] }])
     );
     // 承認待ちも人数に数える (上限の判定)
-    assert_eq!(
-        r.registration_count(a, yamada, FORMAT_CHARA).await.unwrap(),
-        (1, true)
-    );
+    assert_eq!(r.registration_count(a, yamada).await.unwrap(), (1, true));
 
     // 管理者以外 (AuthUser 無し・admin 以外) は一覧も承認も 403 で、承認されない
     let approve_uri = format!("/vein/templates/{yamada}/approve");
@@ -626,21 +629,14 @@ async fn module_records_are_kept_apart_from_chara_rows() {
     assert_eq!(pending(r, a).await[0]["employee_id"], suzuki.to_string());
     // 人数は形式ごと (承認待ちを含む)
     assert_eq!(
-        r.registration_count(a, suzuki, FORMAT_MODULE)
-            .await
-            .unwrap(),
+        r.module_registration_count(a, suzuki).await.unwrap(),
         (1, true)
     );
     assert_eq!(
-        r.registration_count(a, yamada, FORMAT_MODULE)
-            .await
-            .unwrap(),
+        r.module_registration_count(a, yamada).await.unwrap(),
         (1, false)
     );
-    assert_eq!(
-        r.registration_count(a, suzuki, FORMAT_CHARA).await.unwrap(),
-        (1, false)
-    );
+    assert_eq!(r.registration_count(a, suzuki).await.unwrap(), (1, false));
 
     // 承認すると module の一覧に record をそのまま載せて出る。chara の一覧・identify には出ない
     assert_eq!(
@@ -655,6 +651,9 @@ async fn module_records_are_kept_apart_from_chara_rows() {
             "updated_at": put["updated_at"],
             "registered_device_id": device,
             "composed": false,
+            "generation": 1,
+            "generation_id": put["generation_id"],
+            "generation_state": "approved",
         }] })
     );
     let chara_list = list(r, a).await;
@@ -667,15 +666,21 @@ async fn module_records_are_kept_apart_from_chara_rows() {
     let (_, other) = send(r, b, "GET", "/vein/module-templates", None).await;
     assert_eq!(other["templates"], json!([]));
 
-    // module の山田への登録し直しは module に変わり、承認待ちに戻って chara の一覧から外れる
-    let (status, _) = put_module(yamada, rec).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(list(r, a).await["templates"], json!([]));
-    assert_eq!(identify(r, a, 71).await, json!({ "employee_id": null }));
-    // ヘッダ無しの登録し直しは端末を NULL に戻す。承認済みの記録が在る乗務員が端末で登録し直しても、乗務員の記録は
-    // 上書きせず承認済みのまま (その端末の記録として預かる。migration 210)
+    // module の山田への登録は世代を作るだけで、chara の行 (一覧・identify) はそのまま。承認待ちの世代は配らない
+    let (status, put_y) = put_module(yamada, rec).await;
+    assert_eq!(status, StatusCode::OK, "{put_y}");
+    assert_eq!(put_y["generation"], 1);
+    assert_eq!(templates(&list(r, a).await).len(), 1);
+    assert_eq!(identify(r, a, 71).await["employee_id"], yamada.to_string());
+    assert_eq!(
+        module_list().await["templates"].as_array().unwrap().len(),
+        1
+    );
+    // ヘッダ無しの登録し直しは、登録した端末が無い承認待ちの世代 2 になる。承認すると配る世代が切り替わる
     let (status, put) = put_module(suzuki, rec).await;
     assert_eq!(status, StatusCode::OK, "{put}");
+    assert_eq!(put["generation"], 2);
+    assert_eq!(module_list().await["templates"][0]["generation"], 1);
     assert_eq!(
         approve(r, a, suzuki, &put["updated_at"]).await.0,
         StatusCode::NO_CONTENT
@@ -684,14 +689,14 @@ async fn module_records_are_kept_apart_from_chara_rows() {
         module_list().await["templates"][0]["registered_device_id"],
         Value::Null
     );
+    assert_eq!(module_list().await["templates"][0]["generation"], 2);
+    // 承認済みの世代がある乗務員が別の端末で登録し直すと、承認済みの世代はそのまま、その端末の承認待ちの世代になる
     let (status, put) = send_with_device(r, a, "kiosk-2", &uri, json!({ "record": rec })).await;
     assert_eq!(status, StatusCode::OK, "{put}");
     assert_eq!(put["device_record"], true, "{put}");
-    assert_eq!(
-        module_list().await["templates"][0]["registered_device_id"],
-        Value::Null
-    );
-    // chara で登録し直すと chara に戻る
+    assert_eq!(put["generation"], 3);
+    assert_eq!(module_list().await["templates"][0]["generation"], 2);
+    // chara で登録し直しても module の世代は動かない
     assert_eq!(put_approved(r, a, yamada, 72).await.0, StatusCode::OK);
     assert_eq!(identify(r, a, 72).await["employee_id"], yamada.to_string());
     assert_eq!(
@@ -752,13 +757,13 @@ fn template3(seed: u64) -> String {
     matcher::enroll_template(&vec![synth::chara(seed); 3]).unwrap()
 }
 
-/// テナントの `vein_device_records` の行数 (乗務員 `employee_id` の分)。
-async fn device_record_count(db: &mut PgClient, tenant_id: Uuid, employee_id: Uuid) -> i64 {
+/// テナントの世代の行数 (乗務員 `employee_id` の分。取り消しも数える)。
+async fn generation_count(db: &mut PgClient, tenant_id: Uuid, employee_id: Uuid) -> i64 {
     db.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
             let row = tx
                 .query_typed_one(
-                    "SELECT count(*) FROM vein_device_records WHERE tenant_id = $1 AND employee_id = $2",
+                    "SELECT count(*) FROM vein_record_generations WHERE tenant_id = $1 AND employee_id = $2",
                     &[(&tenant_id, Type::UUID), (&employee_id, Type::UUID)],
                 )
                 .await?;
@@ -769,10 +774,11 @@ async fn device_record_count(db: &mut PgClient, tenant_id: Uuid, employee_id: Uu
     .unwrap()
 }
 
-/// 端末ごとの記録 (`vein_device_records`、alc-migrations 196): 承認済みの module の行が在る乗務員にだけ足せて
-/// (同じ端末は差し替え)、`X-Device-Id` つきの一覧がその端末向けに (混ぜずに) 選ばれ、テナントを越えず、消すと一緒に消える。
+/// 世代の配り方: 承認済みで番号が最大の世代 1 つを全端末に配り (端末ごとの記録は無い)、「この端末の指を足す」は判定なしで
+/// 承認済みの新しい世代になり、登録 (承認待ち) では配る世代が動かず、承認で全端末が切り替わる。
+/// 承認待ちの世代は `?generations=1` の登録した端末にだけ配る。rotate は止めてある。削除は世代も履歴の外の行も消す。
 #[tokio::test(flavor = "multi_thread")]
-async fn device_records_are_served_per_device_without_mixing_and_follow_the_base_row() {
+async fn generations_are_served_one_per_person_and_follow_approval() {
     let db = Embedded::start().await;
     let mut prep = db.client(APP_ROLE).await;
     let a = tenant(&mut prep.inner, "Vein Device Tenant A").await;
@@ -788,10 +794,11 @@ async fn device_records_are_served_per_device_without_mixing_and_follow_the_base
         let uri = format!("/vein/templates/{id}/module/devices");
         send_from(r, a, device, "PUT", &uri, Some(json!({ "record": record }))).await
     };
-    let list_from = |device: Option<&'static str>| async move {
+    let list_from = |device: Option<&'static str>, query: &'static str| async move {
+        let uri = format!("/vein/module-templates{query}");
         let (status, v) = match device {
-            Some(d) => send_from(r, a, d, "GET", "/vein/module-templates", None).await,
-            None => send(r, a, "GET", "/vein/module-templates", None).await,
+            Some(d) => send_from(r, a, d, "GET", &uri, None).await,
+            None => send(r, a, "GET", &uri, None).await,
         };
         assert_eq!(status, StatusCode::OK, "{v}");
         v["templates"].as_array().unwrap().clone()
@@ -801,6 +808,7 @@ async fn device_records_are_served_per_device_without_mixing_and_follow_the_base
     let uri = format!("/vein/templates/{yamada}/module");
     let (status, put) = send_with_device(r, a, "kiosk-1", &uri, json!({ "record": base })).await;
     assert_eq!(status, StatusCode::OK, "{put}");
+    assert_eq!(put["generation"], 1);
     assert_eq!(
         approve(r, a, yamada, &put["updated_at"]).await.0,
         StatusCode::NO_CONTENT
@@ -810,7 +818,7 @@ async fn device_records_are_served_per_device_without_mixing_and_follow_the_base
     assert_eq!(status, StatusCode::OK);
     assert_eq!(put_approved(r, a, sato, 7).await.0, StatusCode::OK);
 
-    // 承認済みの module の行が無い乗務員 (承認待ち・chara・居ない人・別テナント) には足せない
+    // 承認済みの世代が無い乗務員 (承認待ち・chara・居ない人・別テナント) には足せない
     for id in [suzuki, sato, Uuid::new_v4()] {
         let (status, v) = put_device("kiosk-2", id, rec2.clone()).await;
         assert_eq!(status, StatusCode::CONFLICT, "{v}");
@@ -820,88 +828,86 @@ async fn device_records_are_served_per_device_without_mixing_and_follow_the_base
     let body = Some(json!({ "record": rec2 }));
     let (status, v) = send_from(r, b, "kiosk-2", "PUT", &uri, body).await;
     assert_eq!(status, StatusCode::CONFLICT, "{v}");
+    // X-Device-Id が無ければ 422
+    let (status, v) = send(r, a, "PUT", &uri, Some(json!({ "record": rec2 }))).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{v}");
 
-    // 端末ごとの記録が無い間は元の行のまま (composed = false)
-    let before = list_from(Some("kiosk-1")).await;
+    // 足す前: 山田は世代 1 (承認済み)。鈴木の承認待ちは、付けない端末にも付けた別の端末にも配らない
+    let before = list_from(Some("kiosk-1"), "").await;
     assert_eq!(before.len(), 1);
     assert_eq!(before[0]["composed"], false);
     assert_eq!(before[0]["record"], base);
+    assert_eq!(before[0]["generation"], 1);
+    assert_eq!(before[0]["generation_state"], "approved");
+    assert_eq!(list_from(Some("kiosk-2"), "?generations=1").await.len(), 1);
 
-    // 足す。承認には触らない。同じ端末は差し替え (updated_at が進む)
+    // 足す: 判定なしで承認済みの新しい世代 (strict_line)。鍵のある端末が違っても全端末に同じ記録
     let (status, first) = put_device("kiosk-2", yamada, rec2.clone()).await;
     assert_eq!(status, StatusCode::OK, "{first}");
     assert_eq!(first["employee_id"], yamada.to_string());
+    assert_eq!(first["generation"], 2);
     let (status, second) = put_device("kiosk-2", yamada, rec2b.clone()).await;
     assert_eq!(status, StatusCode::OK, "{second}");
+    assert_eq!(second["generation"], 3);
     assert_ne!(first["updated_at"], second["updated_at"]);
-    assert_eq!(
-        r.list_device_records(a).await.unwrap().len(),
-        1,
-        "同じ端末は 1 行"
-    );
     assert_eq!(approved(r, a).await.as_array().unwrap().len(), 2);
-
-    // ヘッダ無し (管理者) は元の行のまま。kiosk-1 は元の行 (自分の記録)、kiosk-2 は自分の端末ごとの記録。混ぜない
-    let plain = list_from(None).await;
-    assert_eq!(plain[0]["composed"], false);
-    assert_eq!(plain[0]["record"], base);
-    let from1 = list_from(Some("kiosk-1")).await;
-    assert_eq!(from1[0]["composed"], false);
-    assert_eq!(from1[0]["source"], "own");
-    assert_eq!(from1[0]["record"], base);
-    assert_eq!(from1[0]["registered_device_id"], "kiosk-1");
-    let from2 = list_from(Some("kiosk-2")).await;
-    assert_eq!(from2[0]["composed"], false);
-    assert_eq!(from2[0]["source"], "own");
-    assert_eq!(from2[0]["record"], rec2b);
-    assert_eq!(from2[0]["updated_at"], second["updated_at"]);
-    // 自分の記録が無い端末には、基より新しい他の端末の記録 (引き継ぎ)
-    let from9 = list_from(Some("kiosk-9")).await;
-    assert_eq!(from9[0]["source"], "other");
-    assert_eq!(from9[0]["source_device_id"], "kiosk-2");
-    assert_eq!(from9[0]["record"], rec2b);
+    let plain = list_from(None, "").await;
+    assert_eq!(plain[0]["record"], rec2b);
+    assert_eq!(plain[0]["updated_at"], second["updated_at"]);
+    for device in ["kiosk-1", "kiosk-2", "kiosk-9"] {
+        let got = list_from(Some(device), "").await;
+        assert_eq!(got[0]["record"], rec2b, "{device}");
+        assert_eq!(got[0]["generation"], 3, "{device}");
+        assert_eq!(got[0]["registered_device_id"], "kiosk-2", "{device}");
+        assert_eq!(got[0]["composed"], false);
+    }
     // 古いアプリの pick は読んで捨てる
-    let (status, with_pick) = send_from(
-        r,
-        a,
-        "kiosk-9",
-        "GET",
-        "/vein/module-templates?pick=own",
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{with_pick}");
-    assert_eq!(with_pick["templates"][0], from9[0]);
-
-    // 3 台目を足すと、自分の記録が無い端末の引き継ぎ元は最新の kiosk-3 になる。自分の記録がある端末は変わらない
+    let with_pick = list_from(Some("kiosk-9"), "?pick=own").await;
+    assert_eq!(with_pick, list_from(Some("kiosk-9"), "").await);
+    // 3 台目を足すと全端末がその記録に切り替わる
     assert_eq!(
         put_device("kiosk-3", yamada, rec3.clone()).await.0,
         StatusCode::OK
     );
-    assert_eq!(list_from(Some("kiosk-1")).await[0]["record"], base);
-    assert_eq!(list_from(Some("kiosk-2")).await[0]["record"], rec2b);
-    let from9 = list_from(Some("kiosk-9")).await;
-    assert_eq!(from9[0]["record"], rec3);
-    assert_eq!(from9[0]["source_device_id"], "kiosk-3");
-
-    // 入れ替え (rotate): 承認済みの module の行が無い乗務員・別テナントには入れ替えず、履歴も足さない
-    for (t, id) in [(a, suzuki), (a, sato), (b, yamada)] {
+    for device in ["kiosk-1", "kiosk-2", "kiosk-9"] {
+        let got = list_from(Some(device), "").await;
         assert_eq!(
-            r.replace_device_record(t, id, "kiosk-3", &rec3, &rec2)
-                .await
-                .unwrap(),
-            None
+            (got[0]["record"].clone(), got[0]["generation"].clone()),
+            (json!(rec3), json!(4))
         );
     }
-    // 入れ替えると、入れ替える前に配っていた記録を履歴 (previous) に 1 行残す
-    let replaced = r
-        .replace_device_record(a, yamada, "kiosk-3", &rec3, &rec2)
-        .await
-        .unwrap()
-        .unwrap();
-    let kiosk3 = r.list_device_records(a).await.unwrap();
-    let kiosk3 = kiosk3.iter().find(|d| d.device_id == "kiosk-3").unwrap();
-    assert_eq!((&kiosk3.record, kiosk3.updated_at), (&rec2, replaced));
+
+    // rotate は止めてある: 何も書かず、配っている記録をそのまま返す
+    let rotate_uri = format!("/vein/templates/{yamada}/module/devices/rotate");
+    let (status, v) = send_from(
+        r,
+        a,
+        "kiosk-3",
+        "POST",
+        &rotate_uri,
+        Some(json!({ "record": rec2 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(
+        (&v["rotated"], &v["record"], &v["generation"]),
+        (&json!(false), &json!(rec3), &json!(4))
+    );
+    // 承認済みの世代が無い乗務員は 409
+    let rotate_uri_s = format!("/vein/templates/{suzuki}/module/devices/rotate");
+    let body = Some(json!({ "record": rec2 }));
+    assert_eq!(
+        send_from(r, a, "kiosk-3", "POST", &rotate_uri_s, body)
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        r.generations_of_employee(a, yamada).await.unwrap().len(),
+        4,
+        "rotate は世代を増やさない"
+    );
+
     // 覚え込みの記録と選んだ件を履歴に足す (1 回で複数行)。別テナントの社員には足さない
     r.append_device_record_history(
         a,
@@ -951,23 +957,44 @@ async fn device_records_are_served_per_device_without_mixing_and_follow_the_base
     );
 
     // 別テナントには出ない
-    assert_eq!(r.list_device_records(b).await.unwrap(), vec![]);
-    // 元の行が承認待ちに戻る (端末の鍵の無い登録し直し) と一覧から外れる (端末ごとの記録は残る)
+    assert_eq!(r.approved_generations(b).await.unwrap(), vec![]);
+    // 端末の鍵の無い登録し直しは承認待ちの世代 5 になるだけで、配る世代 (4) は動かない (全端末が照合できるまま)
     let uri = format!("/vein/templates/{yamada}/module");
     let (status, put) = send(r, a, "PUT", &uri, Some(json!({ "record": base }))).await;
     assert_eq!(status, StatusCode::OK, "{put}");
-    assert_eq!(list_from(Some("kiosk-1")).await, Vec::<Value>::new());
-    assert_eq!(r.list_device_records(a).await.unwrap(), vec![]);
+    assert_eq!(put["generation"], 5);
+    assert_eq!(list_from(Some("kiosk-1"), "").await[0]["generation"], 4);
+    // 鈴木の承認待ちは kiosk-1 で登録したので、?generations=1 の kiosk-1 には鈴木の世代も載る (山田は 4 のまま)
+    let with_pending = list_from(Some("kiosk-1"), "?generations=1").await;
+    assert_eq!(with_pending.len(), 2);
+    let own: Vec<_> = with_pending
+        .iter()
+        .map(|t| {
+            (
+                t["employee_id"].as_str().unwrap().to_owned(),
+                t["generation_state"].clone(),
+            )
+        })
+        .collect();
+    assert!(
+        own.contains(&(yamada.to_string(), json!("approved"))),
+        "{own:?}"
+    );
+    assert!(
+        own.contains(&(suzuki.to_string(), json!("pending_own"))),
+        "{own:?}"
+    );
     assert_eq!(
         approve(r, a, yamada, &put["updated_at"]).await.0,
         StatusCode::NO_CONTENT
     );
-    assert_eq!(r.list_device_records(a).await.unwrap().len(), 2);
+    assert_eq!(list_from(Some("kiosk-1"), "").await[0]["record"], base);
+    assert_eq!(r.generations_of_employee(a, yamada).await.unwrap().len(), 5);
 
-    // 削除は端末ごとの記録も一緒に消す
+    // 削除は世代も一緒に消す
     repo.close().await;
     let mut chk = db.client(APP_ROLE).await;
-    assert_eq!(device_record_count(&mut chk.inner, a, yamada).await, 2);
+    assert_eq!(generation_count(&mut chk.inner, a, yamada).await, 5);
     chk.close().await;
     let repo = db.repo(APP_ROLE).await;
     assert_eq!(
@@ -976,8 +1003,8 @@ async fn device_records_are_served_per_device_without_mixing_and_follow_the_base
     );
     repo.close().await;
     let mut chk = db.client(APP_ROLE).await;
-    assert_eq!(device_record_count(&mut chk.inner, a, yamada).await, 0);
-    // 入れ替えの履歴は削除しても残る (追記だけ。alc-migrations 230)。別テナントからは見えない
+    assert_eq!(generation_count(&mut chk.inner, a, yamada).await, 0);
+    // 履歴は削除しても残る (追記だけ。alc-migrations 230)。別テナントからは見えない
     let mut history = device_record_history(&mut chk.inner, a).await;
     history.sort();
     let row = |kind: &str, record: &String| {
@@ -989,7 +1016,6 @@ async fn device_records_are_served_per_device_without_mixing_and_follow_the_base
         )
     };
     let mut want = vec![
-        row("previous", &rec3),
         row("study", &rec2b),
         row("accepted", &rec3),
         row("accepted", &rec2),
@@ -1024,13 +1050,13 @@ async fn device_record_history(
     .unwrap()
 }
 
-/// module の記録を端末の鍵で登録する (承認待ちのまま)。`updated_at` を返す。
+/// module の記録を端末の鍵で登録する (承認待ちの世代ができる)。応答 (`updated_at`・`generation_id`・`generation`) を返す。
 async fn put_module_record(repo: &Arc<PgVeinTemplates>, tenant_id: Uuid, id: Uuid) -> Value {
     let uri = format!("/vein/templates/{id}/module");
     let body = json!({ "record": "AAECAw==" });
     let (status, v) = send(repo, tenant_id, "PUT", &uri, Some(body)).await;
     assert_eq!(status, StatusCode::OK, "{v}");
-    v["updated_at"].clone()
+    v
 }
 
 /// 運行管理者 (社員) の承認を端末の鍵で叩く。`(status, error の code)`。
@@ -1064,7 +1090,7 @@ async fn pending_modules(repo: &Arc<PgVeinTemplates>, tenant_id: Uuid) -> Vec<Va
     v["templates"].as_array().unwrap().clone()
 }
 
-/// 行の `(approved_by, approved_by_employee_id)`。
+/// 一番新しい世代の `(approved_by_user_id, approved_by_employee_id)`。
 async fn approver_columns(
     db: &mut PgClient,
     tenant_id: Uuid,
@@ -1074,7 +1100,7 @@ async fn approver_columns(
         Box::pin(async move {
             let row = tx
                 .query_typed_one(
-                    "SELECT approved_by, approved_by_employee_id FROM vein_templates WHERE tenant_id = $1 AND employee_id = $2",
+                    "SELECT approved_by_user_id, approved_by_employee_id FROM vein_record_generations WHERE tenant_id = $1 AND employee_id = $2 ORDER BY generation DESC LIMIT 1",
                     &[(&tenant_id, Type::UUID), (&employee_id, Type::UUID)],
                 )
                 .await?;
@@ -1086,7 +1112,8 @@ async fn approver_columns(
 }
 
 /// 運行管理者 (社員) による承認: 承認待ちの module の一覧・承認者の検査 (役割・登録・自己承認)・版の固定・
-/// `approved_by` が NULL で `approved_by_employee_id` に承認者が入ること・登録し直しで承認待ちに戻ること。
+/// `approved_by_user_id` が NULL で `approved_by_employee_id` に承認者が入ること・登録し直しは新しい承認待ちの世代になり、
+/// 承認済みの世代はそのままなこと。
 #[tokio::test(flavor = "multi_thread")]
 async fn approve_by_employee_checks_the_approver_and_pins_the_version() {
     let db = Embedded::start().await;
@@ -1111,11 +1138,16 @@ async fn approve_by_employee_checks_the_approver_and_pins_the_version() {
     let r = &repo.inner;
     // 管理者・運行者・別テナントの管理者は承認済み (管理画面の admin が承認した)。待ちと山田は承認待ち
     for (t, id) in [(a, manager), (a, driver), (b, foreign)] {
-        let at = put_module_record(r, t, id).await;
-        assert_eq!(approve(r, t, id, &at).await.0, StatusCode::NO_CONTENT);
+        let put = put_module_record(r, t, id).await;
+        let approved = approve(r, t, id, &put["updated_at"]).await;
+        assert_eq!(approved.0, StatusCode::NO_CONTENT);
     }
-    let waiting_at = put_module_record(r, a, waiting).await;
-    let target_at = put_module_record(r, a, target).await;
+    let waiting_put = put_module_record(r, a, waiting).await;
+    let target_put = put_module_record(r, a, target).await;
+    let (waiting_at, target_at) = (
+        waiting_put["updated_at"].clone(),
+        target_put["updated_at"].clone(),
+    );
     // chara の承認待ちは module の一覧に載らない
     assert_eq!(put_template(r, a, chara, 5).await.0, StatusCode::OK);
 
@@ -1123,8 +1155,10 @@ async fn approve_by_employee_checks_the_approver_and_pins_the_version() {
     assert_eq!(
         pending_modules(r, a).await,
         vec![
-            json!({ "employee_id": waiting, "name": "待ち", "updated_at": waiting_at, "registered_device_id": null }),
-            json!({ "employee_id": target, "name": "山田", "updated_at": target_at, "registered_device_id": null }),
+            json!({ "employee_id": waiting, "name": "待ち", "updated_at": waiting_at, "registered_device_id": null,
+                    "generation_id": waiting_put["generation_id"], "generation": 1 }),
+            json!({ "employee_id": target, "name": "山田", "updated_at": target_at, "registered_device_id": null,
+                    "generation_id": target_put["generation_id"], "generation": 1 }),
         ]
     );
     assert!(pending_modules(r, b).await.is_empty());
@@ -1153,7 +1187,7 @@ async fn approve_by_employee_checks_the_approver_and_pins_the_version() {
     assert_eq!(got, conflict);
     repo.close().await;
 
-    // approved_by は NULL・approved_by_employee_id は承認者。削除済みの乗務員は承認待ちの一覧から外れる
+    // approved_by_user_id は NULL・approved_by_employee_id は承認者。削除済みの乗務員は承認待ちの一覧から外れる
     let mut prep = db.client(APP_ROLE).await;
     assert_eq!(
         approver_columns(&mut prep.inner, a, target).await,
@@ -1165,9 +1199,14 @@ async fn approve_by_employee_checks_the_approver_and_pins_the_version() {
     let r = &repo.inner;
     assert!(pending_modules(r, a).await.is_empty());
 
-    // 登録し直すと承認待ちに戻り、approved_by_employee_id も NULL に戻る
-    put_module_record(r, a, target).await;
+    // 登録し直すと新しい承認待ちの世代 (承認者は空)。承認済みの世代 1 はそのまま配る
+    let again = put_module_record(r, a, target).await;
+    assert_eq!(again["generation"], 2);
     assert_eq!(pending_modules(r, a).await.len(), 1);
+    assert_eq!(
+        r.servable_generations(a, Some(target)).await.unwrap().len(),
+        2
+    );
     repo.close().await;
     let mut prep = db.client(APP_ROLE).await;
     assert_eq!(
@@ -1342,7 +1381,7 @@ async fn db_error_becomes_other_with_sqlstate() {
         .await
         .unwrap()
         .unwrap();
-    assert!(r.approve(t, yamada, admin_id(), at, None).await.unwrap());
+    assert!(r.approve(t, yamada, admin_id(), at).await.unwrap());
     let row = r.list(t, FORMAT_CHARA).await.unwrap().remove(0);
     let err = r
         .update_learned(t, row.id, "a\0b", row.updated_at)
@@ -1361,11 +1400,7 @@ async fn db_error_becomes_other_with_sqlstate() {
     assert_eq!(r.current_user().await.as_deref(), Some("anon"));
     let denied = |e: DbError| matches!(&e, DbError::Other(m) if m.ends_with("(42501)"));
     assert!(denied(r.list(t, FORMAT_CHARA).await.unwrap_err()));
-    assert!(denied(
-        r.registration_count(t, yamada, FORMAT_CHARA)
-            .await
-            .unwrap_err()
-    ));
+    assert!(denied(r.registration_count(t, yamada).await.unwrap_err()));
     assert!(denied(
         r.upsert(t, yamada, "x", FORMAT_CHARA, None)
             .await
@@ -1378,9 +1413,7 @@ async fn db_error_becomes_other_with_sqlstate() {
     ));
     assert!(denied(r.delete(t, yamada).await.unwrap_err()));
     assert!(denied(r.list_by_approval(t, false).await.unwrap_err()));
-    let denied_approve = r
-        .approve(t, yamada, admin_id(), chrono::Utc::now(), None)
-        .await;
+    let denied_approve = r.approve(t, yamada, admin_id(), chrono::Utc::now()).await;
     assert!(denied(denied_approve.unwrap_err()));
     repo.close().await;
     db.shutdown();
@@ -1404,7 +1437,7 @@ async fn closed_connection_becomes_other() {
         Err(DbError::Other(_))
     ));
     assert!(matches!(
-        repo.registration_count(t, t, FORMAT_CHARA).await,
+        repo.registration_count(t, t).await,
         Err(DbError::Other(_))
     ));
     assert!(matches!(
@@ -1414,7 +1447,7 @@ async fn closed_connection_becomes_other() {
     assert!(matches!(repo.delete(t, t).await, Err(DbError::Other(_))));
     let by_approval = repo.list_by_approval(t, true).await;
     assert!(matches!(by_approval, Err(DbError::Other(_))));
-    let approved = repo.approve(t, t, t, chrono::Utc::now(), None).await;
+    let approved = repo.approve(t, t, t, chrono::Utc::now()).await;
     assert!(matches!(approved, Err(DbError::Other(_))));
     assert_eq!(repo.current_user().await, None);
     drop(repo);
@@ -1807,32 +1840,33 @@ async fn auth_shot_route_stores_the_encrypted_shot_and_a_judgment() {
     db.shutdown();
 }
 
-/// `vein_device_records` の承認の列 `(承認済みか, auto_approved, approved_by_employee_id)` (migration 210)。
-async fn device_approval_columns(
+/// 乗務員の世代の `(番号, 状態, 承認の方法, 承認した運行管理者)`、番号の順。
+async fn generation_columns(
     db: &mut PgClient,
     tenant_id: Uuid,
     employee_id: Uuid,
-    device: &str,
-) -> (bool, bool, Option<Uuid>) {
-    let device = device.to_owned();
+) -> Vec<(i32, String, Option<String>, Option<Uuid>)> {
     db.tenant_tx(tenant_id, move |tx| {
         Box::pin(async move {
-            let row = tx
-                .query_typed_one(
-                    "SELECT approved_at IS NOT NULL, auto_approved, approved_by_employee_id FROM vein_device_records WHERE tenant_id = $1 AND employee_id = $2 AND device_id = $3",
-                    &[(&tenant_id, Type::UUID), (&employee_id, Type::UUID), (&device, Type::TEXT)],
+            let rows = tx
+                .query_typed(
+                    "SELECT generation, status, approval_kind, approved_by_employee_id FROM vein_record_generations WHERE tenant_id = $1 AND employee_id = $2 ORDER BY generation",
+                    &[(&tenant_id, Type::UUID), (&employee_id, Type::UUID)],
                 )
                 .await?;
-            Ok((row.get(0), row.get(1), row.get(2)))
+            Ok(rows
+                .iter()
+                .map(|r| (r.get(0), r.get(1), r.get(2), r.get(3)))
+                .collect::<Vec<_>>())
         })
     })
     .await
     .unwrap()
 }
 
-/// 端末ごとの承認 (Refs ippoan/alc-app-s3#352、migration 210): 承認済みの記録が在る乗務員が別の端末で登録すると、
-/// 乗務員の記録は承認済みのまま、その端末の記録として預かる。4 件以上合えば自動承認、合わなければその端末だけ
-/// 承認待ち (一覧に端末つきで出て、その端末へは承認済みの記録を配り、運行管理者が端末を指して承認する)。履歴も残る。
+/// 端末ごとの承認 (Refs ippoan/alc-app-s3#352): 承認済みの世代が在る乗務員が別の端末で登録すると、新しい世代ができる。
+/// 4 件以上合えば自動承認 (全端末に配る)、合わなければ承認待ち (一覧に端末つきで出て、登録した端末にだけ配り、
+/// 運行管理者が端末を指して承認する)。世代は点検 (`generations_since`) で全部読め、登録の履歴も残る。
 #[tokio::test(flavor = "multi_thread")]
 async fn device_registration_auto_approves_or_waits_per_device() {
     let db = Embedded::start().await;
@@ -1858,7 +1892,7 @@ async fn device_registration_auto_approves_or_waits_per_device() {
     }
     let uri = format!("/vein/templates/{yamada}/module");
 
-    // 同じ指の 6 件 → 自動承認。乗務員の記録は承認済みのまま
+    // 同じ指の 6 件 → 自動承認 (世代 2)。全端末がその記録に切り替わる
     let same = matcher::enroll_template(&vec![synth::chara(7); 6]).unwrap();
     let (status, v) = send_with_device(r, a, "bp-1", &uri, json!({ "record": same })).await;
     assert_eq!(status, StatusCode::OK, "{v}");
@@ -1866,85 +1900,113 @@ async fn device_registration_auto_approves_or_waits_per_device() {
         (
             v["device_record"].clone(),
             v["approved"].clone(),
-            v["auto_approved"].clone()
+            v["auto_approved"].clone(),
+            v["generation"].clone()
         ),
-        (json!(true), json!(true), json!(true))
+        (json!(true), json!(true), json!(true), json!(2))
     );
     assert_eq!(v["matched"], 6);
     assert!(pending_modules(r, a).await.is_empty());
-    // 自動で承認された行が、預かった時刻と承認の時刻つきで点検の一覧に出る (since より前・件数の上限 0・別テナントには出ない)
+    // 点検の一覧: 世代はどの状態も作った時刻の順 (since より前・件数の上限 0・別テナントには出ない)
     let epoch = chrono::DateTime::<chrono::Utc>::UNIX_EPOCH;
-    let auto = r.list_device_records_since(a, epoch, 10).await.unwrap();
-    assert_eq!(auto.len(), 1);
+    let all = r.generations_since(a, epoch, 10).await.unwrap();
+    let summary = |g: &alc_vein::repo::GenerationRow| {
+        (
+            g.employee_id,
+            g.generation,
+            g.status.clone(),
+            g.approval_kind.clone(),
+        )
+    };
+    assert_eq!(
+        all.iter().map(summary).collect::<Vec<_>>(),
+        vec![
+            (yamada, 1, "approved".to_owned(), Some("admin".to_owned())),
+            (manager, 1, "approved".to_owned(), Some("admin".to_owned())),
+            (yamada, 2, "approved".to_owned(), Some("auto".to_owned())),
+        ]
+    );
+    let auto = &all[2];
     assert_eq!(
         (
-            auto[0].employee_id,
-            auto[0].device_id.as_str(),
-            &auto[0].record,
-            auto[0].status()
+            auto.registered_device_id.as_deref(),
+            &auto.record,
+            auto.origin.as_str()
         ),
-        (yamada, "bp-1", &same, "auto_approved")
+        (Some("bp-1"), &same, "register")
     );
-    assert_eq!(auto[0].approved_at, Some(auto[0].updated_at));
-    let later = auto[0].updated_at + chrono::Duration::seconds(1);
+    assert_eq!(auto.approved_at, Some(auto.created_at));
+    let later = auto.created_at + chrono::Duration::seconds(1);
     for (tenant, since, limit) in [(a, later, 10), (a, epoch, 0), (manager, epoch, 10)] {
-        let rows = r
-            .list_device_records_since(tenant, since, limit)
-            .await
-            .unwrap();
+        let rows = r.generations_since(tenant, since, limit).await.unwrap();
         assert_eq!(rows, vec![]);
     }
 
-    // 3 件しか合わない → その端末だけ承認待ち
+    // 3 件しか合わない → 承認待ちの世代 3 (登録した端末だけ)
     let other = matcher::enroll_template(&[7, 7, 7, 8, 9, 10].map(synth::chara)).unwrap();
     let (status, v) = send_with_device(r, a, "seat-1", &uri, json!({ "record": other })).await;
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(
-        (v["approved"].clone(), v["matched"].clone()),
-        (json!(false), json!(3))
+        (
+            v["approved"].clone(),
+            v["matched"].clone(),
+            v["auto_approve_blocked"].clone()
+        ),
+        (json!(false), json!(3), json!("too_few_matches"))
     );
     let waiting = pending_modules(r, a).await;
     assert_eq!(waiting.len(), 1, "{waiting:?}");
     assert_eq!(waiting[0]["employee_id"], yamada.to_string());
     assert_eq!(waiting[0]["device_id"], "seat-1");
-    // 承認待ちの行も点検の一覧に出る (承認の時刻は無い。預かった時刻の順で bp-1 の後)。件数の上限も効く
-    let listed = r.list_device_records_since(a, epoch, 10).await.unwrap();
-    let states: Vec<_> = listed
+    assert_eq!(waiting[0]["generation"], 3);
+    // 承認待ちの世代も点検の一覧に出る (承認の時刻は無い。作った時刻の順で bp-1 の後)。件数の上限も効く
+    let listed = r.generations_since(a, epoch, 10).await.unwrap();
+    let states: Vec<_> = listed[2..]
         .iter()
-        .map(|d| (d.device_id.as_str(), d.status(), d.approved_at.is_some()))
+        .map(|g| {
+            (
+                g.registered_device_id.as_deref().unwrap(),
+                g.status.as_str(),
+                g.approved_at.is_some(),
+            )
+        })
         .collect();
     assert_eq!(
         states,
-        vec![
-            ("bp-1", "auto_approved", true),
-            ("seat-1", "pending", false)
-        ]
+        vec![("bp-1", "approved", true), ("seat-1", "pending", false)]
     );
-    assert_eq!(listed[1].record, other);
-    let seat_registered_at = listed[1].updated_at;
-    let first = r.list_device_records_since(a, epoch, 1).await.unwrap();
-    assert_eq!(first, listed[..1]);
-    // since は預かった時刻で絞る (承認待ちの行もその時刻で拾える)
+    assert_eq!(listed[3].record, other);
+    let seat_registered_at = listed[3].created_at;
+    assert_eq!(r.generations_since(a, epoch, 1).await.unwrap(), listed[..1]);
+    // since は作った時刻で絞る (承認待ちの世代もその時刻で拾える)
     let from_seat = r
-        .list_device_records_since(a, seat_registered_at, 10)
+        .generations_since(a, seat_registered_at, 10)
         .await
         .unwrap();
-    assert_eq!(from_seat, listed[1..]);
-    // その端末へは承認済みの記録 (乗務員の記録) を配り、自動承認の端末へはその端末の記録を配る
-    let served = |device: &'static str| async move {
-        let (status, v) = send_from(r, a, device, "GET", "/vein/module-templates", None).await;
+    assert_eq!(from_seat, listed[3..]);
+    // seat-1 の承認待ちは、承認済み (世代 2) を全端末に配ったまま、`?generations=1` の seat-1 にだけ配る
+    let served = |device: &'static str, query: &'static str| async move {
+        let uri = format!("/vein/module-templates{query}");
+        let (status, v) = send_from(r, a, device, "GET", &uri, None).await;
         assert_eq!(status, StatusCode::OK, "{v}");
         v["templates"]
             .as_array()
             .unwrap()
             .iter()
             .find(|t| t["employee_id"] == yamada.to_string())
-            .unwrap()["record"]
+            .unwrap()
             .clone()
     };
-    // seat-1 の記録は承認待ちなので配らず、承認済みのうち最新 (bp-1 の自動承認の記録) を配る
-    assert_eq!(served("seat-1").await, json!(same));
-    assert_eq!(served("bp-1").await, json!(same));
+    assert_eq!(served("seat-1", "").await["record"], json!(same));
+    assert_eq!(
+        served("bp-1", "?generations=1").await["record"],
+        json!(same)
+    );
+    let own = served("seat-1", "?generations=1").await;
+    assert_eq!(
+        (&own["record"], &own["generation"], &own["generation_state"]),
+        (&json!(other), &json!(3), &json!("pending_own"))
+    );
 
     // 運行管理者がその端末を指して承認する (端末が違えば 409)
     let at = waiting[0]["updated_at"].clone();
@@ -1960,20 +2022,22 @@ async fn device_registration_auto_approves_or_waits_per_device() {
     assert_eq!(approve_device("bp-1").await, StatusCode::CONFLICT);
     assert_eq!(approve_device("seat-1").await, StatusCode::NO_CONTENT);
     assert!(pending_modules(r, a).await.is_empty());
-    assert_eq!(served("seat-1").await, json!(other));
-    // 運行管理者が承認した行は manual。承認しても預かった時刻は動かない (一覧の位置が変わらない)
-    let listed = r.list_device_records_since(a, epoch, 10).await.unwrap();
+    // 世代 3 が承認済みの一番新しい世代になり、全端末が切り替わる
+    assert_eq!(served("bp-1", "").await["record"], json!(other));
+    assert_eq!(served("seat-1", "").await["generation_state"], "approved");
+    // 運行管理者が承認した世代は manager。承認しても作った時刻は動かない (一覧の位置が変わらない)
+    let listed = r.generations_since(a, epoch, 10).await.unwrap();
     assert_eq!(
         (
-            listed[1].device_id.as_str(),
-            listed[1].status(),
-            listed[1].updated_at
+            listed[3].status.as_str(),
+            listed[3].approval_kind.as_deref(),
+            listed[3].created_at
         ),
-        ("seat-1", "manual", seat_registered_at)
+        ("approved", Some("manager"), seat_registered_at)
     );
-    assert!(listed[1].approved_at.is_some());
+    assert!(listed[3].approved_at.is_some());
 
-    // 管理者のログインでも端末を指して承認できる (席の運行管理者が承認できない人の分)。承認済みの端末は 409
+    // 管理者のログインでも端末を指して承認できる (席の運行管理者が承認できない人の分)。別の端末なら 409
     let third = matcher::enroll_template(&[7, 7, 7, 11, 12, 13].map(synth::chara)).unwrap();
     let (status, v) = send_with_device(r, a, "seat-2", &uri, json!({ "record": third })).await;
     assert_eq!(
@@ -1999,19 +2063,21 @@ async fn device_registration_auto_approves_or_waits_per_device() {
 
     let mut prep = db.client(APP_ROLE).await;
     assert_eq!(
-        device_approval_columns(&mut prep.inner, a, yamada, "bp-1").await,
-        (true, true, None)
+        generation_columns(&mut prep.inner, a, yamada).await,
+        vec![
+            (1, "approved".to_owned(), Some("admin".to_owned()), None),
+            (2, "approved".to_owned(), Some("auto".to_owned()), None),
+            (
+                3,
+                "approved".to_owned(),
+                Some("manager".to_owned()),
+                Some(manager)
+            ),
+            // 管理者が承認した世代は承認者の社員を残さない (admin)
+            (4, "approved".to_owned(), Some("admin".to_owned()), None),
+        ]
     );
-    assert_eq!(
-        device_approval_columns(&mut prep.inner, a, yamada, "seat-1").await,
-        (true, false, Some(manager))
-    );
-    // 管理者が承認した行は承認者を残さない (manual)
-    assert_eq!(
-        device_approval_columns(&mut prep.inner, a, yamada, "seat-2").await,
-        (true, false, None)
-    );
-    // 端末での登録も履歴に端末つきで残る (乗務員の記録の登録 2 件 + 端末の登録 3 件)
+    // 端末での登録も履歴に端末つきで残る (最初の登録 1 件 + 端末の登録 3 件)
     let events = enroll_events(&mut prep.inner, a).await;
     let devices: Vec<_> = events
         .iter()
@@ -2058,33 +2124,50 @@ async fn report_facts_read_recipients_enrollments_and_layer_mismatches() {
     // 窓は 2026-11-08 15:00Z〜11-09 15:00Z (日本時間の 11/9)。窓の中は 11-09 01:00Z
     let inside = "2026-11-09T01:00:00Z";
     let before = "2026-11-08T14:00:00Z";
-    for (emp, tpl, approved, at) in [
-        (suzuki, near.clone(), true, before),
-        (yamada, template3(5), true, before),
+    // (乗務員, 番号, 記録, 登録した端末, 状態, 作った時刻)。承認待ちも取り消しも入れる
+    for (emp, number, tpl, device, status, at) in [
+        (suzuki, 1, near.clone(), None, "approved", before),
+        (yamada, 1, template3(5), None, "approved", before),
+        // 前日に 2 世代目 (端末で登録。日報の文では「端末ごとの記録」)
+        (yamada, 2, near.clone(), Some("kiosk-2"), "approved", inside),
+        // 窓の外の古い世代は載せない
+        (
+            yamada,
+            3,
+            near.clone(),
+            Some("kiosk-old"),
+            "approved",
+            before,
+        ),
         // 前日に初回の登録 (承認待ち)
-        (sato, near.clone(), false, inside),
+        (sato, 1, template3(5), None, "pending", inside),
+        // 取り消した世代は見比べる相手にならない (前日の登録としては載る)
+        (sato, 2, near.clone(), None, "revoked", inside),
         // 削除済みの乗務員は載せない
-        (gone, near.clone(), false, inside),
+        (gone, 1, near.clone(), None, "pending", inside),
     ] {
-        let approved_at = if approved { "now()" } else { "NULL" };
         c.execute(
             &format!(
-                "INSERT INTO alc_api.vein_templates (tenant_id, employee_id, template, template_format, approved_at, updated_at) \
-                 VALUES ($1, $2, $3, 'module', {approved_at}, '{at}')"
+                "INSERT INTO alc_api.vein_record_generations (tenant_id, employee_id, generation, record, record_hash, entry_count, \
+                 registered_device_id, status, origin, approval_kind, approved_at, revoked_at, created_at, content_version) \
+                 VALUES ($1, $2, $3, $4, 'h', 6, $5, $6, 'register', \
+                 CASE WHEN $6 = 'approved' THEN 'admin' END, CASE WHEN $6 = 'approved' THEN now() END, \
+                 CASE WHEN $6 = 'revoked' THEN now() END, '{at}', '{at}')"
             ),
-            &[&a, &emp, &tpl],
+            &[&a, &emp, &number, &tpl, &device, &status],
         )
         .await
         .unwrap();
     }
-    // yamada の端末ごとの記録 (前日)。窓の外の古い端末の記録は載せない
-    for (device, at) in [("kiosk-2", inside), ("kiosk-old", before)] {
+    // 世代の印: 効いている印は配る記録 (抜いた後) として日報に載る (佐藤の初回は印で near の記録になる)。戻した印は使わない
+    for (emp, number, record, reverted) in
+        [(sato, 1, near.as_str(), false), (yamada, 2, "ZZZZ", true)]
+    {
         c.execute(
-            &format!(
-                "INSERT INTO alc_api.vein_device_records (tenant_id, employee_id, device_id, record, approved_at, updated_at) \
-                 VALUES ($1, $2, '{device}', $3, now(), '{at}')"
-            ),
-            &[&a, &yamada, &near],
+            "INSERT INTO alc_api.vein_generation_trims (tenant_id, generation_id, employee_id, removed_indexes, trimmed_record, trimmed_hash, reverted_at) \
+             SELECT tenant_id, id, employee_id, '{0}', $3, 'h', CASE WHEN $4 THEN now() END \
+             FROM alc_api.vein_record_generations WHERE tenant_id = $1 AND employee_id = $2 AND generation = $5",
+            &[&a, &emp, &record, &reverted, &number],
         )
         .await
         .unwrap();
@@ -2191,18 +2274,31 @@ async fn report_facts_read_recipients_enrollments_and_layer_mismatches() {
 
     let facts = r.report_facts(a, from, to).await.unwrap();
     assert_eq!(facts.emails, vec!["a@example.com", "b@example.com"]);
-    // 窓の中の登録: 佐藤の初回 (承認待ち) と、山田の端末ごとの記録 (古い端末と削除済みは入らない)
-    let got: Vec<(&str, bool)> = facts
+    // 窓の中の登録: 佐藤の初回 (承認待ち) と 2 世代目 (取り消し)、山田の 2 世代目 (古い世代と削除済みは入らない)。作った時刻の順
+    let got: Vec<(&str, bool, Option<&str>)> = facts
         .enrolled
         .iter()
-        .map(|e: &Enrolled| (e.name.as_str(), e.per_device))
+        .map(|e: &Enrolled| (e.name.as_str(), e.per_device, e.device_id.as_deref()))
         .collect();
-    assert_eq!(got.len(), 2, "{got:?}");
-    assert!(got.contains(&("佐藤", false)) && got.contains(&("山田", true)));
-    // 見比べる相手は承認済みだけ (佐藤の承認待ちと、削除済みは入らない)
+    assert_eq!(got.len(), 3, "{got:?}");
+    assert!(got.contains(&("佐藤", false, None)) && got.contains(&("佐藤", true, None)));
+    assert!(got.contains(&("山田", true, Some("kiosk-2"))));
+    // 記録は配る記録: 佐藤の初回は印で抜いた後の記録、山田の 2 世代目は (印を戻したので) 元の記録
+    let record_of = |name: &str, per_device: bool| {
+        facts
+            .enrolled
+            .iter()
+            .find(|e| e.name == name && e.per_device == per_device)
+            .unwrap()
+            .record
+            .clone()
+    };
+    assert_eq!(record_of("佐藤", false), near);
+    assert_eq!(record_of("山田", true), near);
+    // 見比べる相手は承認済みの世代だけ (佐藤の承認待ち・取り消しと、削除済みは入らない。山田は 3 世代とも)
     let mut others: Vec<&str> = facts.others.iter().map(|o| o.name.as_str()).collect();
     others.sort();
-    assert_eq!(others, vec!["山田", "鈴木"]);
+    assert_eq!(others, vec!["山田", "山田", "山田", "鈴木"]);
     // 認証ログ: 窓の中の 4 件のうち、食い違いは 1 件
     assert_eq!(facts.shots, 4);
     // 端末ごとの欄用の認証ログ (時刻と端末。件数は shots と同じ)
@@ -2223,7 +2319,7 @@ async fn report_facts_read_recipients_enrollments_and_layer_mismatches() {
     );
     // 同じ指の鈴木に、佐藤の初回と山田の端末ごとの記録が近い
     let analysis = report::analyze(&facts);
-    assert_eq!(analysis.compared, 2);
+    assert_eq!(analysis.compared, 3);
     let pairs: Vec<(&str, &str)> = analysis
         .hits
         .iter()
@@ -2647,12 +2743,10 @@ async fn collision_notices_and_device_exclusions() {
     repo.close().await;
 }
 
-/// 重複の直後に撮った 1 本 (`vein_enroll_collision_notices.enrolling_capture`) と、本を抜いた記録
-/// (`vein_record_trims`。どちらも alc-migrations 224。Refs ippoan/alc-app#745): 撮った 1 本は通知の行があるときに入り、
-/// 間引きの回も差し替え、その端末の行を先に読む。本を抜いた記録は生きている社員にだけ入り、効いている行は
-/// (乗務員, 端末) に 1 つ。元に戻すと読まれず、テナントを越えない。
+/// 重複の直後に撮った 1 本 (`vein_enroll_collision_notices.enrolling_capture`、alc-migrations 224。Refs ippoan/alc-app#745):
+/// 撮った 1 本は通知の行があるときに入り、間引きの回も差し替え、その端末の行を先に読む。テナントを越えない。
 #[tokio::test(flavor = "multi_thread")]
-async fn enrolling_captures_and_record_trims() {
+async fn enrolling_captures_are_kept_per_notice() {
     use alc_vein::repo::CollisionNotice;
     use alc_vein::report::REPORT_GROUP;
     let db = Embedded::start().await;
@@ -2661,8 +2755,6 @@ async fn enrolling_captures_and_record_trims() {
     let other = tenant(&mut prep.inner, "Trim B").await;
     let yamada = employee(&mut prep.inner, t, "山田").await;
     let suzuki = employee(&mut prep.inner, t, "鈴木").await;
-    let gone = employee(&mut prep.inner, t, "退職").await;
-    soft_delete_employee(&mut prep.inner, t, gone).await;
     prep.close().await;
 
     // 宛先が無い: 通知の行を作らないので、撮った 1 本も残らない
@@ -2754,143 +2846,14 @@ async fn enrolling_captures_and_record_trims() {
         None
     );
 
-    // 本を抜いた記録: 生きている社員だけ
-    assert_eq!(
-        r.create_record_trim(t, gone, "kiosk-1", &[0], "AAEC", admin_id())
-            .await
-            .unwrap(),
-        None
-    );
-    let first = r
-        .create_record_trim(t, suzuki, "kiosk-1", &[0, 2], "AAEC", admin_id())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        (
-            first.employee_id,
-            first.device_id.as_str(),
-            first.removed_indexes.clone(),
-            first.trimmed_record.as_str(),
-            first.created_by_user_id
-        ),
-        (suzuki, "kiosk-1", vec![0, 2], "AAEC", Some(admin_id()))
-    );
-    // 同じ (乗務員, 端末) は前の行を元に戻して新しい行 (効いているのは 1 つ)
-    let second = r
-        .create_record_trim(t, suzuki, "kiosk-1", &[1], "AAED", admin_id())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_ne!(second.id, first.id);
-    let third = r
-        .create_record_trim(t, yamada, "kiosk-1", &[3], "AAEE", admin_id())
-        .await
-        .unwrap()
-        .unwrap();
-    let fourth = r
-        .create_record_trim(t, suzuki, "kiosk-2", &[0], "AAEF", admin_id())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        r.record_trims_on_device(t, "kiosk-1").await.unwrap(),
-        vec![second.clone(), third.clone()]
-    );
-    // テナント全体 (端末をまたいで古い順。記録つき。別のテナントからは見えない)
-    assert_eq!(
-        r.record_trims_of_tenant(t).await.unwrap(),
-        vec![second.clone(), third.clone(), fourth.clone()]
-    );
-    assert!(r.record_trims_of_tenant(other).await.unwrap().is_empty());
-    let list = r.list_record_trims(t).await.unwrap();
-    let ids: Vec<Uuid> = list.iter().map(|x| x.id).collect();
-    assert_eq!(ids, vec![fourth.id, third.id, second.id]);
-    assert_eq!(
-        (
-            list[2].employee_id,
-            list[2].name.as_str(),
-            list[2].device_id.as_str(),
-            list[2].removed_indexes.clone(),
-            list[2].created_at,
-            list[2].created_by_user_id
-        ),
-        (
-            suzuki,
-            "鈴木",
-            "kiosk-1",
-            vec![1],
-            second.created_at,
-            Some(admin_id())
-        )
-    );
-    // 別のテナントからは見えず、戻せない
-    assert!(r.list_record_trims(other).await.unwrap().is_empty());
-    assert!(r
-        .record_trims_on_device(other, "kiosk-1")
-        .await
-        .unwrap()
-        .is_empty());
-    assert!(!r.revert_record_trim(other, second.id).await.unwrap());
-    // 元に戻す (2 回目と、置き換えられた行は 0 行)
-    assert!(r.revert_record_trim(t, second.id).await.unwrap());
-    assert!(!r.revert_record_trim(t, second.id).await.unwrap());
-    assert!(!r.revert_record_trim(t, first.id).await.unwrap());
-    assert_eq!(
-        r.record_trims_on_device(t, "kiosk-1").await.unwrap(),
-        vec![third.clone()]
-    );
-    // その端末で登録し直した (その端末の分だけ。無ければ何もしない)
-    r.revert_active_record_trim(t, suzuki, "kiosk-2")
-        .await
-        .unwrap();
-    r.revert_active_record_trim(t, suzuki, "kiosk-9")
-        .await
-        .unwrap();
-    assert!(r
-        .record_trims_on_device(t, "kiosk-2")
-        .await
-        .unwrap()
-        .is_empty());
-    assert_eq!(
-        r.list_record_trims(t)
-            .await
-            .unwrap()
-            .iter()
-            .map(|x| x.id)
-            .collect::<Vec<_>>(),
-        vec![third.id]
-    );
-    repo.close().await;
-
-    // 後から削除された人の分は読まない
-    let mut prep = db.client(APP_ROLE).await;
-    soft_delete_employee(&mut prep.inner, t, yamada).await;
-    prep.close().await;
-    let repo = db.repo(APP_ROLE).await;
-    assert!(repo
-        .inner
-        .record_trims_on_device(t, "kiosk-1")
-        .await
-        .unwrap()
-        .is_empty());
-    assert!(repo.inner.list_record_trims(t).await.unwrap().is_empty());
-    // 戻した行 (second) と削除された人 (yamada) の行は読まない
-    assert!(repo
-        .inner
-        .record_trims_of_tenant(t)
-        .await
-        .unwrap()
-        .iter()
-        .all(|x| x.employee_id != yamada && x.id != second.id));
     repo.close().await;
 }
 
-/// 基の記録から本を抜く (alc-migrations 240、Refs ippoan/alc-app#745): 基の記録を抜いた後の記録に書き換えて元を退避し、
-/// 配信 (`GET /vein/module-templates`) は書き換え後を返し、抜き直しは元から組み直し、元に戻すと元の記録と跡の消去、
-/// 登録し直すと跡と退避が消える。他のテナントからは触れず、端末 ID はコロン形で保存される。
+/// 世代に印を付ける (Refs ippoan/alc-app#745): 世代の元の記録は書き換えず、配る記録だけが抜いた後の記録になり、世代の版が
+/// 進む。抜き直しは元の記録から組み直し、戻すと元の記録に戻る。印は世代に付くので、登録し直した新しい世代には引き継がない。
+/// 古い口 (`.../base-trim`・`/vein/record-trims`) も同じ世代の印に向かう。他のテナントからは触れず、端末 ID はコロン形に直る。
 #[tokio::test(flavor = "multi_thread")]
-async fn base_trim_rewrites_the_base_and_keeps_the_original() {
+async fn generation_trims_keep_the_original_and_old_routes_follow() {
     let db = Embedded::start().await;
     let mut prep = db.client(APP_ROLE).await;
     let a = tenant(&mut prep.inner, "Base Trim A").await;
@@ -2911,6 +2874,7 @@ async fn base_trim_rewrites_the_base_and_keeps_the_original() {
         approve(r, a, yamada, &put["updated_at"]).await.0,
         StatusCode::NO_CONTENT
     );
+    let gen1 = put["generation_id"].as_str().unwrap().to_owned();
     let served = || async {
         let (_, v) = send(r, a, "GET", "/vein/module-templates", None).await;
         v["templates"][0].clone()
@@ -2920,18 +2884,23 @@ async fn base_trim_rewrites_the_base_and_keeps_the_original() {
         send_as(r, a, Some("admin"), "POST", &uri, body).await
     };
 
-    // 抜く: 基の記録が 4 本の記録になり、元は退避され、updated_at が進む
+    // 抜く (古い口): 配る記録が 4 本の記録になり、updated_at が進む。世代の元の記録は変わらない
     let before = served().await;
     assert_eq!(before["record"], json!(original));
+    assert!(before.get("record_kind").is_none());
     let (status, v) =
         admin_post(trim_uri.clone(), Some(json!({ "removed_indexes": [5, 4] }))).await;
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(v["removed_indexes"], json!([4, 5]));
+    assert_eq!(v["generation"], 1);
     let after = served().await;
-    assert_ne!(after["record"], before["record"]);
     assert_eq!(after["record"], json!(record_of(&[7, 7, 7, 7])));
+    assert_eq!(after["record_kind"], "trimmed");
     assert_ne!(after["updated_at"], before["updated_at"]);
     assert_eq!(after["updated_at"], v["updated_at"]);
+    let rows = r.generations_of_employee(a, yamada).await.unwrap();
+    assert_eq!(rows[0].record, original);
+    assert_eq!(rows[0].served_record(), record_of(&[7, 7, 7, 7]));
     // 他のテナントからは触れない
     let (status, _) = send_as(
         r,
@@ -2943,7 +2912,7 @@ async fn base_trim_rewrites_the_base_and_keeps_the_original() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
-    // 承認済みの一覧と候補に跡が出る (候補は退避した元の 6 本)
+    // 承認済みの一覧と候補に跡が出る (候補は世代の元の 6 本)
     let list = approved(r, a).await;
     assert_eq!(list[0]["base_trim"]["removed_indexes"], json!([4, 5]));
     assert_eq!(
@@ -2953,12 +2922,13 @@ async fn base_trim_rewrites_the_base_and_keeps_the_original() {
     let (_, c) = send_as(r, a, Some("admin"), "GET", &trim_uri, None).await;
     assert_eq!(c["templates"].as_array().unwrap().len(), 6);
     assert_eq!(c["base_trim"]["removed_indexes"], json!([4, 5]));
+    assert_eq!(c["generation"], 1);
 
-    // 抜き直す: 退避した元の 6 本から組み直す (4 本からの位置ではない)
+    // 抜き直す: 元の 6 本から組み直す (4 本からの位置ではない)
     let (status, v) = admin_post(trim_uri.clone(), Some(json!({ "removed_indexes": [0] }))).await;
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(served().await["record"], json!(record_of(&[7, 7, 7, 8, 8])));
-    // 6 本から 3 本は上限超え。残りが 4 本未満になる抜き方も止める
+    // 6 本から 3 本は上限超え
     let (status, v) = admin_post(
         trim_uri.clone(),
         Some(json!({ "removed_indexes": [0, 1, 2] })),
@@ -2982,45 +2952,42 @@ async fn base_trim_rewrites_the_base_and_keeps_the_original() {
         (StatusCode::NOT_FOUND, &json!("base_trim_not_found"))
     );
 
-    // 抜いた後に登録し直すと、跡と退避が消える (新しい記録が基になる)
+    // 新しい口: 世代 id に付ける・戻す。取り消した世代・知らない世代は 404、管理者以外は 403
+    let gen_trim = format!("/vein/generations/{gen1}/trim");
+    let body = Some(json!({ "removed_indexes": [4] }));
     assert_eq!(
-        admin_post(trim_uri.clone(), Some(json!({ "removed_indexes": [4] })))
-            .await
-            .0,
-        StatusCode::OK
+        send(r, a, "POST", &gen_trim, body.clone()).await.0,
+        StatusCode::FORBIDDEN
     );
-    let fresh = record_of(&[9, 9, 9, 9, 9, 9]);
-    let (status, put) = send(r, a, "PUT", &uri, Some(json!({ "record": fresh }))).await;
-    assert_eq!(status, StatusCode::OK, "{put}");
-    repo.close().await;
-    let su = db.superuser().await;
-    let row = su
-        .inner
-        .query_one(
-            "SELECT original_record IS NULL, base_trimmed_indexes IS NULL, base_trimmed_at IS NULL, \
-             base_trimmed_by_user_id IS NULL FROM alc_api.vein_templates WHERE employee_id = $1",
-            &[&yamada],
-        )
-        .await
-        .unwrap();
+    let (status, v) = admin_post(gen_trim.clone(), body.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["trim"]["removed_indexes"], json!([4]));
+    assert_eq!(served().await["record"], json!(record_of(&[7, 7, 7, 7, 8])));
+    let unknown = format!("/vein/generations/{}/trim", Uuid::new_v4());
     assert_eq!(
-        (
-            row.get::<_, bool>(0),
-            row.get::<_, bool>(1),
-            row.get::<_, bool>(2),
-            row.get::<_, bool>(3)
-        ),
-        (true, true, true, true)
+        admin_post(unknown, body.clone()).await.0,
+        StatusCode::NOT_FOUND
     );
-    su.close().await;
 
-    // 端末 ID のハイフン形 (alarm-<16 進>) は、コロン形で保存される
-    let repo = db.repo(APP_ROLE).await;
-    let r = &repo.inner;
+    // 登録し直す (承認待ちの世代 2): 配る世代 1 とその印は動かない。承認すると新しい世代の記録 (印なし) に切り替わる
+    let fresh = record_of(&[9, 9, 9, 9, 9, 9]);
+    let (status, put2) = send(r, a, "PUT", &uri, Some(json!({ "record": fresh }))).await;
+    assert_eq!(status, StatusCode::OK, "{put2}");
+    assert_eq!(served().await["record"], json!(record_of(&[7, 7, 7, 7, 8])));
     assert_eq!(
-        approve(r, a, yamada, &put["updated_at"]).await.0,
+        approve(r, a, yamada, &put2["updated_at"]).await.0,
         StatusCode::NO_CONTENT
     );
+    let now = served().await;
+    assert_eq!(now["record"], json!(fresh));
+    assert!(now.get("record_kind").is_none());
+    assert_eq!(now["generation"], 2);
+    // 古い世代 1 の印は残る (履歴)。効いている印の一覧にも世代つきで出る
+    let (_, v) = send_as(r, a, Some("admin"), "GET", "/vein/record-trims", None).await;
+    assert_eq!(v["trims"][0]["generation"], 1);
+    assert_eq!(v["trims"][0]["removed_indexes"], json!([4]));
+
+    // 古い口 (/vein/record-trims): 端末 ID のハイフン形 (alarm-<16 進>) はコロン形で受ける。印は配っている世代 2 に付く
     let body =
         json!({ "employee_id": yamada, "device_id": "alarm-0123abcd", "remove_indexes": [0] });
     let (status, v) = send_as(
@@ -3029,13 +2996,32 @@ async fn base_trim_rewrites_the_base_and_keeps_the_original() {
         Some("admin"),
         "POST",
         "/vein/record-trims",
-        Some(body),
+        Some(body.clone()),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{v}");
     assert_eq!(v["device_id"], "alarm:0123abcd");
-    let (_, v) = send_as(r, a, Some("admin"), "GET", "/vein/record-trims", None).await;
-    assert_eq!(v["trims"][0]["device_id"], "alarm:0123abcd");
+    assert_eq!(v["generation"], 2);
+    let trim_id = v["id"].as_str().unwrap().to_owned();
+    assert_eq!(served().await["record"], json!(record_of(&[9, 9, 9, 9, 9])));
+    let cand = "/vein/record-trims/candidates?device_id=alarm-0123abcd";
+    let uri_c = format!("{cand}&employee_id={yamada}");
+    let (status, c) = send_as(r, a, Some("admin"), "GET", &uri_c, None).await;
+    assert_eq!(status, StatusCode::OK, "{c}");
+    assert_eq!(c["generation"], 2);
+    assert_eq!(c["active_trim"]["removed_indexes"], json!([0]));
+    // 印を戻す (id)。もう一度は 404
+    let revert = format!("/vein/record-trims/{trim_id}/revert");
+    assert_eq!(
+        admin_post(revert.clone(), None).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let (status, v) = admin_post(revert, None).await;
+    assert_eq!(
+        (status, &v["error"]),
+        (StatusCode::NOT_FOUND, &json!("record_trim_not_found"))
+    );
+    assert_eq!(served().await["record"], json!(fresh));
     repo.close().await;
     db.shutdown();
 }
@@ -3497,9 +3483,8 @@ async fn mismatch_decision_counts_the_same_source_on_the_same_device_within_ten_
 
 /// 端末が記録を書き直した報告 (`vein_device_sync_reports`、alc-migrations 241。Refs ippoan/alc-app#745): 生きている社員にだけ入り、
 /// (端末, 乗務員) ごとに 1 行を上書きし、乗務員ごとに端末の昇順で読め、テナントを越えない。社員を消す (外部キー) と一緒に消える。
-/// 乗務員ごとの本を抜いた記録 (`record_trims_of_employee`) は、その乗務員の効いている行だけを古い順に返す。
 #[tokio::test(flavor = "multi_thread")]
-async fn sync_reports_and_record_trims_of_employee() {
+async fn sync_reports_are_kept_per_device_and_employee() {
     let db = Embedded::start().await;
     let mut prep = db.client(APP_ROLE).await;
     let t = tenant(&mut prep.inner, "Sync A").await;
@@ -3582,36 +3567,6 @@ async fn sync_reports_and_record_trims_of_employee() {
         .unwrap()
         .is_empty());
 
-    // 乗務員ごとの本を抜いた記録: 効いている行だけ、他の乗務員・別のテナントは出ない
-    let first = r
-        .create_record_trim(t, yamada, "kiosk-1", &[0], "AAEB", admin_id())
-        .await
-        .unwrap()
-        .unwrap();
-    let replaced = r
-        .create_record_trim(t, yamada, "kiosk-1", &[1], "AAEC", admin_id())
-        .await
-        .unwrap()
-        .unwrap();
-    let second = r
-        .create_record_trim(t, yamada, "kiosk-2", &[2], "AAED", admin_id())
-        .await
-        .unwrap()
-        .unwrap();
-    r.create_record_trim(t, suzuki, "kiosk-1", &[3], "AAEE", admin_id())
-        .await
-        .unwrap()
-        .unwrap();
-    assert_ne!(first.id, replaced.id);
-    assert_eq!(
-        r.record_trims_of_employee(t, yamada).await.unwrap(),
-        vec![replaced, second]
-    );
-    assert!(r
-        .record_trims_of_employee(other, yamada)
-        .await
-        .unwrap()
-        .is_empty());
     repo.close().await;
 
     // 社員を消すと報告も消える (外部キーの CASCADE)
@@ -3629,4 +3584,1913 @@ async fn sync_reports_and_record_trims_of_employee() {
         .unwrap()
         .is_empty());
     repo.close().await;
+}
+
+// ---- 世代 (vein_record_generations / vein_generation_trims / vein_generation_notes、alc-migrations 243) ----
+
+/// 登録の世代 (承認待ち)。
+fn registered(employee_id: Uuid, device: Option<&str>, record: &str) -> NewGeneration {
+    made(
+        employee_id,
+        device,
+        record,
+        ORIGIN_REGISTER,
+        GenApproval::Pending,
+    )
+}
+
+fn made(
+    employee_id: Uuid,
+    device: Option<&str>,
+    record: &str,
+    origin: &'static str,
+    approval: GenApproval,
+) -> NewGeneration {
+    NewGeneration {
+        employee_id,
+        device_id: device.map(str::to_owned),
+        record: record.to_owned(),
+        origin,
+        approval,
+    }
+}
+
+/// 世代を作る (作れなければ落とす)。`(id, 番号)` を返す。
+async fn mk(repo: &Arc<PgVeinTemplates>, tenant_id: Uuid, new: NewGeneration) -> (Uuid, i32) {
+    let made = repo
+        .create_generation(tenant_id, &new)
+        .await
+        .unwrap()
+        .expect("生きている乗務員の世代");
+    (made.id, made.generation)
+}
+
+/// 世代の id で読む (取り消しも)。
+async fn gen_row(repo: &Arc<PgVeinTemplates>, tenant_id: Uuid, id: Uuid) -> GenerationRow {
+    repo.generation_by_id(tenant_id, id)
+        .await
+        .unwrap()
+        .expect("世代")
+}
+
+/// 乗務員ごとの世代の番号 (`servable_generations` などの結果から)。
+fn numbers(rows: &[GenerationRow]) -> BTreeMap<Uuid, Vec<i32>> {
+    let mut out: BTreeMap<Uuid, Vec<i32>> = BTreeMap::new();
+    for g in rows {
+        out.entry(g.employee_id).or_default().push(g.generation);
+    }
+    out
+}
+
+/// 世代 `generation_id` の `(approved_by_user_id, approved_by_employee_id)`。
+async fn approved_by(
+    db: &mut PgClient,
+    tenant_id: Uuid,
+    generation_id: Uuid,
+) -> (Option<Uuid>, Option<Uuid>) {
+    db.tenant_tx(tenant_id, move |tx| {
+        Box::pin(async move {
+            let row = tx
+                .query_typed_one(
+                    "SELECT approved_by_user_id, approved_by_employee_id FROM vein_record_generations WHERE tenant_id = $1 AND id = $2",
+                    &[(&tenant_id, Type::UUID), (&generation_id, Type::UUID)],
+                )
+                .await?;
+            Ok((row.get(0), row.get(1)))
+        })
+    })
+    .await
+    .unwrap()
+}
+
+/// 配る世代の選び方 (`servable_generations`)・承認済みの全部・1 人分・id・`generations_since`。承認済みで番号が最大の世代と、
+/// それより新しい承認待ちだけを引き (古い承認待ち・取り消しは出ない)、削除済みの乗務員とほかのテナントは出ない。
+#[tokio::test(flavor = "multi_thread")]
+async fn generation_reads_serve_the_latest_approved_and_newer_pending() {
+    let db = Embedded::start().await;
+    let mut prep = db.client(APP_ROLE).await;
+    let a = tenant(&mut prep.inner, "Gen Read A").await;
+    let b = tenant(&mut prep.inner, "Gen Read B").await;
+    let yamada = employee(&mut prep.inner, a, "山田").await;
+    let suzuki = employee(&mut prep.inner, a, "鈴木").await;
+    let sato = employee(&mut prep.inner, a, "佐藤").await;
+    let gone = employee(&mut prep.inner, a, "退職").await;
+    let foreign = employee(&mut prep.inner, b, "別テナント").await;
+    prep.close().await;
+    let repo = db.repo(APP_ROLE).await;
+    let r = &repo.inner;
+    let (r1, r2, r3) = (template3(1), template3(2), template3(3));
+    let approved = GenApproval::Approved(APPROVAL_AUTO);
+    let strict = GenApproval::Approved(APPROVAL_STRICT_LINE);
+
+    // 山田: 1 承認済み / 2 承認済み (一番新しい) / 3 承認待ち / 4 承認待ち → 取り消す
+    let (y1, _) = mk(
+        r,
+        a,
+        made(yamada, Some("kiosk-1"), &r1, ORIGIN_REGISTER, approved),
+    )
+    .await;
+    let (y2, _) = mk(
+        r,
+        a,
+        made(yamada, Some("kiosk-2"), &r2, ORIGIN_ADD_FINGER, strict),
+    )
+    .await;
+    let (y3, _) = mk(r, a, registered(yamada, Some("kiosk-3"), &r3)).await;
+    let (y4, _) = mk(r, a, registered(yamada, Some("kiosk-4"), &r3)).await;
+    // 鈴木: 承認済みが無く、承認待ちが 2 つ
+    mk(r, a, registered(suzuki, Some("kiosk-1"), &r1)).await;
+    mk(r, a, registered(suzuki, Some("kiosk-2"), &r2)).await;
+    // 佐藤: 古い承認待ち (1) より新しい承認済み (2) があるので、古い承認待ちは配らない
+    mk(r, a, registered(sato, Some("kiosk-1"), &r1)).await;
+    let (s2, _) = mk(
+        r,
+        a,
+        made(sato, Some("kiosk-2"), &r2, ORIGIN_ADD_FINGER, strict),
+    )
+    .await;
+    mk(r, a, made(gone, None, &r1, ORIGIN_REGISTER, approved)).await;
+    mk(r, b, made(foreign, None, &r1, ORIGIN_REGISTER, approved)).await;
+    assert_eq!(
+        r.revoke_generation(a, y4, admin_id(), "manual", false)
+            .await
+            .unwrap(),
+        RevokeOutcome::Revoked
+    );
+    // 山田の 2 に印を付ける (配る記録は抜いた後の記録)
+    let trim = r
+        .set_generation_trim(a, y2, &[0], "AAEC", admin_id())
+        .await
+        .unwrap()
+        .unwrap();
+    repo.close().await;
+    let mut prep = db.client(APP_ROLE).await;
+    soft_delete_employee(&mut prep.inner, a, gone).await;
+    prep.close().await;
+    let repo = db.repo(APP_ROLE).await;
+    let r = &repo.inner;
+
+    // 配る世代: 山田は 2 (承認済みの最新) と 3 (それより新しい承認待ち。1・取り消しの 4 は出ない)、鈴木は承認待ち 2 つ、佐藤は 2 だけ
+    let served = r.servable_generations(a, None).await.unwrap();
+    let want = BTreeMap::from([(yamada, vec![2, 3]), (suzuki, vec![1, 2]), (sato, vec![2])]);
+    assert_eq!(numbers(&served), want);
+    let ids: Vec<Uuid> = served.iter().map(|g| g.id).collect();
+    assert!(ids.contains(&y2) && ids.contains(&y3) && ids.contains(&s2));
+    assert!(!ids.contains(&y1) && !ids.contains(&y4));
+    // 行の中身: 承認済みの世代 (印つき) と承認待ちの世代
+    let row2 = served.iter().find(|g| g.id == y2).unwrap();
+    assert_eq!(
+        (
+            row2.employee_id,
+            row2.generation,
+            row2.record.as_str(),
+            row2.entry_count,
+            row2.registered_device_id.as_deref(),
+            row2.status.as_str(),
+            row2.origin.as_str(),
+            row2.approval_kind.as_deref(),
+            row2.revoked_at,
+            row2.revoke_reason.as_deref(),
+        ),
+        (
+            yamada,
+            2,
+            r2.as_str(),
+            3,
+            Some("kiosk-2"),
+            "approved",
+            "add_finger",
+            Some("strict_line"),
+            None,
+            None
+        )
+    );
+    assert!(row2.is_approved() && row2.approved_at.is_some());
+    assert_eq!(row2.trim.as_ref(), Some(&trim));
+    assert_eq!(row2.served_record(), "AAEC");
+    let row3 = served.iter().find(|g| g.id == y3).unwrap();
+    assert_eq!(
+        (row3.status.as_str(), row3.trim.as_ref()),
+        ("pending", None)
+    );
+    assert_eq!(row3.served_record(), r3);
+    assert!(!row3.is_approved() && row3.approved_at.is_none() && row3.approval_kind.is_none());
+    // 乗務員で絞る (居ない人・別のテナントの乗務員は空)
+    for (who, want) in [
+        (suzuki, vec![1, 2]),
+        (sato, vec![2]),
+        (gone, vec![]),
+        (foreign, vec![]),
+    ] {
+        let got = r.servable_generations(a, Some(who)).await.unwrap();
+        let got: Vec<i32> = got.iter().map(|g| g.generation).collect();
+        assert_eq!(got, want);
+    }
+    assert!(r
+        .servable_generations(a, Some(Uuid::new_v4()))
+        .await
+        .unwrap()
+        .is_empty());
+    // ほかのテナントからは見えない
+    assert_eq!(
+        numbers(&r.servable_generations(b, None).await.unwrap()),
+        BTreeMap::from([(foreign, vec![1])])
+    );
+    assert!(r
+        .servable_generations(b, Some(yamada))
+        .await
+        .unwrap()
+        .is_empty());
+
+    // 承認済みの全部 (見比べる相手): 取り消し・承認待ち・削除済みの乗務員は入らず、古い承認済みは入る
+    let approved_rows = r.approved_generations(a).await.unwrap();
+    assert_eq!(
+        numbers(&approved_rows),
+        BTreeMap::from([(yamada, vec![1, 2]), (sato, vec![2])])
+    );
+    assert_eq!(
+        approved_rows.iter().find(|g| g.id == y2).unwrap().trim,
+        Some(trim.clone())
+    );
+    assert_eq!(
+        numbers(&r.approved_generations(b).await.unwrap()),
+        BTreeMap::from([(foreign, vec![1])])
+    );
+
+    // 乗務員 1 人の世代の全部 (取り消しも。新しい順)
+    let all = r.generations_of_employee(a, yamada).await.unwrap();
+    assert_eq!(
+        all.iter()
+            .map(|g| (g.generation, g.status.as_str()))
+            .collect::<Vec<_>>(),
+        vec![
+            (4, "revoked"),
+            (3, "pending"),
+            (2, "approved"),
+            (1, "approved")
+        ]
+    );
+    assert_eq!(
+        (all[0].revoke_reason.as_deref(), all[0].revoked_at.is_some()),
+        (Some("manual"), true)
+    );
+    assert!(r.generations_of_employee(a, gone).await.unwrap().is_empty());
+    assert!(r
+        .generations_of_employee(b, yamada)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // id で 1 つ (取り消しも読める。削除済みの乗務員・知らない id・ほかのテナントは None)
+    assert_eq!(gen_row(r, a, y4).await.status, "revoked");
+    assert_eq!(gen_row(r, a, y2).await.trim, Some(trim));
+    assert_eq!(r.generation_by_id(a, Uuid::new_v4()).await.unwrap(), None);
+    assert_eq!(r.generation_by_id(b, y1).await.unwrap(), None);
+    let gone_rows = {
+        repo.close().await;
+        let su = db.superuser().await;
+        let id: Uuid = su
+            .inner
+            .query_one(
+                "SELECT id FROM alc_api.vein_record_generations WHERE employee_id = $1",
+                &[&gone],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        su.close().await;
+        id
+    };
+    let repo = db.repo(APP_ROLE).await;
+    let r = &repo.inner;
+    assert_eq!(r.generation_by_id(a, gone_rows).await.unwrap(), None);
+
+    // `since` 以降に作った世代 (どの状態も。削除済みの乗務員は除く。作った時刻の古い順、件数の上限つき)
+    let epoch = chrono::DateTime::<chrono::Utc>::UNIX_EPOCH;
+    let since = r.generations_since(a, epoch, 100).await.unwrap();
+    assert_eq!(since.len(), 8);
+    assert!(since.windows(2).all(|w| w[0].created_at <= w[1].created_at));
+    assert_eq!(since[0].id, y1);
+    assert_eq!(since.iter().filter(|g| g.status == "revoked").count(), 1);
+    assert_eq!(r.generations_since(a, epoch, 3).await.unwrap(), since[..3]);
+    let from_third = r
+        .generations_since(a, since[2].created_at, 100)
+        .await
+        .unwrap();
+    assert_eq!(from_third.len(), 6);
+    let future = since[7].created_at + chrono::Duration::seconds(1);
+    assert!(r
+        .generations_since(a, future, 100)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(r.generations_since(b, epoch, 100).await.unwrap().len(), 1);
+    repo.close().await;
+    db.shutdown();
+}
+
+/// 世代を作る: 番号は人ごとに 1 から増え (取り消しがあっても最大の次)、登録なら同じ端末の承認待ちを取り消し (置き換わった)、
+/// 登録の履歴に 1 行足す。指を足す・育てる (登録でない) 世代は置き換えず履歴も足さない。承認済みで作ると承認の方法と時刻が入る。
+/// 居ない乗務員 (別テナント・削除済み・存在しない) には作らない。
+#[tokio::test(flavor = "multi_thread")]
+async fn create_generation_numbers_replaces_pending_and_writes_events() {
+    let db = Embedded::start().await;
+    let mut prep = db.client(APP_ROLE).await;
+    let a = tenant(&mut prep.inner, "Gen Create A").await;
+    let b = tenant(&mut prep.inner, "Gen Create B").await;
+    let yamada = employee(&mut prep.inner, a, "山田").await;
+    let suzuki = employee(&mut prep.inner, a, "鈴木").await;
+    let gone = employee(&mut prep.inner, a, "退職").await;
+    let foreign = employee(&mut prep.inner, b, "別テナント").await;
+    soft_delete_employee(&mut prep.inner, a, gone).await;
+    prep.close().await;
+    let repo = db.repo(APP_ROLE).await;
+    let r = &repo.inner;
+    let rec = template3(1);
+
+    // 1: 承認待ち。件数は記録の件数 (読めない記録は 0)
+    let first = r
+        .create_generation(a, &registered(yamada, Some("d1"), &rec))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.generation, 1);
+    let g1 = gen_row(r, a, first.id).await;
+    assert_eq!(
+        (
+            g1.status.as_str(),
+            g1.origin.as_str(),
+            g1.entry_count,
+            g1.registered_device_id.as_deref(),
+            g1.approval_kind.clone(),
+            g1.approved_at,
+        ),
+        ("pending", "register", 3, Some("d1"), None, None)
+    );
+    assert_eq!(
+        (g1.content_version, g1.created_at),
+        (first.content_version, first.content_version)
+    );
+    // 2: 同じ端末の承認待ちを取り消して置き換える (件数は読めないので 0)
+    let (id2, n2) = mk(r, a, registered(yamada, Some("d1"), "AAEC")).await;
+    assert_eq!(n2, 2);
+    let g1 = gen_row(r, a, first.id).await;
+    assert_eq!(
+        (
+            g1.status.as_str(),
+            g1.revoke_reason.as_deref(),
+            g1.revoked_at.is_some()
+        ),
+        ("revoked", Some("replaced"), true)
+    );
+    assert_eq!(gen_row(r, a, id2).await.entry_count, 0);
+    // 3: 別の端末の承認待ち、4: 端末の無い承認待ちは、ほかの承認待ちを取り消さない
+    let (id3, _) = mk(r, a, registered(yamada, Some("d2"), &rec)).await;
+    let (id4, n4) = mk(r, a, registered(yamada, None, &rec)).await;
+    assert_eq!(n4, 4);
+    for id in [id2, id3, id4] {
+        assert_eq!(gen_row(r, a, id).await.status, "pending");
+    }
+    // 5: 承認済みで作る (自動承認)。承認の方法と時刻が入り、同じ端末の承認待ち (2) を取り消す。承認済みの世代は取り消さない
+    let (id5, n5) = mk(
+        r,
+        a,
+        made(
+            yamada,
+            Some("d1"),
+            &rec,
+            ORIGIN_REGISTER,
+            GenApproval::Approved(APPROVAL_AUTO),
+        ),
+    )
+    .await;
+    assert_eq!(n5, 5);
+    let g5 = gen_row(r, a, id5).await;
+    assert_eq!(
+        (
+            g5.status.as_str(),
+            g5.approval_kind.as_deref(),
+            g5.approved_at.is_some()
+        ),
+        ("approved", Some("auto"), true)
+    );
+    assert_eq!(
+        gen_row(r, a, id2).await.revoke_reason.as_deref(),
+        Some("replaced")
+    );
+    // 6・7: 指を足す・育てる (登録でない世代) は、同じ端末の承認待ち (3) を取り消さない
+    let (id6, _) = mk(
+        r,
+        a,
+        made(
+            yamada,
+            Some("d2"),
+            &rec,
+            ORIGIN_ADD_FINGER,
+            GenApproval::Pending,
+        ),
+    )
+    .await;
+    let (id7, n7) = mk(
+        r,
+        a,
+        made(
+            yamada,
+            Some("d2"),
+            &rec,
+            ORIGIN_GROW,
+            GenApproval::Approved(APPROVAL_STRICT_LINE),
+        ),
+    )
+    .await;
+    assert_eq!(n7, 7);
+    assert_eq!(gen_row(r, a, id3).await.status, "pending");
+    assert_eq!(gen_row(r, a, id6).await.status, "pending");
+    let g7 = gen_row(r, a, id7).await;
+    assert_eq!(
+        (g7.origin.as_str(), g7.approval_kind.as_deref()),
+        ("grow", Some("strict_line"))
+    );
+    // 番号は取り消した世代があっても最大の次
+    assert_eq!(
+        r.revoke_generation(a, id7, admin_id(), "rollback", false)
+            .await
+            .unwrap(),
+        RevokeOutcome::Revoked
+    );
+    let (_, n8) = mk(r, a, registered(yamada, Some("d3"), &rec)).await;
+    assert_eq!(n8, 8);
+    // 別の乗務員は 1 から (端末 d1 の承認待ちは乗務員ごと)
+    let (_, n) = mk(r, a, registered(suzuki, Some("d1"), &rec)).await;
+    assert_eq!(n, 1);
+    // 居ない乗務員 (別テナントの乗務員・削除済み・存在しない) には作らない
+    for (t, who) in [(a, foreign), (a, gone), (a, Uuid::new_v4()), (b, yamada)] {
+        for new in [
+            registered(who, Some("d9"), &rec),
+            made(
+                who,
+                Some("d9"),
+                &rec,
+                ORIGIN_ADD_FINGER,
+                GenApproval::Approved(APPROVAL_STRICT_LINE),
+            ),
+        ] {
+            assert_eq!(r.create_generation(t, &new).await.unwrap(), None);
+        }
+    }
+    assert!(r
+        .generations_of_employee(b, foreign)
+        .await
+        .unwrap()
+        .is_empty());
+    repo.close().await;
+
+    // 登録の履歴は登録 (origin = register) のたびに 1 行。指を足す・育てる・作れなかった世代は足さない
+    let mut prep = db.client(APP_ROLE).await;
+    assert_eq!(
+        enroll_events(&mut prep.inner, a).await,
+        vec![
+            (yamada, Some("d1".to_owned()), false),
+            (yamada, Some("d1".to_owned()), false),
+            (yamada, Some("d2".to_owned()), false),
+            (yamada, None, false),
+            (yamada, Some("d1".to_owned()), false),
+            (yamada, Some("d3".to_owned()), false),
+            (suzuki, Some("d1".to_owned()), false),
+        ]
+    );
+    assert_eq!(enroll_events(&mut prep.inner, b).await, vec![]);
+    prep.close().await;
+    db.shutdown();
+}
+
+/// 世代の承認: id で承認待ち・取り消しを承認し直し (取り消しの跡は消える)、人と版では承認待ちだけを承認する (端末も合わせる)。
+/// 運行管理者の承認は、承認者の検査 (生きている社員・manager か admin・自分の承認済みの世代) を同じ transaction で行う。
+/// 存在しない・承認済み・別テナントは Conflict。承認待ちの一覧は古い順で、削除済みの乗務員は載せない。
+#[tokio::test(flavor = "multi_thread")]
+async fn approve_generation_by_id_or_version_and_checks_the_approver() {
+    let db = Embedded::start().await;
+    let mut prep = db.client(APP_ROLE).await;
+    let a = tenant(&mut prep.inner, "Gen Approve A").await;
+    let b = tenant(&mut prep.inner, "Gen Approve B").await;
+    let target = employee(&mut prep.inner, a, "山田").await;
+    let manager = employee(&mut prep.inner, a, "運行管理者").await;
+    let admin = employee(&mut prep.inner, a, "管理者").await;
+    let driver = employee(&mut prep.inner, a, "運行者").await;
+    let waiting = employee(&mut prep.inner, a, "待ち").await;
+    let gone = employee(&mut prep.inner, a, "削除済み").await;
+    let foreign = employee(&mut prep.inner, b, "別テナント").await;
+    set_roles(&mut prep.inner, a, manager, &["manager"]).await;
+    set_roles(&mut prep.inner, a, admin, &["driver", "admin"]).await;
+    set_roles(&mut prep.inner, a, waiting, &["manager"]).await;
+    set_roles(&mut prep.inner, a, gone, &["manager"]).await;
+    set_roles(&mut prep.inner, b, foreign, &["manager"]).await;
+    prep.close().await;
+    let repo = db.repo(APP_ROLE).await;
+    let r = &repo.inner;
+    let rec = template3(1);
+    let strict = GenApproval::Approved(APPROVAL_STRICT_LINE);
+    // 承認者になれる側は承認済みの世代を持つ。待ちは承認待ちだけ
+    for (t, who) in [
+        (a, manager),
+        (a, admin),
+        (a, driver),
+        (a, gone),
+        (b, foreign),
+    ] {
+        mk(r, t, made(who, None, &rec, ORIGIN_ADD_FINGER, strict)).await;
+    }
+    mk(r, a, registered(waiting, None, &rec)).await;
+    repo.close().await;
+    let mut prep = db.client(APP_ROLE).await;
+    soft_delete_employee(&mut prep.inner, a, gone).await;
+    prep.close().await;
+    let repo = db.repo(APP_ROLE).await;
+    let r = &repo.inner;
+    let user = Approver::User(admin_id());
+
+    // id で承認する: 承認待ち → 承認済み (admin)。もう承認済み・知らない id・別テナントは Conflict
+    let (t1, _) = mk(r, a, registered(target, Some("d1"), &rec)).await;
+    let by_id = GenSelector::Id(t1);
+    assert_eq!(
+        r.approve_generation(b, &by_id, user).await.unwrap(),
+        ApproveByEmployee::Conflict
+    );
+    assert_eq!(
+        r.approve_generation(a, &by_id, user).await.unwrap(),
+        ApproveByEmployee::Approved
+    );
+    let g = gen_row(r, a, t1).await;
+    assert_eq!(
+        (
+            g.status.as_str(),
+            g.approval_kind.as_deref(),
+            g.approved_at.is_some()
+        ),
+        ("approved", Some("admin"), true)
+    );
+    assert_eq!(
+        r.approve_generation(a, &by_id, user).await.unwrap(),
+        ApproveByEmployee::Conflict
+    );
+    assert_eq!(
+        r.approve_generation(a, &GenSelector::Id(Uuid::new_v4()), user)
+            .await
+            .unwrap(),
+        ApproveByEmployee::Conflict
+    );
+    // 取り消した世代も id なら承認し直せる。取り消しの跡 (時刻・理由) は消える
+    assert_eq!(
+        r.revoke_generation(a, t1, admin_id(), "rollback", true)
+            .await
+            .unwrap(),
+        RevokeOutcome::Revoked
+    );
+    assert_eq!(
+        gen_row(r, a, t1).await.revoke_reason.as_deref(),
+        Some("rollback")
+    );
+    assert_eq!(
+        r.approve_generation(a, &by_id, user).await.unwrap(),
+        ApproveByEmployee::Approved
+    );
+    let g = gen_row(r, a, t1).await;
+    assert_eq!(
+        (g.status.as_str(), g.revoked_at, g.revoke_reason),
+        ("approved", None, None)
+    );
+
+    // 人と版で承認する (承認待ちだけ)。版が違う・端末が違うと Conflict、端末が無ければ端末は見ない
+    let (t2, _) = mk(r, a, registered(target, Some("d2"), &rec)).await;
+    let (t3, _) = mk(r, a, registered(target, Some("d3"), &rec)).await;
+    let version = |id: Uuid, device: Option<&str>, at: chrono::DateTime<chrono::Utc>| {
+        let _ = id;
+        GenSelector::Version {
+            employee_id: target,
+            version: at,
+            device_id: device.map(str::to_owned),
+        }
+    };
+    let (v2, v3) = (
+        gen_row(r, a, t2).await.content_version,
+        gen_row(r, a, t3).await.content_version,
+    );
+    let manager_approver = Approver::Employee(manager);
+    for bad in [
+        version(t2, Some("d2"), v3),
+        version(t2, Some("d3"), v2),
+        version(t2, Some("d2"), chrono::DateTime::<chrono::Utc>::UNIX_EPOCH),
+    ] {
+        assert_eq!(
+            r.approve_generation(a, &bad, manager_approver)
+                .await
+                .unwrap(),
+            ApproveByEmployee::Conflict
+        );
+    }
+    assert_eq!(gen_row(r, a, t2).await.status, "pending");
+    assert_eq!(
+        r.approve_generation(a, &version(t2, Some("d2"), v2), manager_approver)
+            .await
+            .unwrap(),
+        ApproveByEmployee::Approved
+    );
+    let g2 = gen_row(r, a, t2).await;
+    assert_eq!(g2.approval_kind.as_deref(), Some("manager"));
+    // 承認済みは人と版では承認し直せない。管理者の役割 (admin) でも承認者になれる
+    assert_eq!(
+        r.approve_generation(a, &version(t2, None, v2), manager_approver)
+            .await
+            .unwrap(),
+        ApproveByEmployee::Conflict
+    );
+    assert_eq!(
+        r.approve_generation(a, &version(t3, None, v3), Approver::Employee(admin))
+            .await
+            .unwrap(),
+        ApproveByEmployee::Approved
+    );
+
+    // 承認者の検査: 運行者・居ない人・削除済み・別テナントの管理者は NotManager。待ち (承認済みの世代が無い) は NotEnrolled。
+    // どれも何も書かない
+    let (t4, _) = mk(r, a, registered(target, Some("d4"), &rec)).await;
+    for who in [driver, Uuid::new_v4(), gone, foreign] {
+        assert_eq!(
+            r.approve_generation(a, &GenSelector::Id(t4), Approver::Employee(who))
+                .await
+                .unwrap(),
+            ApproveByEmployee::ApproverNotManager
+        );
+    }
+    assert_eq!(
+        r.approve_generation(a, &GenSelector::Id(t4), Approver::Employee(waiting))
+            .await
+            .unwrap(),
+        ApproveByEmployee::ApproverNotEnrolled
+    );
+    assert_eq!(gen_row(r, a, t4).await.status, "pending");
+
+    // 取り消した世代は人と版では承認しない
+    let v4 = gen_row(r, a, t4).await.content_version;
+    assert_eq!(
+        r.revoke_generation(a, t4, admin_id(), "manual", false)
+            .await
+            .unwrap(),
+        RevokeOutcome::Revoked
+    );
+    assert_eq!(
+        r.approve_generation(a, &version(t4, None, v4), user)
+            .await
+            .unwrap(),
+        ApproveByEmployee::Conflict
+    );
+
+    // 承認待ちの一覧: 古い順・登録した端末つき。削除済みの乗務員は載せない。別テナントは出ない
+    let (t5, _) = mk(r, a, registered(target, None, &rec)).await;
+    let listed = r.list_pending_modules(a).await.unwrap();
+    assert_eq!(
+        listed
+            .iter()
+            .map(|p| (
+                p.employee_id,
+                p.generation,
+                p.registered_device_id.clone(),
+                p.device_id.clone()
+            ))
+            .collect::<Vec<_>>(),
+        vec![(waiting, 1, None, None), (target, 5, None, None),]
+    );
+    assert_eq!(listed[0].name, "待ち");
+    assert_eq!(listed[1].generation_id, t5);
+    assert!(listed[0].updated_at <= listed[1].updated_at);
+    assert!(r.list_pending_modules(b).await.unwrap().is_empty());
+    repo.close().await;
+    let mut prep = db.client(APP_ROLE).await;
+    soft_delete_employee(&mut prep.inner, a, waiting).await;
+    assert_eq!(
+        approved_by(&mut prep.inner, a, t1).await,
+        (Some(admin_id()), None)
+    );
+    assert_eq!(
+        approved_by(&mut prep.inner, a, t2).await,
+        (None, Some(manager))
+    );
+    assert_eq!(
+        approved_by(&mut prep.inner, a, t3).await,
+        (None, Some(admin))
+    );
+    assert_eq!(approved_by(&mut prep.inner, a, t4).await, (None, None));
+    prep.close().await;
+    let repo = db.repo(APP_ROLE).await;
+    let listed = repo.inner.list_pending_modules(a).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].employee_id, target);
+    repo.close().await;
+    db.shutdown();
+}
+
+/// 世代の取り消し: 承認待ち・承認済みを取り消せる (理由 manual / rollback)。承認済みの最後の 1 つは `allow_empty` でなければ
+/// WouldEmpty。もう取り消してある・知らない・別テナントは NotFound。最新の承認済みを取り消すと 1 つ前が配られる。
+#[tokio::test(flavor = "multi_thread")]
+async fn revoke_generation_keeps_the_last_approved_unless_allowed() {
+    let db = Embedded::start().await;
+    let mut prep = db.client(APP_ROLE).await;
+    let a = tenant(&mut prep.inner, "Gen Revoke A").await;
+    let b = tenant(&mut prep.inner, "Gen Revoke B").await;
+    let yamada = employee(&mut prep.inner, a, "山田").await;
+    let suzuki = employee(&mut prep.inner, a, "鈴木").await;
+    prep.close().await;
+    let repo = db.repo(APP_ROLE).await;
+    let r = &repo.inner;
+    let rec = template3(1);
+    let strict = GenApproval::Approved(APPROVAL_STRICT_LINE);
+    let (g1, _) = mk(r, a, made(yamada, None, &rec, ORIGIN_ADD_FINGER, strict)).await;
+    let (g2, _) = mk(r, a, made(yamada, None, &rec, ORIGIN_ADD_FINGER, strict)).await;
+    let (g3, _) = mk(r, a, registered(yamada, Some("d1"), &rec)).await;
+    let serving = |t: Uuid| async move {
+        let rows = r.servable_generations(t, Some(yamada)).await.unwrap();
+        rows.iter()
+            .filter(|g| g.is_approved())
+            .map(|g| g.generation)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(serving(a).await, vec![2]);
+
+    // 承認待ちを取り消す (manual)。もう一度・知らない世代・別テナントは NotFound
+    assert_eq!(
+        r.revoke_generation(b, g3, admin_id(), "manual", false)
+            .await
+            .unwrap(),
+        RevokeOutcome::NotFound
+    );
+    assert_eq!(
+        r.revoke_generation(a, g3, admin_id(), "manual", false)
+            .await
+            .unwrap(),
+        RevokeOutcome::Revoked
+    );
+    let row = gen_row(r, a, g3).await;
+    assert_eq!(
+        (
+            row.status.as_str(),
+            row.revoke_reason.as_deref(),
+            row.revoked_at.is_some()
+        ),
+        ("revoked", Some("manual"), true)
+    );
+    for id in [g3, Uuid::new_v4()] {
+        assert_eq!(
+            r.revoke_generation(a, id, admin_id(), "manual", true)
+                .await
+                .unwrap(),
+            RevokeOutcome::NotFound
+        );
+    }
+    // 最新の承認済み (2) を取り消す (rollback) と、1 つ前 (1) が配られる
+    assert_eq!(
+        r.revoke_generation(a, g2, admin_id(), "rollback", false)
+            .await
+            .unwrap(),
+        RevokeOutcome::Revoked
+    );
+    assert_eq!(
+        gen_row(r, a, g2).await.revoke_reason.as_deref(),
+        Some("rollback")
+    );
+    assert_eq!(serving(a).await, vec![1]);
+    // 承認済みの最後の 1 つ (1) は、allow_empty でなければ取り消さない
+    assert_eq!(
+        r.revoke_generation(a, g1, admin_id(), "manual", false)
+            .await
+            .unwrap(),
+        RevokeOutcome::WouldEmpty
+    );
+    assert_eq!(gen_row(r, a, g1).await.status, "approved");
+    assert_eq!(
+        r.revoke_generation(a, g1, admin_id(), "manual", true)
+            .await
+            .unwrap(),
+        RevokeOutcome::Revoked
+    );
+    assert!(serving(a).await.is_empty());
+    // 承認待ちだけの乗務員の承認待ちは、承認済みが無くても取り消せる
+    let (p1, _) = mk(r, a, registered(suzuki, Some("d1"), &rec)).await;
+    assert_eq!(
+        r.revoke_generation(a, p1, admin_id(), "manual", false)
+            .await
+            .unwrap(),
+        RevokeOutcome::Revoked
+    );
+    repo.close().await;
+    db.shutdown();
+}
+
+/// 世代の印: 付けると世代の版 (`content_version`) が進み、元の記録は変わらず配る記録が抜いた後の記録になる。効いている印が
+/// あれば戻してから付け直す (効いているのは 1 つ)。取り消した世代・削除済みの乗務員・知らない世代・別テナントには付けない。
+/// 戻すと版が進み、2 回目は false。一覧は新しい順で、取り消した世代と削除済みの乗務員は出ない。
+#[tokio::test(flavor = "multi_thread")]
+async fn generation_trims_set_revert_and_list() {
+    let db = Embedded::start().await;
+    let mut prep = db.client(APP_ROLE).await;
+    let a = tenant(&mut prep.inner, "Gen Trim A").await;
+    let b = tenant(&mut prep.inner, "Gen Trim B").await;
+    let yamada = employee(&mut prep.inner, a, "山田").await;
+    let suzuki = employee(&mut prep.inner, a, "鈴木").await;
+    let gone = employee(&mut prep.inner, a, "退職").await;
+    prep.close().await;
+    let repo = db.repo(APP_ROLE).await;
+    let r = &repo.inner;
+    let rec = template3(1);
+    let strict = GenApproval::Approved(APPROVAL_STRICT_LINE);
+    let (y1, _) = mk(r, a, made(yamada, None, &rec, ORIGIN_ADD_FINGER, strict)).await;
+    let (y2, _) = mk(r, a, registered(yamada, Some("d1"), &rec)).await;
+    let (y3, _) = mk(r, a, made(yamada, None, &rec, ORIGIN_ADD_FINGER, strict)).await;
+    let (s1, _) = mk(r, a, made(suzuki, None, &rec, ORIGIN_ADD_FINGER, strict)).await;
+    let (g1, _) = mk(r, a, made(gone, None, &rec, ORIGIN_ADD_FINGER, strict)).await;
+    let before = gen_row(r, a, y1).await;
+
+    // 付ける: 元の記録は変わらず、版が進む。承認待ちの世代にも付けられる
+    let first = r
+        .set_generation_trim(a, y1, &[1, 2], "AAEC", admin_id())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (
+            first.removed_indexes.clone(),
+            first.trimmed_record.as_str(),
+            first.created_by_user_id
+        ),
+        (vec![1, 2], "AAEC", Some(admin_id()))
+    );
+    let after = gen_row(r, a, y1).await;
+    assert_eq!(
+        (after.record.as_str(), after.served_record()),
+        (rec.as_str(), "AAEC")
+    );
+    assert!(after.content_version > before.content_version);
+    assert_eq!(after.trim, Some(first.clone()));
+    assert_eq!(after.created_at, before.created_at);
+    // 付け直す: 前の印は戻り (効いているのは 1 つ)、版がまた進む
+    let second = r
+        .set_generation_trim(a, y1, &[0], "AAED", admin_id())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_ne!(second.id, first.id);
+    let again = gen_row(r, a, y1).await;
+    assert_eq!(again.trim, Some(second.clone()));
+    assert!(again.content_version > after.content_version);
+    assert!(!r
+        .revert_generation_trim(a, first.id, admin_id())
+        .await
+        .unwrap());
+    let pending_trim = r
+        .set_generation_trim(a, y2, &[3], "AAEE", admin_id())
+        .await
+        .unwrap()
+        .unwrap();
+    let suzuki_trim = r
+        .set_generation_trim(a, s1, &[4], "AAEF", admin_id())
+        .await
+        .unwrap()
+        .unwrap();
+    let gone_trim = r
+        .set_generation_trim(a, g1, &[5], "AAEG", admin_id())
+        .await
+        .unwrap()
+        .unwrap();
+
+    // 付けられない: 取り消した世代・知らない世代・別テナント
+    assert_eq!(
+        r.revoke_generation(a, y3, admin_id(), "manual", false)
+            .await
+            .unwrap(),
+        RevokeOutcome::Revoked
+    );
+    for (t, id) in [(a, y3), (a, Uuid::new_v4()), (b, y1)] {
+        assert_eq!(
+            r.set_generation_trim(t, id, &[0], "AAEC", admin_id())
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    // 一覧: 効いている印だけ、新しい順。別テナントは空。取り消した世代の印は出ない
+    let listed = r.list_generation_trims(a).await.unwrap();
+    assert_eq!(
+        listed.iter().map(|t| t.id).collect::<Vec<_>>(),
+        vec![gone_trim.id, suzuki_trim.id, pending_trim.id, second.id]
+    );
+    let item = listed.iter().find(|t| t.id == second.id).unwrap();
+    assert_eq!(
+        (
+            item.employee_id,
+            item.name.as_str(),
+            item.generation_id,
+            item.generation,
+            item.device_id.clone(),
+            item.removed_indexes.clone(),
+            item.created_at,
+            item.created_by_user_id,
+        ),
+        (
+            yamada,
+            "山田",
+            y1,
+            1,
+            None,
+            vec![0],
+            second.created_at,
+            Some(admin_id())
+        )
+    );
+    let pending_item = listed.iter().find(|t| t.id == pending_trim.id).unwrap();
+    assert_eq!(pending_item.device_id.as_deref(), Some("d1"));
+    assert!(r.list_generation_trims(b).await.unwrap().is_empty());
+    assert_eq!(
+        r.set_generation_trim(a, y3, &[0], "AAEC", admin_id())
+            .await
+            .unwrap(),
+        None
+    );
+
+    // 戻す: 版が進み、配る記録は元の記録に戻る。2 回目・知らない印・別テナントは false
+    let v = gen_row(r, a, y1).await.content_version;
+    assert!(!r
+        .revert_generation_trim(b, second.id, admin_id())
+        .await
+        .unwrap());
+    assert!(r
+        .revert_generation_trim(a, second.id, admin_id())
+        .await
+        .unwrap());
+    let reverted = gen_row(r, a, y1).await;
+    assert!(reverted.content_version > v);
+    assert_eq!(reverted.served_record(), rec);
+    assert_eq!(reverted.trim, None);
+    assert!(!r
+        .revert_generation_trim(a, second.id, admin_id())
+        .await
+        .unwrap());
+    assert!(!r
+        .revert_generation_trim(a, Uuid::new_v4(), admin_id())
+        .await
+        .unwrap());
+    // 戻したあとにまた付けられる (戻した跡は履歴)
+    assert!(r
+        .set_generation_trim(a, y1, &[2], "AAEH", admin_id())
+        .await
+        .unwrap()
+        .is_some());
+
+    // 削除済みの乗務員の世代には付けられず、一覧にも出ない
+    repo.close().await;
+    let mut prep = db.client(APP_ROLE).await;
+    soft_delete_employee(&mut prep.inner, a, gone).await;
+    prep.close().await;
+    let repo = db.repo(APP_ROLE).await;
+    let r = &repo.inner;
+    assert_eq!(
+        r.set_generation_trim(a, g1, &[0], "AAEC", admin_id())
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(r
+        .list_generation_trims(a)
+        .await
+        .unwrap()
+        .iter()
+        .all(|t| t.employee_id != gone));
+    repo.close().await;
+    db.shutdown();
+}
+
+/// 備考の検索 (取り下げを除く) の結果の id (新しい順)。
+async fn note_ids(
+    repo: &Arc<PgVeinTemplates>,
+    tenant_id: Uuid,
+    query: Option<&str>,
+    tag: Option<&str>,
+    employee_id: Option<Uuid>,
+    limit: i64,
+) -> Vec<Uuid> {
+    let spec = NoteSearch {
+        query: query.map(str::to_owned),
+        tag: tag.map(str::to_owned),
+        employee_id,
+        limit,
+    };
+    let rows = repo
+        .search_generation_notes(tenant_id, &spec)
+        .await
+        .unwrap();
+    rows.iter().map(|n| n.id).collect()
+}
+
+/// 備考: 世代ごとに足せて (タグつき)、検索は本文の部分一致 (`%` `_` `\` は文字どおり)・タグ・乗務員・件数で絞り、取り下げは
+/// 検索から外れて一覧には残る。DB のトリガーが本文の書き換えと DELETE を拒む (`alc_api_app` は DELETE の権限も無い)。
+#[tokio::test(flavor = "multi_thread")]
+async fn generation_notes_are_append_only_and_searchable() {
+    let db = Embedded::start().await;
+    let mut prep = db.client(APP_ROLE).await;
+    let a = tenant(&mut prep.inner, "Gen Note A").await;
+    let b = tenant(&mut prep.inner, "Gen Note B").await;
+    let yamada = employee(&mut prep.inner, a, "山田").await;
+    let suzuki = employee(&mut prep.inner, a, "鈴木").await;
+    let gone = employee(&mut prep.inner, a, "退職").await;
+    prep.close().await;
+    let repo = db.repo(APP_ROLE).await;
+    let r = &repo.inner;
+    let rec = template3(1);
+    let strict = GenApproval::Approved(APPROVAL_STRICT_LINE);
+    let (y1, _) = mk(r, a, made(yamada, None, &rec, ORIGIN_ADD_FINGER, strict)).await;
+    let (y2, _) = mk(r, a, registered(yamada, Some("d1"), &rec)).await;
+    let (s1, _) = mk(r, a, made(suzuki, None, &rec, ORIGIN_ADD_FINGER, strict)).await;
+    let (g1, _) = mk(r, a, made(gone, None, &rec, ORIGIN_ADD_FINGER, strict)).await;
+    let tags = |t: &[&str]| t.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    let author = Uuid::from_u128(0xA1);
+    let add = |g: Uuid, body: &'static str, t: Vec<String>| async move {
+        r.add_generation_note(a, g, body, &t, author).await.unwrap()
+    };
+
+    // 足す: 世代の番号と乗務員が付き、取り下げは空
+    let n1 = add(
+        y1,
+        "中指は写らないので薬指で登録",
+        tags(&["finger", "note"]),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        (
+            n1.generation_id,
+            n1.employee_id,
+            n1.generation,
+            n1.body.as_str(),
+            n1.tags.clone(),
+            n1.author_user_id
+        ),
+        (
+            y1,
+            yamada,
+            1,
+            "中指は写らないので薬指で登録",
+            tags(&["finger", "note"]),
+            author
+        )
+    );
+    assert_eq!((n1.retracted_at, n1.retracted_by_user_id), (None, None));
+    let n2 = add(y1, "光が通りにくい 100% の日", tags(&["light"]))
+        .await
+        .unwrap();
+    let n3 = add(y2, "a_b", vec![]).await.unwrap();
+    let n4 = add(y2, "axb", vec![]).await.unwrap();
+    let n5 = add(y2, "back\\slash", tags(&["finger"])).await.unwrap();
+    let n6 = add(s1, "Upper CASE", tags(&["finger"])).await.unwrap();
+    add(g1, "退職者の備考", vec![]).await.unwrap();
+    // 世代が無い (知らない id・別テナント) と足せない。削除済みの乗務員の世代も
+    assert!(add(Uuid::new_v4(), "x", vec![]).await.is_none());
+    assert!(r
+        .add_generation_note(b, y1, "x", &[], author)
+        .await
+        .unwrap()
+        .is_none());
+
+    // 乗務員を削除する (その人の備考は検索に出ない)
+    repo.close().await;
+    let mut prep = db.client(APP_ROLE).await;
+    soft_delete_employee(&mut prep.inner, a, gone).await;
+    prep.close().await;
+    let repo = db.repo(APP_ROLE).await;
+    let r = &repo.inner;
+
+    // 世代の備考: 取り下げも含め、古い順
+    let listed = r.generation_notes(a, y1).await.unwrap();
+    assert_eq!(listed, vec![n1.clone(), n2.clone()]);
+    assert!(r.generation_notes(b, y1).await.unwrap().is_empty());
+    assert!(r
+        .generation_notes(a, Uuid::new_v4())
+        .await
+        .unwrap()
+        .is_empty());
+
+    // 検索: 本文の部分一致 (大文字小文字を区別しない)。`%` `_` `\` は文字どおりに探す
+    let search = |query: Option<&'static str>,
+                  tag: Option<&'static str>,
+                  who: Option<Uuid>,
+                  limit: i64| { note_ids(r, a, query, tag, who, limit) };
+    assert_eq!(search(Some("写らない"), None, None, 10).await, vec![n1.id]);
+    assert_eq!(
+        search(Some("upper case"), None, None, 10).await,
+        vec![n6.id]
+    );
+    assert_eq!(search(Some("%"), None, None, 10).await, vec![n2.id]);
+    assert_eq!(search(Some("_"), None, None, 10).await, vec![n3.id]);
+    assert_eq!(search(Some("a_b"), None, None, 10).await, vec![n3.id]);
+    assert_eq!(search(Some("\\"), None, None, 10).await, vec![n5.id]);
+    // 語が無ければ全部 (新しい順。削除済みの乗務員の備考は出ない)
+    assert_eq!(
+        search(None, None, None, 10).await,
+        vec![n6.id, n5.id, n4.id, n3.id, n2.id, n1.id]
+    );
+    // タグ・乗務員・件数
+    assert_eq!(
+        search(None, Some("finger"), None, 10).await,
+        vec![n6.id, n5.id, n1.id]
+    );
+    assert_eq!(
+        search(None, Some("finger"), Some(yamada), 10).await,
+        vec![n5.id, n1.id]
+    );
+    assert_eq!(
+        search(Some("写"), Some("finger"), Some(yamada), 10).await,
+        vec![n1.id]
+    );
+    assert_eq!(search(None, None, Some(suzuki), 10).await, vec![n6.id]);
+    assert_eq!(search(None, None, None, 2).await, vec![n6.id, n5.id]);
+    assert!(search(None, Some("none"), None, 10).await.is_empty());
+    assert!(r
+        .search_generation_notes(
+            b,
+            &NoteSearch {
+                limit: 10,
+                ..NoteSearch::default()
+            }
+        )
+        .await
+        .unwrap()
+        .is_empty());
+
+    // 件数 (取り下げを除く)・取り下げ (もう一度・知らない・別テナントは false)
+    let count_of = |rows: &[alc_vein::repo::NoteCount], g: Uuid| {
+        rows.iter().find(|c| c.generation_id == g).map(|c| c.count)
+    };
+    let counts = r.generation_note_counts(a, yamada).await.unwrap();
+    assert_eq!(
+        (count_of(&counts, y1), count_of(&counts, y2)),
+        (Some(2), Some(3))
+    );
+    assert!(!r
+        .retract_generation_note(b, n2.id, admin_id())
+        .await
+        .unwrap());
+    assert!(r
+        .retract_generation_note(a, n2.id, admin_id())
+        .await
+        .unwrap());
+    assert!(!r
+        .retract_generation_note(a, n2.id, admin_id())
+        .await
+        .unwrap());
+    assert!(!r
+        .retract_generation_note(a, Uuid::new_v4(), admin_id())
+        .await
+        .unwrap());
+    let counts = r.generation_note_counts(a, yamada).await.unwrap();
+    assert_eq!(count_of(&counts, y1), Some(1));
+    assert!(r
+        .generation_note_counts(a, Uuid::new_v4())
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(r
+        .generation_note_counts(b, yamada)
+        .await
+        .unwrap()
+        .is_empty());
+    // 取り下げた備考は検索から外れ、一覧には取り下げた人と時刻つきで残る
+    assert!(search(Some("%"), None, None, 10).await.is_empty());
+    let listed = r.generation_notes(a, y1).await.unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[1].id, n2.id);
+    assert_eq!(
+        (
+            listed[1].retracted_by_user_id,
+            listed[1].retracted_at.is_some(),
+            listed[1].body.as_str()
+        ),
+        (Some(admin_id()), true, "光が通りにくい 100% の日")
+    );
+    repo.close().await;
+
+    // 追記だけ: 本文・タグの書き換え、取り下げの取り消し、再度の取り下げは DB のトリガーが拒む (表の所有者の側 (superuser) でも、
+    // アプリのロールでも)。アプリのロールは DELETE の権限も無い。
+    // (直の DELETE をトリガーで拒む分は確かめない: 関数に SET search_path が付いていると pg_trigger_depth() が 1 多く出て、
+    //  直の DELETE も「CASCADE の中」と見なされる。報告に書く)
+    let su = db.superuser().await;
+    let c = &su.inner;
+    let blocked = |e: tokio_postgres::Error| {
+        e.as_db_error()
+            .map(|d| (d.code().code().to_owned(), d.message().to_owned()))
+            .unwrap()
+    };
+    for sql in [
+        "UPDATE alc_api.vein_generation_notes SET body = 'x'",
+        "UPDATE alc_api.vein_generation_notes SET tags = '{x}'",
+        "UPDATE alc_api.vein_generation_notes SET retracted_at = NULL WHERE retracted_at IS NOT NULL",
+        "UPDATE alc_api.vein_generation_notes SET retracted_at = now() WHERE retracted_at IS NOT NULL",
+    ] {
+        let (code, message) = blocked(c.execute(sql, &[]).await.unwrap_err());
+        assert_eq!(code, "P0001", "{sql}");
+        assert!(message.contains("can only be retracted once"), "{message}");
+    }
+    su.close().await;
+    let mut app = db.client(APP_ROLE).await;
+    for sql in [
+        "UPDATE vein_generation_notes SET body = 'x' WHERE tenant_id = $1",
+        "UPDATE vein_generation_notes SET retracted_at = NULL WHERE tenant_id = $1",
+    ] {
+        let err = app
+            .inner
+            .tenant_tx(a, move |tx| {
+                Box::pin(async move { tx.execute_typed(sql, &[(&a, Type::UUID)]).await })
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(blocked(err).0, "P0001", "{sql}");
+    }
+    // DELETE の権限が無い (42501)
+    let err = app
+        .inner
+        .tenant_tx(a, move |tx| {
+            Box::pin(async move {
+                tx.execute_typed(
+                    "DELETE FROM vein_generation_notes WHERE tenant_id = $1",
+                    &[(&a, Type::UUID)],
+                )
+                .await
+            })
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(blocked(err).0, "42501");
+    app.close().await;
+
+    // 世代を消す (乗務員の登録の削除) と、世代の備考・印も一緒に消える (CASCADE は所有者の権限で動くので通る)
+    let repo = db.repo(APP_ROLE).await;
+    let r = &repo.inner;
+    assert!(r
+        .set_generation_trim(a, y1, &[0], "AAEC", admin_id())
+        .await
+        .unwrap()
+        .is_some());
+    assert!(r.delete(a, yamada).await.unwrap());
+    assert!(r.generation_notes(a, y1).await.unwrap().is_empty());
+    assert!(r.list_generation_trims(a).await.unwrap().is_empty());
+    assert!(r
+        .generations_of_employee(a, yamada)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        note_ids(r, a, None, None, None, 10).await,
+        vec![n6.id],
+        "ほかの乗務員の備考は残る"
+    );
+    assert!(!r.delete(a, yamada).await.unwrap());
+    repo.close().await;
+    db.shutdown();
+}
+
+/// 一覧と人数: 承認待ち・承認済みの一覧は chara の行と module の世代の両方を出し (世代は承認済みなら人ごとに配る 1 つ、
+/// 承認待ちは世代ごと。取り消しだけの人・削除済みの乗務員は出ない)、`approve` は chara の行だけを承認する。
+/// 人数は chara と module で別に数える (旧い module 形式の行は数えない)。
+#[tokio::test(flavor = "multi_thread")]
+async fn approval_lists_and_counts_cover_chara_rows_and_generations() {
+    let db = Embedded::start().await;
+    let mut prep = db.client(APP_ROLE).await;
+    let a = tenant(&mut prep.inner, "Gen List A").await;
+    let b = tenant(&mut prep.inner, "Gen List B").await;
+    let yamada = employee(&mut prep.inner, a, "山田").await;
+    let suzuki = employee(&mut prep.inner, a, "鈴木").await;
+    let sato = employee(&mut prep.inner, a, "佐藤").await;
+    let tanaka = employee(&mut prep.inner, a, "田中").await;
+    let kimura = employee(&mut prep.inner, a, "木村").await;
+    let gone = employee(&mut prep.inner, a, "退職").await;
+    let old = employee(&mut prep.inner, a, "旧形式").await;
+    prep.close().await;
+    let repo = db.repo(APP_ROLE).await;
+    let r = &repo.inner;
+    let rec = template3(1);
+    let strict = GenApproval::Approved(APPROVAL_STRICT_LINE);
+
+    // chara: 山田は承認済み、鈴木は承認待ち。旧い module 形式の行 (旧) はどちらの一覧にも人数にも出ない
+    let y_at = r
+        .upsert(a, yamada, "tpl", FORMAT_CHARA, None)
+        .await
+        .unwrap()
+        .unwrap();
+    let s_at = r
+        .upsert(a, suzuki, "tpl", FORMAT_CHARA, None)
+        .await
+        .unwrap()
+        .unwrap();
+    r.upsert(a, old, rec.as_str(), FORMAT_MODULE, Some("kiosk-1"))
+        .await
+        .unwrap()
+        .unwrap();
+    // 承認 (chara だけ): 版が違う・別テナント・世代しか持たない乗務員・承認済みの再承認は false
+    let early = y_at - chrono::Duration::seconds(1);
+    assert!(!r.approve(a, yamada, admin_id(), early).await.unwrap());
+    assert!(!r.approve(b, yamada, admin_id(), y_at).await.unwrap());
+    assert!(r.approve(a, yamada, admin_id(), y_at).await.unwrap());
+    assert!(!r.approve(a, yamada, admin_id(), y_at).await.unwrap());
+    assert!(!r.approve(a, old, admin_id(), y_at).await.unwrap());
+
+    // module: 佐藤は 承認済み 2 つ (2 に印) と承認待ち 1 つ、田中は取り消しだけ、木村は承認待ちだけ、退職は承認済み
+    mk(r, a, made(sato, None, &rec, ORIGIN_ADD_FINGER, strict)).await;
+    let (s2, _) = mk(r, a, made(sato, None, &rec, ORIGIN_ADD_FINGER, strict)).await;
+    let (s3, _) = mk(r, a, registered(sato, Some("d1"), &rec)).await;
+    let (t1, _) = mk(r, a, made(tanaka, None, &rec, ORIGIN_ADD_FINGER, strict)).await;
+    let (k1, _) = mk(r, a, registered(kimura, Some("d2"), &rec)).await;
+    mk(r, a, made(gone, None, &rec, ORIGIN_ADD_FINGER, strict)).await;
+    r.revoke_generation(a, t1, admin_id(), "manual", true)
+        .await
+        .unwrap();
+    let trim = r
+        .set_generation_trim(a, s2, &[0], "AAEC", admin_id())
+        .await
+        .unwrap()
+        .unwrap();
+    repo.close().await;
+    let mut prep = db.client(APP_ROLE).await;
+    soft_delete_employee(&mut prep.inner, a, gone).await;
+    prep.close().await;
+    let repo = db.repo(APP_ROLE).await;
+    let r = &repo.inner;
+    let s2_row = gen_row(r, a, s2).await;
+    let s3_row = gen_row(r, a, s3).await;
+    let k1_row = gen_row(r, a, k1).await;
+
+    // 承認済みの一覧: chara の山田と、佐藤の配る世代 (2。印つき。版は印で進んだ content_version)
+    let done = r.list_by_approval(a, true).await.unwrap();
+    assert_eq!(
+        done.iter()
+            .map(|i| i.employee_id)
+            .collect::<std::collections::BTreeSet<_>>(),
+        [yamada, sato].into_iter().collect()
+    );
+    let item = done.iter().find(|i| i.employee_id == sato).unwrap();
+    assert_eq!(item.updated_at, s2_row.content_version);
+    let base_trim = item.base_trim.as_ref().unwrap();
+    assert_eq!(
+        (
+            base_trim.removed_indexes.clone(),
+            base_trim.trimmed_at,
+            base_trim.trimmed_by_user_id
+        ),
+        (vec![0], trim.created_at, Some(admin_id()))
+    );
+    let item = done.iter().find(|i| i.employee_id == yamada).unwrap();
+    assert_eq!(
+        (item.base_trim.as_ref(), item.updated_at.timestamp() > 0),
+        (None, true)
+    );
+    assert!(done.windows(2).all(|w| w[0].updated_at <= w[1].updated_at));
+    // 承認待ちの一覧: chara の鈴木と、世代ごと (佐藤の 3・木村の 1)。承認待ちの世代の版は content_version
+    let waiting = r.list_by_approval(a, false).await.unwrap();
+    let ids: std::collections::BTreeSet<Uuid> = waiting.iter().map(|i| i.employee_id).collect();
+    assert_eq!(ids, [suzuki, sato, kimura].into_iter().collect());
+    assert_eq!(
+        waiting
+            .iter()
+            .find(|i| i.employee_id == sato)
+            .unwrap()
+            .updated_at,
+        s3_row.content_version
+    );
+    assert_eq!(
+        waiting
+            .iter()
+            .find(|i| i.employee_id == kimura)
+            .unwrap()
+            .updated_at,
+        k1_row.content_version
+    );
+    assert_eq!(
+        waiting
+            .iter()
+            .find(|i| i.employee_id == suzuki)
+            .unwrap()
+            .updated_at,
+        s_at
+    );
+    assert!(waiting.iter().all(|i| i.base_trim.is_none()));
+    assert!(r.list_by_approval(b, true).await.unwrap().is_empty());
+    assert!(r.list_by_approval(b, false).await.unwrap().is_empty());
+
+    // 人数: chara は山田・鈴木 (旧形式は数えない)。module は世代を持つ乗務員 (取り消しだけの田中・削除済みは数えない)
+    assert_eq!(r.registration_count(a, yamada).await.unwrap(), (2, true));
+    assert_eq!(r.registration_count(a, sato).await.unwrap(), (2, false));
+    assert_eq!(r.registration_count(b, yamada).await.unwrap(), (0, false));
+    assert_eq!(
+        r.module_registration_count(a, sato).await.unwrap(),
+        (2, true)
+    );
+    assert_eq!(
+        r.module_registration_count(a, kimura).await.unwrap(),
+        (2, true)
+    );
+    for who in [tanaka, yamada, gone] {
+        assert_eq!(
+            r.module_registration_count(a, who).await.unwrap(),
+            (2, false)
+        );
+    }
+    assert_eq!(
+        r.module_registration_count(b, sato).await.unwrap(),
+        (0, false)
+    );
+    repo.close().await;
+    db.shutdown();
+}
+
+/// 登録の削除: 世代があれば世代も印も備考も消えて true (登録が世代だけでも)、chara の行だけ・旧い module 形式の行だけでも true、
+/// 何も無ければ false。ほかのテナントの乗務員・ほかの乗務員の世代は消えない。
+#[tokio::test(flavor = "multi_thread")]
+async fn delete_removes_generations_with_their_trims_and_notes() {
+    let db = Embedded::start().await;
+    let mut prep = db.client(APP_ROLE).await;
+    let a = tenant(&mut prep.inner, "Gen Delete A").await;
+    let b = tenant(&mut prep.inner, "Gen Delete B").await;
+    let yamada = employee(&mut prep.inner, a, "山田").await;
+    let suzuki = employee(&mut prep.inner, a, "鈴木").await;
+    let sato = employee(&mut prep.inner, a, "佐藤").await;
+    let old = employee(&mut prep.inner, a, "旧形式").await;
+    let nothing = employee(&mut prep.inner, a, "未登録").await;
+    prep.close().await;
+    let repo = db.repo(APP_ROLE).await;
+    let r = &repo.inner;
+    let rec = template3(1);
+    let strict = GenApproval::Approved(APPROVAL_STRICT_LINE);
+    let (y1, _) = mk(r, a, made(yamada, None, &rec, ORIGIN_ADD_FINGER, strict)).await;
+    mk(r, a, registered(yamada, Some("d1"), &rec)).await;
+    let (s1, _) = mk(r, a, made(suzuki, None, &rec, ORIGIN_ADD_FINGER, strict)).await;
+    r.set_generation_trim(a, y1, &[0], "AAEC", admin_id())
+        .await
+        .unwrap()
+        .unwrap();
+    r.add_generation_note(a, y1, "メモ", &[], admin_id())
+        .await
+        .unwrap()
+        .unwrap();
+    r.add_generation_note(a, s1, "別の人のメモ", &[], admin_id())
+        .await
+        .unwrap()
+        .unwrap();
+    r.upsert(a, sato, "tpl", FORMAT_CHARA, None)
+        .await
+        .unwrap()
+        .unwrap();
+    r.upsert(a, old, &rec, FORMAT_MODULE, Some("kiosk-1"))
+        .await
+        .unwrap()
+        .unwrap();
+    // 別のテナントからは消せない
+    assert!(!r.delete(b, yamada).await.unwrap());
+    assert!(r.delete(a, yamada).await.unwrap());
+    assert!(!r.delete(a, yamada).await.unwrap());
+    assert!(r.delete(a, sato).await.unwrap());
+    assert!(r.delete(a, old).await.unwrap());
+    assert!(!r.delete(a, nothing).await.unwrap());
+    repo.close().await;
+    // 山田の世代・印・備考は消え、鈴木のは残る
+    let su = db.superuser().await;
+    let counts = |table: &'static str, who: Uuid| {
+        let c = &su.inner;
+        async move {
+            let sql = format!("SELECT count(*) FROM alc_api.{table} WHERE employee_id = $1");
+            c.query_one(&sql, &[&who]).await.unwrap().get::<_, i64>(0)
+        }
+    };
+    for table in [
+        "vein_record_generations",
+        "vein_generation_trims",
+        "vein_generation_notes",
+    ] {
+        assert_eq!(counts(table, yamada).await, 0, "{table}");
+    }
+    assert_eq!(counts("vein_record_generations", suzuki).await, 1);
+    assert_eq!(counts("vein_generation_notes", suzuki).await, 1);
+    assert_eq!(
+        counts("vein_templates", sato).await + counts("vein_templates", old).await,
+        0
+    );
+    su.close().await;
+    db.shutdown();
+}
+
+/// 世代の口 (`/vein/generations/...`) を通しで: 登録 (承認待ち) → 管理者の承認 → 世代の一覧 → 2 世代目 → 取り消し (最後の 1 つは
+/// 拒み、allow_empty で通す) → 承認し直し → 1 つ前に戻す → 運行管理者の承認 → 備考 (書く・一覧・検索・取り下げ) と、管理者でない
+/// 呼び出し・存在しない世代の断り方。
+#[tokio::test(flavor = "multi_thread")]
+async fn generation_routes_run_from_registration_to_notes() {
+    let db = Embedded::start().await;
+    let mut prep = db.client(APP_ROLE).await;
+    let a = tenant(&mut prep.inner, "Gen Routes A").await;
+    let yamada = employee(&mut prep.inner, a, "山田").await;
+    let manager = employee(&mut prep.inner, a, "運行管理者").await;
+    set_roles(&mut prep.inner, a, manager, &["manager"]).await;
+    prep.close().await;
+    let repo = db.repo(APP_ROLE).await;
+    let r = &repo.inner;
+    let admin = |method: &'static str, uri: String, body: Option<Value>| async move {
+        send_as(r, a, Some("admin"), method, &uri, body).await
+    };
+    let rec = template3(1);
+    let reg = |employee_id: Uuid, device: &'static str| {
+        let record = rec.clone();
+        async move {
+            let uri = format!("/vein/templates/{employee_id}/module");
+            let (status, v) =
+                send_with_device(r, a, device, &uri, json!({ "record": record })).await;
+            assert_eq!(status, StatusCode::OK, "{v}");
+            v
+        }
+    };
+    let served = || async {
+        let (_, v) = send(r, a, "GET", "/vein/module-templates", None).await;
+        v["templates"].as_array().unwrap().clone()
+    };
+
+    // 管理者の乗務員の記録を先に 1 つ承認済みにする
+    let m = reg(manager, "kiosk-1").await;
+    let m_id = m["generation_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        admin("POST", format!("/vein/generations/{m_id}/approve"), None)
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+
+    // 1 世代目 (初めての登録は承認待ち)。管理者でないと世代の一覧も承認も 403
+    let g1 = reg(yamada, "kiosk-1").await;
+    let g1_id = g1["generation_id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        (&g1["generation"], &g1["approved"]),
+        (&json!(1), &json!(false))
+    );
+    assert!(served()
+        .await
+        .iter()
+        .all(|t| t["employee_id"] != yamada.to_string()));
+    let list_uri = format!("/vein/templates/{yamada}/generations");
+    assert_eq!(
+        send(r, a, "GET", &list_uri, None).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let approve_uri = format!("/vein/generations/{g1_id}/approve");
+    assert_eq!(
+        send(r, a, "POST", &approve_uri, None).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, v) = admin("GET", list_uri.clone(), None).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["generations"][0]["status"], "pending");
+    assert_eq!(v["generations"][0]["serving"], false);
+    // 承認 (204)。もう一度・知らない世代は 409
+    assert_eq!(
+        admin("POST", approve_uri.clone(), None).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let (status, v) = admin("POST", approve_uri.clone(), None).await;
+    assert_eq!(
+        (status, &v["error"]),
+        (StatusCode::CONFLICT, &json!("approve_conflict"))
+    );
+    let unknown = format!("/vein/generations/{}/approve", Uuid::new_v4());
+    assert_eq!(admin("POST", unknown, None).await.0, StatusCode::CONFLICT);
+
+    // 2 世代目 (別の端末で登録。合わないので承認待ち)。配る世代は 1 のまま。一覧で serving が付くのは 1
+    let g2 = reg(yamada, "kiosk-2").await;
+    let g2_id = g2["generation_id"].as_str().unwrap().to_owned();
+    assert_eq!(g2["approved"], false);
+    let (_, v) = admin("GET", list_uri.clone(), None).await;
+    let rows = v["generations"].as_array().unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|g| (g["generation"].clone(), g["serving"].clone()))
+            .collect::<Vec<_>>(),
+        vec![(json!(2), json!(false)), (json!(1), json!(true))]
+    );
+
+    // 取り消し: 承認待ちを取り消す (204、もう一度は 404)。承認済みの最後の 1 つは 409、allow_empty で 204 (全端末で空になる)
+    // (本文は {} を送る。Content-Type が JSON で本文が空だと 400 になる)
+    let revoke = |id: &str| format!("/vein/generations/{id}/revoke");
+    let none = || Some(json!({}));
+    assert_eq!(
+        admin("POST", revoke(&g2_id), none()).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let (status, v) = admin("POST", revoke(&g2_id), none()).await;
+    assert_eq!(
+        (status, &v["error"]),
+        (StatusCode::NOT_FOUND, &json!("generation_not_found"))
+    );
+    assert_eq!(
+        send(r, a, "POST", &revoke(&g1_id), none()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, v) = admin("POST", revoke(&g1_id), none()).await;
+    assert_eq!(
+        (status, &v["error"]),
+        (
+            StatusCode::CONFLICT,
+            &json!("would_leave_no_approved_generation")
+        )
+    );
+    let body = Some(json!({ "allow_empty": true }));
+    assert_eq!(
+        admin("POST", revoke(&g1_id), body).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert!(served()
+        .await
+        .iter()
+        .all(|t| t["employee_id"] != yamada.to_string()));
+    // 取り消した世代は承認し直せる (戻したことを取り消す)
+    assert_eq!(
+        admin("POST", approve_uri.clone(), None).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert!(served()
+        .await
+        .iter()
+        .any(|t| t["employee_id"] == yamada.to_string()));
+
+    // 戻す (rollback): 1 つ前の承認済みが無いと 409。指を足して 3 世代目を作ると、戻せて、配る世代が 1 に戻る
+    let rollback = format!("/vein/templates/{yamada}/rollback");
+    let (status, v) = admin("POST", rollback.clone(), None).await;
+    assert_eq!(
+        (status, &v["error"]),
+        (StatusCode::CONFLICT, &json!("no_previous_generation"))
+    );
+    assert_eq!(
+        send(r, a, "POST", &rollback, None).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let uri = format!("/vein/templates/{yamada}/module/devices");
+    let (status, v) = send_with_device(r, a, "kiosk-3", &uri, json!({ "record": rec })).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["generation"], 3);
+    let (status, v) = admin("POST", rollback.clone(), None).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(
+        (&v["revoked_generation"], &v["serving_generation"]),
+        (&json!(3), &json!(1))
+    );
+    let mine = served().await;
+    let mine = mine
+        .iter()
+        .find(|t| t["employee_id"] == yamada.to_string())
+        .unwrap();
+    assert_eq!(mine["generation"], 1);
+
+    // 運行管理者の承認 (世代の id): 自己承認は 403、知らない世代は 404、運行管理者でなければ 403、承認できる
+    let g4 = reg(yamada, "kiosk-4").await;
+    let g4_id = g4["generation_id"].as_str().unwrap().to_owned();
+    let by_employee = |id: &str| format!("/vein/generations/{id}/approve-by-employee");
+    let post = |uri: String, body: Value| async move { send(r, a, "POST", &uri, Some(body)).await };
+    let (status, v) = post(
+        by_employee(&g4_id),
+        json!({ "approver_employee_id": yamada }),
+    )
+    .await;
+    assert_eq!(
+        (status, &v["error"]),
+        (StatusCode::FORBIDDEN, &json!("self_approval"))
+    );
+    let (status, v) = post(
+        by_employee(&Uuid::new_v4().to_string()),
+        json!({ "approver_employee_id": manager }),
+    )
+    .await;
+    assert_eq!(
+        (status, &v["error"]),
+        (StatusCode::NOT_FOUND, &json!("generation_not_found"))
+    );
+    let (status, v) = post(
+        by_employee(&g4_id),
+        json!({ "approver_employee_id": Uuid::new_v4() }),
+    )
+    .await;
+    assert_eq!(
+        (status, &v["error"]),
+        (StatusCode::FORBIDDEN, &json!("approver_not_manager"))
+    );
+    let (status, _) = post(
+        by_employee(&g4_id),
+        json!({ "approver_employee_id": manager }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let mine = served().await;
+    let mine = mine
+        .iter()
+        .find(|t| t["employee_id"] == yamada.to_string())
+        .unwrap();
+    assert_eq!(mine["generation"], 4);
+
+    // 備考: 管理者だけが書ける。本文は 1〜1000 文字、世代が無ければ 404
+    let notes = format!("/vein/generations/{g4_id}/notes");
+    let body = json!({ "body": " 中指は写らないので薬指で登録 ", "tags": ["finger"] });
+    assert_eq!(
+        send(r, a, "POST", &notes, Some(body.clone())).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, note) = admin("POST", notes.clone(), Some(body)).await;
+    assert_eq!(status, StatusCode::OK, "{note}");
+    assert_eq!(
+        (
+            &note["body"],
+            &note["generation"],
+            &note["tags"],
+            &note["author_user_id"]
+        ),
+        (
+            &json!("中指は写らないので薬指で登録"),
+            &json!(4),
+            &json!(["finger"]),
+            &json!(admin_id())
+        )
+    );
+    let (status, v) = admin("POST", notes.clone(), Some(json!({ "body": "  " }))).await;
+    assert_eq!(
+        (status, &v["error"]),
+        (StatusCode::UNPROCESSABLE_ENTITY, &json!("invalid_note"))
+    );
+    let unknown_notes = format!("/vein/generations/{}/notes", Uuid::new_v4());
+    let (status, v) = admin("POST", unknown_notes, Some(json!({ "body": "x" }))).await;
+    assert_eq!(
+        (status, &v["error"]),
+        (StatusCode::NOT_FOUND, &json!("generation_not_found"))
+    );
+    let (_, v) = admin("GET", notes.clone(), None).await;
+    assert_eq!(v["notes"].as_array().unwrap().len(), 1);
+    let search = format!("/vein/generation-notes?query=%E5%86%99%E3%82%89%E3%81%AA%E3%81%84&tag=finger&employee_id={yamada}");
+    let (_, v) = admin("GET", search.clone(), None).await;
+    assert_eq!(v["notes"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        send(r, a, "GET", &search, None).await.0,
+        StatusCode::FORBIDDEN
+    );
+    // 世代の一覧に備考の件数が出る。取り下げると検索から外れ、もう一度は 404
+    let (_, v) = admin("GET", list_uri.clone(), None).await;
+    let counts: Vec<_> = v["generations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| (g["generation"].clone(), g["note_count"].clone()))
+        .collect();
+    assert_eq!(counts[0], (json!(4), json!(1)));
+    let retract = format!(
+        "/vein/generation-notes/{}/retract",
+        note["id"].as_str().unwrap()
+    );
+    assert_eq!(
+        admin("POST", retract.clone(), None).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let (status, v) = admin("POST", retract, None).await;
+    assert_eq!(
+        (status, &v["error"]),
+        (StatusCode::NOT_FOUND, &json!("note_not_found"))
+    );
+    let (_, v) = admin("GET", search, None).await;
+    assert_eq!(v["notes"], json!([]));
+    let (_, v) = admin("GET", notes, None).await;
+    assert_eq!(v["notes"].as_array().unwrap().len(), 1);
+    repo.close().await;
+    db.shutdown();
+}
+
+/// 移行 (alc-migrations 244、`alc_api.migrate_vein_record_generations()`): 旧い表 (基・端末の記録・基の印) に行を入れてから流すと、
+/// 世代と印ができ、もう一度流しても増えない。chara の行・削除済みの乗務員は移さない。
+#[tokio::test(flavor = "multi_thread")]
+async fn migration_244_moves_old_rows_into_generations_once() {
+    let db = Embedded::start().await;
+    let mut prep = db.client(APP_ROLE).await;
+    let a = tenant(&mut prep.inner, "Gen Migrate A").await;
+    let yamada = employee(&mut prep.inner, a, "山田").await;
+    let suzuki = employee(&mut prep.inner, a, "鈴木").await;
+    let gone = employee(&mut prep.inner, a, "退職").await;
+    soft_delete_employee(&mut prep.inner, a, gone).await;
+    prep.close().await;
+    let (full, trimmed) = (template3(1), template3(2));
+    let su = db.superuser().await;
+    let c = &su.inner;
+    // 山田: 基 (承認済み、印あり = original_record を持つ) と、別の端末の記録 (承認済み、あとから)。鈴木: chara。退職: 基
+    c.execute(
+        "INSERT INTO alc_api.vein_templates (tenant_id, employee_id, template, template_format, registered_device_id, approved_at, \
+         original_record, base_trimmed_indexes, base_trimmed_at, updated_at) \
+         VALUES ($1, $2, $3, 'module', 'kiosk-1', now(), $4, '{5}', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z')",
+        &[&a, &yamada, &trimmed, &full],
+    )
+    .await
+    .unwrap();
+    c.execute(
+        "INSERT INTO alc_api.vein_device_records (tenant_id, employee_id, device_id, record, approved_at, updated_at) \
+         VALUES ($1, $2, 'kiosk-2', $3, now(), '2026-11-02T00:00:00Z')",
+        &[&a, &yamada, &full],
+    )
+    .await
+    .unwrap();
+    for (who, format) in [(suzuki, "chara"), (gone, "module")] {
+        c.execute(
+            "INSERT INTO alc_api.vein_templates (tenant_id, employee_id, template, template_format, approved_at) \
+             VALUES ($1, $2, $3, $4, now())",
+            &[&a, &who, &full, &format],
+        )
+        .await
+        .unwrap();
+    }
+    let moved: i32 = c
+        .query_one("SELECT alc_api.migrate_vein_record_generations()", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(moved, 2);
+    let rows = c
+        .query(
+            "SELECT employee_id, generation, status, origin, registered_device_id, record, source_kind \
+             FROM alc_api.vein_record_generations ORDER BY employee_id, generation",
+            &[],
+        )
+        .await
+        .unwrap();
+    let got: Vec<(Uuid, i32, String, String, Option<String>, String, String)> = rows
+        .iter()
+        .map(|r| {
+            (
+                r.get(0),
+                r.get(1),
+                r.get(2),
+                r.get(3),
+                r.get(4),
+                r.get(5),
+                r.get(6),
+            )
+        })
+        .collect();
+    // 基の印は配る世代から外れないよう、印のある基を一番新しい承認済みにする (世代 2)。端末の記録が世代 1。
+    // 基の record は印で抜く前。chara と削除済みの乗務員は移さない
+    assert_eq!(
+        got,
+        vec![
+            (
+                yamada,
+                1,
+                "approved".into(),
+                "migrated".into(),
+                Some("kiosk-2".into()),
+                full.clone(),
+                "device".into()
+            ),
+            (
+                yamada,
+                2,
+                "approved".into(),
+                "migrated".into(),
+                Some("kiosk-1".into()),
+                full.clone(),
+                "base".into()
+            ),
+        ]
+    );
+    // 基の印は基の世代の印になる (抜いた後の記録は今の template)
+    let trims = c
+        .query(
+            "SELECT g.generation, t.removed_indexes, t.trimmed_record FROM alc_api.vein_generation_trims t \
+             JOIN alc_api.vein_record_generations g ON g.id = t.generation_id",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(trims.len(), 1);
+    assert_eq!(
+        (
+            trims[0].get::<_, i32>(0),
+            trims[0].get::<_, Vec<i32>>(1),
+            trims[0].get::<_, String>(2)
+        ),
+        (2, vec![5], trimmed.clone())
+    );
+    // もう一度流しても増えない
+    let again: i32 = c
+        .query_one("SELECT alc_api.migrate_vein_record_generations()", &[])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(again, 0);
+    su.close().await;
+    // 移した世代は repo が読める (配る世代は印のある世代)
+    let repo = db.repo(APP_ROLE).await;
+    let served = repo.inner.servable_generations(a, None).await.unwrap();
+    assert_eq!(served.len(), 1);
+    assert_eq!(served[0].served_record(), trimmed);
+    repo.close().await;
+    db.shutdown();
 }

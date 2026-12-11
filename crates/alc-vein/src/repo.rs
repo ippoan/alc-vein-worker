@@ -118,18 +118,6 @@ pub struct BaseTrimInfo {
     pub trimmed_by_user_id: Option<Uuid>,
 }
 
-/// 承認済みの module の基の記録 1 行と、本を抜いた跡 ([`sql::BASE_RECORD`])。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BaseRecord {
-    /// 今の基の記録 (本を抜いていれば、抜いた後の記録)
-    pub template: String,
-    /// 版 (本を抜くときの競合の検出に使う)
-    pub updated_at: DateTime<Utc>,
-    /// 本を抜く前の記録 (抜いていなければ `None`)
-    pub original_record: Option<String>,
-    pub trim: Option<BaseTrimInfo>,
-}
-
 /// `GET /vein/module-templates/pending` の 1 件 (記録の中身は返さない)。`updated_at` は承認の版
 /// (`POST .../approve-by-employee` の body に同じ値を返す)。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -138,32 +126,13 @@ pub struct PendingModuleItem {
     pub name: String,
     pub updated_at: DateTime<Utc>,
     pub registered_device_id: Option<String>,
-    /// 端末ごとの記録の承認待ち (承認済みの記録が在る乗務員が別の端末で登録し、自動承認に届かなかった) なら、その端末。
-    /// 乗務員の記録 (vein_templates) の承認待ちなら `None` (応答に出さない)。承認の body に同じ値を返す
+    /// 古い画面が承認の body に付け返す端末 (世代では登録した端末と同じ。登録した端末が分からない世代は応答に出さない)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub device_id: Option<String>,
-}
-
-/// 端末ごとの記録を預かるときの承認 (migration 210)。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DeviceApproval {
-    /// 承認済み (「この端末の指を足す」は承認済みの記録を持つ本人の追加なので、今までどおりすぐ使う)
-    Approved,
-    /// 承認済みの記録との照合で自動で承認した (登録)
-    AutoApproved,
-    /// その端末の行だけ承認待ち (登録が承認済みの記録と合わなかった)
-    Pending,
-}
-
-impl DeviceApproval {
-    /// (承認済みか, 自動承認か)
-    pub fn flags(self) -> (bool, bool) {
-        match self {
-            Self::Approved => (true, false),
-            Self::AutoApproved => (true, true),
-            Self::Pending => (false, false),
-        }
-    }
+    /// 承認待ちの世代 (`POST /vein/generations/{generation_id}/approve` の対象)
+    pub generation_id: Uuid,
+    /// その人の世代の番号
+    pub generation: i32,
 }
 
 /// 運行管理者 (社員) による承認の結果。`Approved` 以外は書き込んでいない。
@@ -178,62 +147,27 @@ pub enum ApproveByEmployee {
     Conflict,
 }
 
-/// 端末ごとに預かった module の記録 1 行 (`vein_device_records`、alc-migrations 196。Refs ippoan/alc-app#558)。
-/// `device_id` はその記録を撮った端末 (`vein_templates.registered_device_id` と同じ id)。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeviceRecordRow {
-    pub employee_id: Uuid,
-    pub device_id: String,
-    pub record: String,
-    pub updated_at: DateTime<Utc>,
-}
-
-/// 端末ごとの記録 1 行と、その承認の状態 (`GET /vein/devices/approval-check` の点検の相手。Refs ippoan/alc-app-s3#352)。
-/// 承認待ちの行も含む (`approved_at` が `None`)。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeviceRecordStateRow {
-    pub employee_id: Uuid,
-    pub device_id: String,
-    pub record: String,
-    /// 預かった (登録・登録し直しの) 時刻。承認では変わらない。
-    pub updated_at: DateTime<Utc>,
-    pub approved_at: Option<DateTime<Utc>>,
-    pub auto_approved: bool,
-}
-
-impl DeviceRecordStateRow {
-    /// 点検の口が返す状態: `pending` (承認待ち) / `auto_approved` (自動承認) / `manual` (それ以外の承認済み =
-    /// 運行管理者の承認と、承認済みの本人が足した「この端末の指」)。
-    pub fn status(&self) -> &'static str {
-        match (self.approved_at, self.auto_approved) {
-            (None, _) => "pending",
-            (Some(_), true) => "auto_approved",
-            (Some(_), false) => "manual",
-        }
-    }
-}
-
 /// `GET /vein/module-templates` の 1 件。`record` は端末のモジュールの記録を base64 のまま (中身は解釈しない)。
+/// 配る世代 (承認済みの一番新しい世代、`?generations=1` の端末にはその端末で登録した承認待ちの新しい世代) の記録で、
+/// `updated_at` はその世代の版 (`content_version`)。印が効いていれば抜いた後の記録。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ModuleRecordItem {
     pub employee_id: Uuid,
     pub record: String,
     pub updated_at: DateTime<Utc>,
-    /// 登録した端末の id (JSON では null か文字列)。常に元の行 (vein_templates) のもの。
+    /// 配る世代を登録した端末の id (JSON では null か文字列)。
     pub registered_device_id: Option<String>,
     /// 常に false (混ぜることは無くなった。古いアプリの型が持っているので残す)。
     pub composed: bool,
-    /// 配った出どころ (`own` = 要求した端末で撮った記録 / `other` = 他の端末の記録を引き継いだ)。
-    /// 元の行のままのときは JSON に出さない。
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub source: Option<&'static str>,
-    /// `source` が `other` のとき、その記録を撮った端末 (引き継ぎ元)。
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub source_device_id: Option<String>,
-    /// 記録の種類。`trimmed` = 管理者が本を抜いた記録 ([`RecordTrimRow`]) をそのまま返した (混ぜ直していない)。
-    /// それ以外は JSON に出さない (Refs ippoan/alc-app#745)
+    /// 記録の種類。`trimmed` = 世代の印で本を抜いた記録をそのまま返した (古い画面が登録し直しの案内に使う。
+    /// 抜いていなければ JSON に出さない。Refs ippoan/alc-app#745)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub record_kind: Option<&'static str>,
+    /// 配る世代の番号と id
+    pub generation: i32,
+    pub generation_id: Uuid,
+    /// `approved` (承認済み) / `pending_own` (この端末で登録した承認待ち。`?generations=1` の端末にだけ配る)
+    pub generation_state: &'static str,
 }
 
 /// 乗務員を端末ごとに一時的に外す印 1 行 (`vein_device_exclusions`、alc-migrations 223。Refs ippoan/alc-app#745)。
@@ -287,30 +221,16 @@ pub enum CollisionNotice {
     },
 }
 
-/// 乗務員 (B) の記録から、端末ごとに本を抜いて組み直した記録 1 行 (`vein_record_trims`、alc-migrations 224。
-/// Refs ippoan/alc-app#745)。効いている (`reverted_at` が NULL の) 行だけを読む。その端末へは `trimmed_record` を
-/// 混ぜ直さずに配る。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RecordTrimRow {
-    pub id: Uuid,
-    pub employee_id: Uuid,
-    pub device_id: String,
-    /// 抜いた本の位置 (0 始まり。元の記録 = 抜く前にその端末へ配っていた記録の中での順。昇順)
-    pub removed_indexes: Vec<i32>,
-    /// 残りの本で組み直した記録 (base64)。生体データなので一覧の応答には出さない
-    pub trimmed_record: String,
-    pub created_at: DateTime<Utc>,
-    /// 抜いた管理者のログインの user_id (社員 ID ではない)
-    pub created_by_user_id: Option<Uuid>,
-}
-
 /// `GET /vein/record-trims` の 1 件 (効いている行。乗務員の氏名つき。記録は返さない)。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RecordTrimItem {
     pub id: Uuid,
     pub employee_id: Uuid,
     pub name: String,
-    pub device_id: String,
+    pub generation_id: Uuid,
+    pub generation: i32,
+    /// 世代を登録した端末 (印は世代に付くので端末ごとの印ではない。古い画面の表示のために返す)
+    pub device_id: Option<String>,
     pub removed_indexes: Vec<i32>,
     pub created_at: DateTime<Utc>,
     pub created_by_user_id: Option<Uuid>,
@@ -344,21 +264,6 @@ pub struct SyncReportRow {
     pub reported_at: DateTime<Utc>,
 }
 
-impl From<VeinTemplateRow> for ModuleRecordItem {
-    fn from(r: VeinTemplateRow) -> Self {
-        Self {
-            employee_id: r.employee_id,
-            record: r.template,
-            updated_at: r.updated_at,
-            registered_device_id: r.registered_device_id,
-            composed: false,
-            source: None,
-            source_device_id: None,
-            record_kind: None,
-        }
-    }
-}
-
 impl From<VeinTemplateRow> for VeinTemplateItem {
     fn from(r: VeinTemplateRow) -> Self {
         Self {
@@ -367,6 +272,167 @@ impl From<VeinTemplateRow> for VeinTemplateItem {
             updated_at: r.updated_at,
         }
     }
+}
+
+/// 世代の状態 (`vein_record_generations.status`、alc-migrations 243)。
+pub const GEN_PENDING: &str = "pending";
+pub const GEN_APPROVED: &str = "approved";
+pub const GEN_REVOKED: &str = "revoked";
+
+/// 世代の作られ方 (`origin`): 登録 / この端末の指を足す / 覚えから育てた。
+pub const ORIGIN_REGISTER: &str = "register";
+pub const ORIGIN_ADD_FINGER: &str = "add_finger";
+pub const ORIGIN_GROW: &str = "grow";
+
+/// 承認の方法 (`approval_kind`): 自動判定 / 厳しい線を通った枚だけで組んだ (判定なし) / 管理者 / 運行管理者の指。
+pub const APPROVAL_AUTO: &str = "auto";
+pub const APPROVAL_STRICT_LINE: &str = "strict_line";
+pub const APPROVAL_ADMIN: &str = "admin";
+pub const APPROVAL_MANAGER: &str = "manager";
+
+/// 世代に付く、効いている印 (外した枚。`vein_generation_trims` の `reverted_at` が NULL の行)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenerationTrim {
+    pub id: Uuid,
+    /// 外した枚の位置 (0 始まり。世代の元の記録の中での順。昇順)
+    pub removed_indexes: Vec<i32>,
+    /// 残りの枚で組み直した記録 (base64)。生体データなので一覧の応答には出さない
+    pub trimmed_record: String,
+    pub created_at: DateTime<Utc>,
+    /// 外した管理者のログインの user_id (社員 ID ではない)
+    pub created_by_user_id: Option<Uuid>,
+}
+
+/// 世代 1 行 (`vein_record_generations`、alc-migrations 243) と、効いている印。生きている乗務員の分だけ。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GenerationRow {
+    pub id: Uuid,
+    pub employee_id: Uuid,
+    /// 人ごとの通し番号 (1 から)
+    pub generation: i32,
+    /// 登録した元の記録 (base64。書き換えない)
+    pub record: String,
+    pub entry_count: i32,
+    pub registered_device_id: Option<String>,
+    /// `pending` / `approved` / `revoked`
+    pub status: String,
+    /// `register` / `add_finger` / `grow` / `migrated`
+    pub origin: String,
+    pub approval_kind: Option<String>,
+    pub approved_at: Option<DateTime<Utc>>,
+    pub revoked_at: Option<DateTime<Utc>>,
+    pub revoke_reason: Option<String>,
+    pub created_at: DateTime<Utc>,
+    /// 端末が版として比べる値 (承認では変えず、印を付ける・戻すときだけ進める)
+    pub content_version: DateTime<Utc>,
+    pub trim: Option<GenerationTrim>,
+}
+
+impl GenerationRow {
+    pub fn is_approved(&self) -> bool {
+        self.status == GEN_APPROVED
+    }
+
+    /// 配る記録: 印が効いていれば抜いた後の記録、無ければ元の記録。
+    pub fn served_record(&self) -> &str {
+        self.trim
+            .as_ref()
+            .map_or(self.record.as_str(), |t| t.trimmed_record.as_str())
+    }
+}
+
+/// 世代を作るときの承認。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GenApproval {
+    /// 承認待ち
+    Pending,
+    /// すぐ承認済み。値は `approval_kind` ([`APPROVAL_AUTO`] / [`APPROVAL_STRICT_LINE`])
+    Approved(&'static str),
+}
+
+/// 新しい世代 ([`VeinTemplatesRepository::create_generation`])。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewGeneration {
+    pub employee_id: Uuid,
+    pub device_id: Option<String>,
+    pub record: String,
+    pub origin: &'static str,
+    pub approval: GenApproval,
+}
+
+/// 作った世代 (`id`・`generation`・`content_version` = 端末が版として比べる値)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatedGeneration {
+    pub id: Uuid,
+    pub generation: i32,
+    pub content_version: DateTime<Utc>,
+}
+
+/// 承認する世代の選び方。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GenSelector {
+    /// 世代の id。承認待ちか、取り消した世代 (承認し直す)
+    Id(Uuid),
+    /// 古い画面の承認 (`POST /vein/templates/{id}/approve`): 人と版 (`content_version`)。端末があれば登録した端末も合わせる。
+    /// 承認待ちの世代だけ
+    Version {
+        employee_id: Uuid,
+        version: DateTime<Utc>,
+        device_id: Option<String>,
+    },
+}
+
+/// 承認する人。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Approver {
+    /// 管理者のログインの user_id
+    User(Uuid),
+    /// 運行管理者 (社員)。役割と承認済みの記録の検査は同じ transaction の中で行う
+    Employee(Uuid),
+}
+
+/// 世代を取り消した結果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevokeOutcome {
+    Revoked,
+    /// 世代が無い・もう取り消してある
+    NotFound,
+    /// 承認済みの最後の 1 つなので取り消さなかった (`allow_empty` でなければ)
+    WouldEmpty,
+}
+
+/// 備考 1 件 (`vein_generation_notes`、alc-migrations 243)。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GenerationNote {
+    pub id: Uuid,
+    pub generation_id: Uuid,
+    pub employee_id: Uuid,
+    /// その人の世代の番号
+    pub generation: i32,
+    pub body: String,
+    pub tags: Vec<String>,
+    /// 書いたログイン管理者の user_id
+    pub author_user_id: Uuid,
+    pub created_at: DateTime<Utc>,
+    pub retracted_at: Option<DateTime<Utc>>,
+    pub retracted_by_user_id: Option<Uuid>,
+}
+
+/// 備考の検索 (`GET /vein/generation-notes`)。取り下げた備考は含めない。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct NoteSearch {
+    /// 本文の部分一致 (大文字小文字を区別しない)
+    pub query: Option<String>,
+    pub tag: Option<String>,
+    pub employee_id: Option<Uuid>,
+    pub limit: i64,
+}
+
+/// 世代ごとの備考の件数 (取り下げを除く)。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoteCount {
+    pub generation_id: Uuid,
+    pub count: i64,
 }
 
 /// `vein_templates` の SQL。実装は `crate::pg` (worker と `tests/sql_db.rs` のテストが使う) で、そこが
@@ -405,118 +471,28 @@ pub mod sql {
     WHERE v.tenant_id = $1 AND e.deleted_at IS NULL AND v.approved_at IS NOT NULL AND v.template_format = $2
     ORDER BY v.created_at, v.id"#;
 
-    /// 承認待ち ($2 = false) か承認済み ($2 = true) の一覧 (削除済みの乗務員を除く、古い順)。テンプレートは返さない。
-    /// $1 tenant_id / $2 承認済みか → employee_id, updated_at, base_trimmed_indexes, base_trimmed_at, base_trimmed_by_user_id。
-    pub const LIST_BY_APPROVAL: &str = r#"SELECT v.employee_id, v.updated_at,
-        v.base_trimmed_indexes, v.base_trimmed_at, v.base_trimmed_by_user_id
-    FROM vein_templates v
-    JOIN employees e ON e.id = v.employee_id AND e.tenant_id = v.tenant_id
-    WHERE v.tenant_id = $1 AND e.deleted_at IS NULL AND (v.approved_at IS NOT NULL) = $2
-    ORDER BY v.updated_at, v.id"#;
-
-    /// 承認済みの module の基の記録 1 行 (生きている乗務員。本を抜いていれば、抜いた後の記録と退避した元の記録も)。
-    /// $1 tenant_id / $2 employee_id
-    /// → template, updated_at, original_record, base_trimmed_indexes, base_trimmed_at, base_trimmed_by_user_id。
-    pub const BASE_RECORD: &str = r#"SELECT v.template, v.updated_at, v.original_record,
-        v.base_trimmed_indexes, v.base_trimmed_at, v.base_trimmed_by_user_id
-    FROM vein_templates v
-    JOIN employees e ON e.id = v.employee_id AND e.tenant_id = v.tenant_id
-    WHERE v.tenant_id = $1 AND v.employee_id = $2 AND e.deleted_at IS NULL
-        AND v.approved_at IS NOT NULL AND v.template_format = 'module'"#;
-
-    /// 基の記録を、本を抜いた後の記録に書き換える (alc-migrations 240)。元の記録は `original_record` へ退避する
-    /// (既に抜いていれば最初の元のまま = 二重に抜かない)。`updated_at` を進めるので、端末の同期が書き直す。
-    /// $3 = 読んだときの updated_at のままのときだけ (版の固定。他で登録し直された・抜かれたなら 0 行)。承認は変えない。
-    /// $1 tenant_id / $2 employee_id / $3 updated_at / $4 抜いた後の記録 / $5 抜いた本の位置 (INT[]) /
-    /// $6 抜いた管理者の user_id → updated_at, base_trimmed_at。
-    pub const BASE_TRIM: &str = r#"UPDATE vein_templates
-    SET original_record = COALESCE(original_record, template), template = $4,
-        base_trimmed_indexes = $5, base_trimmed_at = NOW(), base_trimmed_by_user_id = $6, updated_at = NOW()
-    WHERE tenant_id = $1 AND employee_id = $2 AND updated_at = $3
-        AND approved_at IS NOT NULL AND template_format = 'module'
-    RETURNING updated_at, base_trimmed_at"#;
-
-    /// 基の記録を、退避した元の記録に戻す (抜いた跡も消す)。`updated_at` を進める。抜いていなければ 0 行。
-    /// $1 tenant_id / $2 employee_id → updated_at。
-    pub const BASE_TRIM_REVERT: &str = r#"UPDATE vein_templates
-    SET template = original_record, original_record = NULL, base_trimmed_indexes = NULL,
-        base_trimmed_at = NULL, base_trimmed_by_user_id = NULL, updated_at = NOW()
-    WHERE tenant_id = $1 AND employee_id = $2 AND original_record IS NOT NULL
-    RETURNING updated_at"#;
-
-    /// 承認する。$4 = 一覧で見た updated_at のままで、承認待ちのときだけ (版の固定)。
+    /// 承認する (chara の行だけ。module は世代で承認する)。$4 = 一覧で見た updated_at のままで、承認待ちのときだけ (版の固定)。
     /// $1 tenant_id / $2 employee_id / $3 approved_by (承認した管理者の user_id) / $4 updated_at。0 行 = 409。
     pub const APPROVE: &str = r#"UPDATE vein_templates SET approved_at = NOW(), approved_by = $3
-    WHERE tenant_id = $1 AND employee_id = $2 AND updated_at = $4 AND approved_at IS NULL"#;
+    WHERE tenant_id = $1 AND employee_id = $2 AND updated_at = $4 AND approved_at IS NULL AND template_format = 'chara'"#;
 
-    /// 管理者のログインで端末ごとの記録を承認する (migration 210 の行)。`vein_device_records` には利用者の承認者の列が無いので
-    /// 承認者は残さない (`approved_by_employee_id` は NULL、`auto_approved` = FALSE → 一覧では `manual`)。
-    /// 版の固定は [`APPROVE`] と同じ。$1 tenant_id / $2 employee_id / $3 updated_at / $4 device_id。0 行 = 409。
-    pub const APPROVE_DEVICE: &str = r#"UPDATE vein_device_records
-    SET approved_at = NOW(), approved_by_employee_id = NULL, auto_approved = FALSE
-    WHERE tenant_id = $1 AND employee_id = $2 AND updated_at = $3 AND device_id = $4 AND approved_at IS NULL"#;
-
-    /// テナントの承認待ちの module の記録の一覧 (削除済みの乗務員を除く、古い順)。記録の中身は返さない。
-    /// $1 tenant_id → employee_id, name, updated_at, registered_device_id。
-    /// 端末ごとの記録の承認待ち (migration 210) も同じ一覧に並べる (5 列目 = その端末。乗務員の記録は NULL)。
-    /// $1 tenant_id → employee_id, name, updated_at, registered_device_id, device_id。
-    pub const LIST_PENDING_MODULE: &str = r#"SELECT v.employee_id, e.name, v.updated_at, v.registered_device_id, NULL::TEXT
-    FROM vein_templates v
-    JOIN employees e ON e.id = v.employee_id AND e.tenant_id = v.tenant_id
-    WHERE v.tenant_id = $1 AND e.deleted_at IS NULL AND v.approved_at IS NULL AND v.template_format = 'module'
-    UNION ALL
-    SELECT d.employee_id, e.name, d.updated_at, d.device_id, d.device_id
-    FROM vein_device_records d
-    JOIN employees e ON e.id = d.employee_id AND e.tenant_id = d.tenant_id
-    WHERE d.tenant_id = $1 AND e.deleted_at IS NULL AND d.approved_at IS NULL
-    ORDER BY 3, 1"#;
-
-    /// 承認者 $2 の検査。生きている社員が居なければ 0 行。居れば (`role` に manager か admin を含むか,
-    /// 自分の module の記録が承認済みか)。$1 tenant_id / $2 approver_employee_id → (BOOL, BOOL)。
-    pub const APPROVER_CHECK: &str = r#"SELECT COALESCE(e.role && ARRAY['manager', 'admin']::TEXT[], FALSE),
-        EXISTS (SELECT 1 FROM vein_templates v
-            WHERE v.tenant_id = e.tenant_id AND v.employee_id = e.id
-            AND v.template_format = 'module' AND v.approved_at IS NOT NULL)
-    FROM employees e
-    WHERE e.tenant_id = $1 AND e.id = $2 AND e.deleted_at IS NULL"#;
-
-    /// 運行管理者 (社員) として承認する。`approved_by` (利用者) は NULL のまま、`approved_by_employee_id` に承認者を書く。
-    /// $4 = 一覧で見た updated_at のままで、承認待ちの module の記録のときだけ (版の固定)。
-    /// $1 tenant_id / $2 employee_id / $3 approver_employee_id / $4 updated_at。0 行 = 409。
-    pub const APPROVE_BY_EMPLOYEE: &str = r#"UPDATE vein_templates
-    SET approved_at = NOW(), approved_by = NULL, approved_by_employee_id = $3
-    WHERE tenant_id = $1 AND employee_id = $2 AND updated_at = $4 AND approved_at IS NULL AND template_format = 'module'"#;
-
-    /// 運行管理者 (社員) として端末ごとの記録を承認する (migration 210)。$5 = その端末。版の固定は [`APPROVE_BY_EMPLOYEE`] と同じ。
-    /// $1 tenant_id / $2 employee_id / $3 approver_employee_id / $4 updated_at / $5 device_id。0 行 = 409。
-    pub const APPROVE_DEVICE_BY_EMPLOYEE: &str = r#"UPDATE vein_device_records
-    SET approved_at = NOW(), approved_by_employee_id = $3, auto_approved = FALSE
-    WHERE tenant_id = $1 AND employee_id = $2 AND updated_at = $4 AND device_id = $5 AND approved_at IS NULL"#;
-
-    /// $3 の形式の登録の人数 (承認待ちを含む、削除済みの乗務員を除く) と、$2 employee_id がその中に既に居るか。
-    /// $1 tenant_id / $2 employee_id / $3 template_format → (COUNT, BOOL)。
+    /// chara の登録の人数 (承認待ちを含む、削除済みの乗務員を除く) と、$2 employee_id がその中に既に居るか。
+    /// $1 tenant_id / $2 employee_id → (COUNT, BOOL)。
     pub const REGISTRATION_COUNT: &str = r#"SELECT COUNT(*), COALESCE(BOOL_OR(v.employee_id = $2), FALSE)
     FROM vein_templates v
     JOIN employees e ON e.id = v.employee_id AND e.tenant_id = v.tenant_id
-    WHERE v.tenant_id = $1 AND e.deleted_at IS NULL AND v.template_format = $3"#;
+    WHERE v.tenant_id = $1 AND e.deleted_at IS NULL AND v.template_format = 'chara'"#;
+
+    /// 乗務員の旧い端末ごとの記録を消す ([`DELETE`] と同じ transaction で)。$1 tenant_id / $2 employee_id。
+    pub const DELETE_DEVICE_RECORDS: &str =
+        "DELETE FROM vein_device_records WHERE tenant_id = $1 AND employee_id = $2";
+
+    /// 乗務員のテンプレート (基) を消す。$1 tenant_id / $2 employee_id。
+    pub const DELETE: &str = "DELETE FROM vein_templates WHERE tenant_id = $1 AND employee_id = $2";
 
     /// 学習後のテンプレートの書き戻し ($4 = 読んだときの updated_at のままのときだけ)。$1 tenant_id / $2 id / $3 template。
     pub const UPDATE_LEARNED: &str = r#"UPDATE vein_templates SET template = $3, updated_at = NOW()
     WHERE tenant_id = $1 AND id = $2 AND updated_at = $4"#;
-
-    /// 端末ごとの記録を預かる (同じ端末なら差し替え)。承認済みの module の行が在る生きている乗務員にだけ足せる
-    /// (無ければ 0 行)。vein_templates の承認には触らない。
-    /// $1 tenant_id / $2 employee_id / $3 device_id / $4 record (base64) → updated_at。
-    pub const UPSERT_DEVICE_RECORD: &str = r#"INSERT INTO vein_device_records
-        (tenant_id, employee_id, device_id, record, approved_at, auto_approved, approved_by_employee_id)
-    SELECT v.tenant_id, v.employee_id, $3, $4, CASE WHEN $5 THEN NOW() END, $6, NULL::UUID FROM vein_templates v
-    JOIN employees e ON e.id = v.employee_id AND e.tenant_id = v.tenant_id
-    WHERE v.tenant_id = $1 AND v.employee_id = $2 AND e.deleted_at IS NULL
-        AND v.approved_at IS NOT NULL AND v.template_format = 'module'
-    ON CONFLICT (tenant_id, employee_id, device_id)
-    DO UPDATE SET record = EXCLUDED.record, updated_at = NOW(), approved_at = EXCLUDED.approved_at,
-        auto_approved = EXCLUDED.auto_approved, approved_by_employee_id = NULL
-    RETURNING updated_at"#;
 
     /// 端末の記録の履歴を 1 行足す (追記だけ。生きている社員だけで、居なければ 0 行)。表は alc-migrations 230。
     /// $1 tenant_id / $2 employee_id / $3 device_id / $4 kind ([`super::HISTORY_PREVIOUS`] 等) / $5 record (base64)。
@@ -532,31 +508,6 @@ pub mod sql {
     WHERE tenant_id = $1 AND employee_id = $2 AND device_id = $3 AND kind = $4
     ORDER BY created_at DESC, id DESC
     LIMIT $5"#;
-
-    /// テナントの、承認済みの module の行が在る生きている乗務員の端末ごとの記録 (1 回で全員分)。
-    /// $1 tenant_id → employee_id, device_id, record, updated_at。
-    pub const LIST_DEVICE_RECORDS: &str = r#"SELECT d.employee_id, d.device_id, d.record, d.updated_at
-    FROM vein_device_records d
-    JOIN vein_templates v ON v.tenant_id = d.tenant_id AND v.employee_id = d.employee_id
-    JOIN employees e ON e.id = d.employee_id AND e.tenant_id = d.tenant_id
-    WHERE d.tenant_id = $1 AND e.deleted_at IS NULL AND v.approved_at IS NOT NULL AND v.template_format = 'module'
-        AND d.approved_at IS NOT NULL
-    ORDER BY d.updated_at, d.id"#;
-
-    /// テナントの、`since` 以降に預かった端末ごとの記録 (生きている乗務員の分。承認待ち・自動承認・それ以外の承認済みの
-    /// どれも。預かった時刻の古い順)。承認待ちは `approved_at` が無いので、絞るのも並べるのも `updated_at`。
-    /// $1 tenant_id / $2 since (預かったのがこの時刻以降) / $3 件数の上限
-    /// → employee_id, device_id, record, updated_at, approved_at, auto_approved。
-    pub const LIST_DEVICE_RECORDS_SINCE: &str = r#"SELECT d.employee_id, d.device_id, d.record, d.updated_at, d.approved_at, d.auto_approved
-    FROM vein_device_records d
-    JOIN employees e ON e.id = d.employee_id AND e.tenant_id = d.tenant_id
-    WHERE d.tenant_id = $1 AND e.deleted_at IS NULL AND d.updated_at >= $2
-    ORDER BY d.updated_at, d.id
-    LIMIT $3"#;
-
-    /// 乗務員の端末ごとの記録を消す ([`DELETE`] と同じ transaction で)。$1 tenant_id / $2 employee_id。
-    pub const DELETE_DEVICE_RECORDS: &str =
-        "DELETE FROM vein_device_records WHERE tenant_id = $1 AND employee_id = $2";
 
     /// 認証ログの撮影と状態を 1 行足す (生きている乗務員だけ。居なければ 0 行)。
     /// $1 id / $2 tenant_id / $3 employee_id / $4 device_id / $5 firmware / $6 module_result / $7 module_slot /
@@ -630,9 +581,6 @@ pub mod sql {
 
     /// 90 日より古い照合・覚えの確かめの行を消す (テナントをまたぐ。SECURITY DEFINER の関数)。消した行数 (2 表の合計) を返す。
     pub const PURGE_MATCH_EVENTS: &str = "SELECT alc_api.vein_match_events_purge()";
-
-    /// 乗務員のテンプレートを消す。$1 tenant_id / $2 employee_id。
-    pub const DELETE: &str = "DELETE FROM vein_templates WHERE tenant_id = $1 AND employee_id = $2";
 
     /// 生きている社員の氏名 ($2 の id のうち、そのテナントに居る人だけ)。$1 tenant_id / $2 UUID[] → id, name。
     pub const EMPLOYEE_NAMES: &str = "SELECT e.id, e.name FROM employees e \
@@ -735,51 +683,6 @@ pub mod sql {
     ORDER BY (n.device_id = $4) DESC, n.notified_at DESC, n.id
     LIMIT 1"#;
 
-    /// (乗務員, 端末) の効いている「本を抜いた記録」を元に戻す (`reverted_at` を入れる。無ければ 0 行)。
-    /// 新しい行を入れる前 ([`INSERT_RECORD_TRIM`]) と、その端末で登録し直したときに流す。
-    /// $1 tenant_id / $2 employee_id / $3 device_id。表は alc-migrations 224
-    pub const REVERT_ACTIVE_RECORD_TRIM: &str = r#"UPDATE vein_record_trims SET reverted_at = NOW()
-    WHERE tenant_id = $1 AND employee_id = $2 AND device_id = $3 AND reverted_at IS NULL"#;
-
-    /// 本を抜いた記録を入れる (生きている社員だけ。居なければ 0 行)。先に [`REVERT_ACTIVE_RECORD_TRIM`] を流す
-    /// (効いている行は組ごとに 1 つ)。$1 tenant_id / $2 employee_id / $3 device_id / $4 removed_indexes (INT[]) /
-    /// $5 trimmed_record / $6 created_by_user_id
-    /// → id, employee_id, device_id, removed_indexes, trimmed_record, created_at, created_by_user_id。
-    pub const INSERT_RECORD_TRIM: &str = r#"INSERT INTO vein_record_trims
-        (tenant_id, employee_id, device_id, removed_indexes, trimmed_record, created_by_user_id)
-    SELECT e.tenant_id, e.id, $3, $4, $5, $6 FROM employees e
-    WHERE e.tenant_id = $1 AND e.id = $2 AND e.deleted_at IS NULL
-    RETURNING id, employee_id, device_id, removed_indexes, trimmed_record, created_at, created_by_user_id"#;
-
-    /// 本を抜いた記録を 1 つ元に戻す (効いているときだけ)。$1 tenant_id / $2 id。0 行 = 無いか、もう戻した。
-    pub const REVERT_RECORD_TRIM: &str = r#"UPDATE vein_record_trims SET reverted_at = NOW()
-    WHERE tenant_id = $1 AND id = $2 AND reverted_at IS NULL"#;
-
-    /// 端末 $2 で効いている「本を抜いた記録」(生きている社員の分。古い順)。
-    /// $1 tenant_id / $2 device_id
-    /// → id, employee_id, device_id, removed_indexes, trimmed_record, created_at, created_by_user_id。
-    pub const RECORD_TRIMS_ON_DEVICE: &str = r#"SELECT t.id, t.employee_id, t.device_id, t.removed_indexes, t.trimmed_record, t.created_at, t.created_by_user_id
-    FROM vein_record_trims t
-    JOIN employees e ON e.id = t.employee_id AND e.tenant_id = t.tenant_id
-    WHERE t.tenant_id = $1 AND t.device_id = $2 AND t.reverted_at IS NULL AND e.deleted_at IS NULL
-    ORDER BY t.created_at, t.id"#;
-
-    /// テナント全体の、効いている「本を抜いた記録」(生きている社員の分。古い順)。
-    /// $1 tenant_id → [`RECORD_TRIMS_ON_DEVICE`] と同じ列。
-    pub const RECORD_TRIMS_OF_TENANT: &str = r#"SELECT t.id, t.employee_id, t.device_id, t.removed_indexes, t.trimmed_record, t.created_at, t.created_by_user_id
-    FROM vein_record_trims t
-    JOIN employees e ON e.id = t.employee_id AND e.tenant_id = t.tenant_id
-    WHERE t.tenant_id = $1 AND t.reverted_at IS NULL AND e.deleted_at IS NULL
-    ORDER BY t.created_at, t.id"#;
-
-    /// 乗務員 $2 について、効いている「本を抜いた記録」を端末ごとに (生きている社員の分。古い順)。
-    /// $1 tenant_id / $2 employee_id → [`RECORD_TRIMS_ON_DEVICE`] と同じ列。
-    pub const RECORD_TRIMS_OF_EMPLOYEE: &str = r#"SELECT t.id, t.employee_id, t.device_id, t.removed_indexes, t.trimmed_record, t.created_at, t.created_by_user_id
-    FROM vein_record_trims t
-    JOIN employees e ON e.id = t.employee_id AND e.tenant_id = t.tenant_id
-    WHERE t.tenant_id = $1 AND t.employee_id = $2 AND t.reverted_at IS NULL AND e.deleted_at IS NULL
-    ORDER BY t.created_at, t.id"#;
-
     /// 端末が書き直したことの報告を (テナント, 端末, 乗務員) ごとに 1 行だけ持つ (生きている社員だけ。居なければ 0 行)。
     /// $1 tenant_id / $2 device_id / $3 employee_id / $4 slot / $5 record_hash / $6 record_updated_at / $7 written_at。表は alc-migrations 241
     pub const UPSERT_SYNC_REPORT: &str = r#"INSERT INTO vein_device_sync_reports
@@ -797,13 +700,248 @@ pub mod sql {
     WHERE r.tenant_id = $1 AND r.employee_id = $2
     ORDER BY r.device_id"#;
 
-    /// テナントの効いている「本を抜いた記録」の一覧 (生きている社員の分。新しい順。記録は返さない)。
-    /// $1 tenant_id → id, employee_id, name, device_id, removed_indexes, created_at, created_by_user_id。
-    pub const LIST_RECORD_TRIMS: &str = r#"SELECT t.id, t.employee_id, e.name, t.device_id, t.removed_indexes, t.created_at, t.created_by_user_id
-    FROM vein_record_trims t
+    // ---- 世代 (vein_record_generations / vein_generation_trims / vein_generation_notes、alc-migrations 243) ----
+    // 世代の行の列の並び (GEN_COLS): id, employee_id, generation, record, entry_count, registered_device_id, status, origin,
+    // approval_kind, approved_at, revoked_at, revoke_reason, created_at, content_version,
+    // 効いている印の id, removed_indexes, trimmed_record, 印の created_at, created_by_user_id (印が無ければ 5 つとも NULL)。
+
+    /// 配る世代: 乗務員ごとに、承認済みで一番番号が大きい世代と、それより新しい承認待ちの世代 (承認済みが無ければ承認待ち全部)。
+    /// 承認済みより古い承認待ちは配らないので引かない。削除済みの乗務員を除く、乗務員・番号の順。
+    /// $1 tenant_id / $2 employee_id (NULL なら全員) → GEN_COLS。
+    pub const SERVABLE_GENERATIONS: &str = r#"SELECT g.id, g.employee_id, g.generation, g.record, g.entry_count, g.registered_device_id, g.status, g.origin,
+        g.approval_kind, g.approved_at, g.revoked_at, g.revoke_reason, g.created_at, g.content_version,
+        t.id, t.removed_indexes, t.trimmed_record, t.created_at, t.created_by_user_id
+    FROM vein_record_generations g
+    JOIN employees e ON e.id = g.employee_id AND e.tenant_id = g.tenant_id
+    LEFT JOIN vein_generation_trims t ON t.tenant_id = g.tenant_id AND t.generation_id = g.id AND t.reverted_at IS NULL
+    LEFT JOIN (
+        SELECT a.employee_id, MAX(a.generation) AS latest
+        FROM vein_record_generations a
+        WHERE a.tenant_id = $1 AND a.status = 'approved'
+        GROUP BY a.employee_id
+    ) l ON l.employee_id = g.employee_id
+    WHERE g.tenant_id = $1 AND e.deleted_at IS NULL AND ($2::uuid IS NULL OR g.employee_id = $2)
+        AND ((g.status = 'approved' AND g.generation = l.latest)
+          OR (g.status = 'pending' AND g.generation > COALESCE(l.latest, 0)))
+    ORDER BY g.employee_id, g.generation"#;
+
+    /// 承認済みの世代 (取り消していない全部。見比べる相手)。$1 tenant_id → GEN_COLS。乗務員・番号の順。
+    pub const APPROVED_GENERATIONS: &str = r#"SELECT g.id, g.employee_id, g.generation, g.record, g.entry_count, g.registered_device_id, g.status, g.origin,
+        g.approval_kind, g.approved_at, g.revoked_at, g.revoke_reason, g.created_at, g.content_version,
+        t.id, t.removed_indexes, t.trimmed_record, t.created_at, t.created_by_user_id
+    FROM vein_record_generations g
+    JOIN employees e ON e.id = g.employee_id AND e.tenant_id = g.tenant_id
+    LEFT JOIN vein_generation_trims t ON t.tenant_id = g.tenant_id AND t.generation_id = g.id AND t.reverted_at IS NULL
+    WHERE g.tenant_id = $1 AND e.deleted_at IS NULL AND g.status = 'approved'
+    ORDER BY g.employee_id, g.generation"#;
+
+    /// 乗務員 1 人の世代の全部 (取り消しも)。新しい順。$1 tenant_id / $2 employee_id → GEN_COLS。
+    pub const GENERATIONS_OF_EMPLOYEE: &str = r#"SELECT g.id, g.employee_id, g.generation, g.record, g.entry_count, g.registered_device_id, g.status, g.origin,
+        g.approval_kind, g.approved_at, g.revoked_at, g.revoke_reason, g.created_at, g.content_version,
+        t.id, t.removed_indexes, t.trimmed_record, t.created_at, t.created_by_user_id
+    FROM vein_record_generations g
+    JOIN employees e ON e.id = g.employee_id AND e.tenant_id = g.tenant_id
+    LEFT JOIN vein_generation_trims t ON t.tenant_id = g.tenant_id AND t.generation_id = g.id AND t.reverted_at IS NULL
+    WHERE g.tenant_id = $1 AND g.employee_id = $2 AND e.deleted_at IS NULL
+    ORDER BY g.generation DESC"#;
+
+    /// 世代 1 つ (取り消しも)。$1 tenant_id / $2 generation_id → GEN_COLS。
+    pub const GENERATION_BY_ID: &str = r#"SELECT g.id, g.employee_id, g.generation, g.record, g.entry_count, g.registered_device_id, g.status, g.origin,
+        g.approval_kind, g.approved_at, g.revoked_at, g.revoke_reason, g.created_at, g.content_version,
+        t.id, t.removed_indexes, t.trimmed_record, t.created_at, t.created_by_user_id
+    FROM vein_record_generations g
+    JOIN employees e ON e.id = g.employee_id AND e.tenant_id = g.tenant_id
+    LEFT JOIN vein_generation_trims t ON t.tenant_id = g.tenant_id AND t.generation_id = g.id AND t.reverted_at IS NULL
+    WHERE g.tenant_id = $1 AND g.id = $2 AND e.deleted_at IS NULL"#;
+
+    /// `since` 以降に作った世代 (承認待ち・承認済み・取り消しのどれも。作った時刻の古い順)。
+    /// $1 tenant_id / $2 since / $3 件数の上限 → GEN_COLS。
+    pub const GENERATIONS_SINCE: &str = r#"SELECT g.id, g.employee_id, g.generation, g.record, g.entry_count, g.registered_device_id, g.status, g.origin,
+        g.approval_kind, g.approved_at, g.revoked_at, g.revoke_reason, g.created_at, g.content_version,
+        t.id, t.removed_indexes, t.trimmed_record, t.created_at, t.created_by_user_id
+    FROM vein_record_generations g
+    JOIN employees e ON e.id = g.employee_id AND e.tenant_id = g.tenant_id
+    LEFT JOIN vein_generation_trims t ON t.tenant_id = g.tenant_id AND t.generation_id = g.id AND t.reverted_at IS NULL
+    WHERE g.tenant_id = $1 AND e.deleted_at IS NULL AND g.created_at >= $2
+    ORDER BY g.created_at, g.id
+    LIMIT $3"#;
+
+    /// 同じ端末 (端末が分からない登録どうしも同じ扱い) で前に登録した承認待ちの世代を取り消す (次の登録で置き換わった)。
+    /// $1 tenant_id / $2 employee_id / $3 device_id (NULL = 端末が分からない) / $4 今作った世代 (取り消さない)。
+    pub const REPLACE_PENDING_OF_DEVICE: &str = r#"UPDATE vein_record_generations
+    SET status = 'revoked', revoked_at = NOW(), revoke_reason = 'replaced'
+    WHERE tenant_id = $1 AND employee_id = $2 AND registered_device_id IS NOT DISTINCT FROM $3 AND status = 'pending' AND id <> $4"#;
+
+    /// 新しい世代を足す (生きている乗務員だけ。番号はその人の今の最大の次)。
+    /// $1 tenant_id / $2 employee_id / $3 record / $4 record_hash / $5 entry_count / $6 registered_device_id /
+    /// $7 status (`pending` か `approved`) / $8 origin / $9 approval_kind (承認待ちなら NULL) → id, generation, content_version。
+    pub const INSERT_GENERATION: &str = r#"INSERT INTO vein_record_generations
+        (tenant_id, employee_id, generation, record, record_hash, entry_count, registered_device_id, status, origin,
+         approval_kind, approved_at)
+    SELECT e.tenant_id, e.id,
+        COALESCE((SELECT MAX(g.generation) FROM vein_record_generations g
+                   WHERE g.tenant_id = e.tenant_id AND g.employee_id = e.id), 0) + 1,
+        $3, $4, $5, $6, $7, $8, $9, CASE WHEN $7 = 'approved' THEN NOW() END
+    FROM employees e
+    WHERE e.tenant_id = $1 AND e.id = $2 AND e.deleted_at IS NULL
+    RETURNING id, generation, content_version"#;
+
+    /// 世代の id で承認する (承認待ちか、取り消した世代の承認し直し。取り消しの跡は消す)。
+    /// $1 tenant_id / $2 generation_id / $3 approval_kind / $4 approved_by_user_id / $5 approved_by_employee_id → employee_id。0 行 = 409。
+    pub const APPROVE_GENERATION_BY_ID: &str = r#"UPDATE vein_record_generations
+    SET status = 'approved', approval_kind = $3, approved_at = NOW(), approved_by_user_id = $4, approved_by_employee_id = $5,
+        revoked_at = NULL, revoked_by_user_id = NULL, revoke_reason = NULL
+    WHERE tenant_id = $1 AND id = $2 AND status IN ('pending', 'revoked')
+    RETURNING employee_id"#;
+
+    /// 人と版で承認する (古い画面の承認。承認待ちだけ)。$6 = 端末 (NULL なら端末は見ない)。
+    /// $1 tenant_id / $2 employee_id / $3 approval_kind / $4 approved_by_user_id / $5 approved_by_employee_id / $6 content_version /
+    /// $7 registered_device_id → employee_id。0 行 = 409。
+    pub const APPROVE_GENERATION_BY_VERSION: &str = r#"UPDATE vein_record_generations
+    SET status = 'approved', approval_kind = $3, approved_at = NOW(), approved_by_user_id = $4, approved_by_employee_id = $5
+    WHERE tenant_id = $1 AND employee_id = $2 AND content_version = $6 AND status = 'pending'
+        AND ($7::text IS NULL OR registered_device_id = $7)
+    RETURNING employee_id"#;
+
+    /// 承認者 $2 の検査。生きている社員が居なければ 0 行。居れば (`role` に manager か admin を含むか,
+    /// 自分の記録 (世代) が承認済みか)。$1 tenant_id / $2 approver_employee_id → (BOOL, BOOL)。
+    pub const APPROVER_CHECK: &str = r#"SELECT COALESCE(e.role && ARRAY['manager', 'admin']::TEXT[], FALSE),
+        EXISTS (SELECT 1 FROM vein_record_generations g
+            WHERE g.tenant_id = e.tenant_id AND g.employee_id = e.id AND g.status = 'approved')
+    FROM employees e
+    WHERE e.tenant_id = $1 AND e.id = $2 AND e.deleted_at IS NULL"#;
+
+    /// 世代の取り消しの前の検査。$1 tenant_id / $2 generation_id → (status, ほかに承認済みの世代が在るか)。無ければ 0 行。
+    pub const REVOKE_CHECK: &str = r#"SELECT g.status,
+        EXISTS (SELECT 1 FROM vein_record_generations o
+            WHERE o.tenant_id = g.tenant_id AND o.employee_id = g.employee_id AND o.status = 'approved' AND o.id <> g.id)
+    FROM vein_record_generations g
+    WHERE g.tenant_id = $1 AND g.id = $2"#;
+
+    /// 世代を取り消す (承認待ちか承認済みのとき)。$1 tenant_id / $2 generation_id / $3 revoked_by_user_id / $4 reason
+    /// (`manual` / `rollback`)。
+    pub const REVOKE_GENERATION: &str = r#"UPDATE vein_record_generations
+    SET status = 'revoked', revoked_at = NOW(), revoked_by_user_id = $3, revoke_reason = $4
+    WHERE tenant_id = $1 AND id = $2 AND status IN ('pending', 'approved')"#;
+
+    /// 承認待ちの世代の一覧 (削除済みの乗務員を除く、古い順)。記録の中身は返さない。
+    /// $1 tenant_id → employee_id, name, content_version, registered_device_id, id, generation。
+    pub const LIST_PENDING_GENERATIONS: &str = r#"SELECT g.employee_id, e.name, g.content_version, g.registered_device_id, g.id, g.generation
+    FROM vein_record_generations g
+    JOIN employees e ON e.id = g.employee_id AND e.tenant_id = g.tenant_id
+    WHERE g.tenant_id = $1 AND e.deleted_at IS NULL AND g.status = 'pending'
+    ORDER BY g.content_version, g.employee_id"#;
+
+    /// 承認待ち ($2 = false) か承認済み ($2 = true) の一覧 (削除済みの乗務員を除く、古い順)。記録は返さない。
+    /// chara の行 (`vein_templates`) と、module の世代 (承認済みは人ごとに配る世代 1 つ、承認待ちは世代ごと)。
+    /// $1 tenant_id / $2 承認済みか → employee_id, updated_at (世代なら content_version), 印の removed_indexes, 印の時刻, 印の管理者。
+    pub const LIST_BY_APPROVAL: &str = r#"SELECT v.employee_id, v.updated_at, NULL::INT[] AS removed, NULL::TIMESTAMPTZ AS trimmed_at, NULL::UUID AS trimmed_by
+    FROM vein_templates v
+    JOIN employees e ON e.id = v.employee_id AND e.tenant_id = v.tenant_id
+    WHERE v.tenant_id = $1 AND e.deleted_at IS NULL AND (v.approved_at IS NOT NULL) = $2 AND v.template_format = 'chara'
+    UNION ALL
+    SELECT g.employee_id, g.content_version, t.removed_indexes, t.created_at, t.created_by_user_id
+    FROM vein_record_generations g
+    JOIN employees e ON e.id = g.employee_id AND e.tenant_id = g.tenant_id
+    LEFT JOIN vein_generation_trims t ON t.tenant_id = g.tenant_id AND t.generation_id = g.id AND t.reverted_at IS NULL
+    WHERE g.tenant_id = $1 AND e.deleted_at IS NULL
+        AND ((NOT $2 AND g.status = 'pending')
+          OR ($2 AND g.status = 'approved' AND g.generation = (
+                SELECT MAX(a.generation) FROM vein_record_generations a
+                WHERE a.tenant_id = g.tenant_id AND a.employee_id = g.employee_id AND a.status = 'approved')))
+    ORDER BY 2, 1"#;
+
+    /// module の登録の人数 (取り消しだけの人と削除済みの乗務員を除く) と、$2 employee_id がその中に既に居るか。
+    /// $1 tenant_id / $2 employee_id → (COUNT, BOOL)。
+    pub const REGISTRATION_COUNT_MODULE: &str = r#"SELECT COUNT(DISTINCT g.employee_id), COALESCE(BOOL_OR(g.employee_id = $2), FALSE)
+    FROM vein_record_generations g
+    JOIN employees e ON e.id = g.employee_id AND e.tenant_id = g.tenant_id
+    WHERE g.tenant_id = $1 AND e.deleted_at IS NULL AND g.status <> 'revoked'"#;
+
+    /// 乗務員の世代を消す (印・備考は外部キーの CASCADE で消える)。$1 tenant_id / $2 employee_id。
+    pub const DELETE_GENERATIONS: &str =
+        "DELETE FROM vein_record_generations WHERE tenant_id = $1 AND employee_id = $2";
+
+    /// 世代が印を付けられるか (取り消しでない、生きている乗務員)。$1 tenant_id / $2 generation_id → employee_id。
+    pub const TRIMMABLE_GENERATION: &str = r#"SELECT g.employee_id FROM vein_record_generations g
+    JOIN employees e ON e.id = g.employee_id AND e.tenant_id = g.tenant_id
+    WHERE g.tenant_id = $1 AND g.id = $2 AND e.deleted_at IS NULL AND g.status <> 'revoked'"#;
+
+    /// 世代で効いている印を戻す。$1 tenant_id / $2 generation_id / $3 reverted_by_user_id。
+    pub const REVERT_ACTIVE_GENERATION_TRIM: &str = r#"UPDATE vein_generation_trims
+    SET reverted_at = NOW(), reverted_by_user_id = $3
+    WHERE tenant_id = $1 AND generation_id = $2 AND reverted_at IS NULL"#;
+
+    /// 印を付ける。$1 tenant_id / $2 generation_id / $3 employee_id / $4 removed_indexes / $5 trimmed_record / $6 trimmed_hash /
+    /// $7 created_by_user_id → id, created_at。
+    pub const INSERT_GENERATION_TRIM: &str = r#"INSERT INTO vein_generation_trims
+        (tenant_id, generation_id, employee_id, removed_indexes, trimmed_record, trimmed_hash, created_by_user_id)
+    VALUES ($1, $2, $3, $4, $5, $6, $7)
+    RETURNING id, created_at"#;
+
+    /// 印の id で戻す (効いているものだけ)。$1 tenant_id / $2 trim_id / $3 reverted_by_user_id → generation_id。
+    pub const REVERT_GENERATION_TRIM: &str = r#"UPDATE vein_generation_trims
+    SET reverted_at = NOW(), reverted_by_user_id = $3
+    WHERE tenant_id = $1 AND id = $2 AND reverted_at IS NULL
+    RETURNING generation_id"#;
+
+    /// 印を付ける・戻すたびに、端末が書き直すよう世代の版を進める。$1 tenant_id / $2 generation_id。
+    pub const BUMP_GENERATION_VERSION: &str = r#"UPDATE vein_record_generations SET content_version = NOW()
+    WHERE tenant_id = $1 AND id = $2"#;
+
+    /// 効いている印の一覧 (生きている乗務員の、取り消していない世代。新しい順。記録は返さない)。
+    /// $1 tenant_id → id, employee_id, name, generation_id, generation, registered_device_id, removed_indexes, created_at, created_by_user_id。
+    pub const LIST_GENERATION_TRIMS: &str = r#"SELECT t.id, t.employee_id, e.name, g.id, g.generation, g.registered_device_id,
+        t.removed_indexes, t.created_at, t.created_by_user_id
+    FROM vein_generation_trims t
+    JOIN vein_record_generations g ON g.tenant_id = t.tenant_id AND g.id = t.generation_id
     JOIN employees e ON e.id = t.employee_id AND e.tenant_id = t.tenant_id
-    WHERE t.tenant_id = $1 AND t.reverted_at IS NULL AND e.deleted_at IS NULL
+    WHERE t.tenant_id = $1 AND t.reverted_at IS NULL AND e.deleted_at IS NULL AND g.status <> 'revoked'
     ORDER BY t.created_at DESC, t.id"#;
+
+    /// 備考を足す (生きている乗務員の世代だけ)。$1 tenant_id / $2 generation_id / $3 body / $4 tags / $5 author_user_id
+    /// → id, created_at, employee_id, generation。
+    pub const INSERT_GENERATION_NOTE: &str = r#"INSERT INTO vein_generation_notes
+        (tenant_id, generation_id, employee_id, body, tags, author_user_id)
+    SELECT g.tenant_id, g.id, g.employee_id, $3, $4, $5
+    FROM vein_record_generations g
+    JOIN employees e ON e.id = g.employee_id AND e.tenant_id = g.tenant_id
+    WHERE g.tenant_id = $1 AND g.id = $2 AND e.deleted_at IS NULL
+    RETURNING id, created_at, employee_id, (SELECT x.generation FROM vein_record_generations x WHERE x.tenant_id = $1 AND x.id = $2)"#;
+
+    /// 世代の備考 (取り下げも。古い順)。$1 tenant_id / $2 generation_id
+    /// → id, generation_id, employee_id, generation, body, tags, author_user_id, created_at, retracted_at, retracted_by_user_id。
+    pub const LIST_GENERATION_NOTES: &str = r#"SELECT n.id, n.generation_id, n.employee_id, g.generation, n.body, n.tags, n.author_user_id,
+        n.created_at, n.retracted_at, n.retracted_by_user_id
+    FROM vein_generation_notes n
+    JOIN vein_record_generations g ON g.tenant_id = n.tenant_id AND g.id = n.generation_id
+    WHERE n.tenant_id = $1 AND n.generation_id = $2
+    ORDER BY n.created_at, n.id"#;
+
+    /// 備考の検索 (取り下げを除く。新しい順)。$2 = 本文の部分一致 (LIKE 用に `%` `_` `\` を逃がした語。NULL なら見ない) /
+    /// $3 = タグ (NULL なら見ない) / $4 = 乗務員 (NULL なら見ない) / $5 = 件数。列は [`LIST_GENERATION_NOTES`] と同じ。
+    pub const SEARCH_GENERATION_NOTES: &str = r#"SELECT n.id, n.generation_id, n.employee_id, g.generation, n.body, n.tags, n.author_user_id,
+        n.created_at, n.retracted_at, n.retracted_by_user_id
+    FROM vein_generation_notes n
+    JOIN vein_record_generations g ON g.tenant_id = n.tenant_id AND g.id = n.generation_id
+    JOIN employees e ON e.id = n.employee_id AND e.tenant_id = n.tenant_id
+    WHERE n.tenant_id = $1 AND e.deleted_at IS NULL AND n.retracted_at IS NULL
+        AND ($2::text IS NULL OR n.body ILIKE '%' || $2 || '%')
+        AND ($3::text IS NULL OR $3 = ANY(n.tags))
+        AND ($4::uuid IS NULL OR n.employee_id = $4)
+    ORDER BY n.created_at DESC, n.id
+    LIMIT $5"#;
+
+    /// 備考を取り下げる (取り下げていないものだけ)。$1 tenant_id / $2 note_id / $3 retracted_by_user_id。
+    pub const RETRACT_GENERATION_NOTE: &str = r#"UPDATE vein_generation_notes
+    SET retracted_at = NOW(), retracted_by_user_id = $3
+    WHERE tenant_id = $1 AND id = $2 AND retracted_at IS NULL"#;
+
+    /// 乗務員 1 人の世代ごとの備考の件数 (取り下げを除く)。$1 tenant_id / $2 employee_id → generation_id, 件数。
+    pub const GENERATION_NOTE_COUNTS: &str = r#"SELECT n.generation_id, COUNT(*)
+    FROM vein_generation_notes n
+    WHERE n.tenant_id = $1 AND n.employee_id = $2 AND n.retracted_at IS NULL
+    GROUP BY n.generation_id"#;
 }
 
 /// wasm32 (Workers) でも `Send + Sync` を外さない: routes の axum handler と
@@ -824,50 +962,6 @@ pub trait VeinTemplatesRepository: Send + Sync {
     /// テナントの承認済みの `format` のテンプレート (削除済みの乗務員を除く)。並びは登録順。
     async fn list(&self, tenant_id: Uuid, format: &str) -> Result<Vec<VeinTemplateRow>, DbError>;
 
-    /// `approved` = false なら承認待ち、true なら承認済みの一覧 (古い順)。
-    async fn list_by_approval(
-        &self,
-        tenant_id: Uuid,
-        approved: bool,
-    ) -> Result<Vec<ApprovalItem>, DbError>;
-
-    /// 承認する。`updated_at` が一致し承認待ちのときだけ承認して `Ok(true)`、そうでなければ `Ok(false)` (409 に写す)。
-    /// `device_id` があればその端末の記録 (`vein_device_records`) を承認する (`approved_by` は残らない)。
-    async fn approve(
-        &self,
-        tenant_id: Uuid,
-        employee_id: Uuid,
-        approved_by: Uuid,
-        updated_at: DateTime<Utc>,
-        device_id: Option<&str>,
-    ) -> Result<bool, DbError>;
-
-    /// テナントの承認待ちの module の記録の一覧 (古い順。記録の中身は含めない)。
-    async fn list_pending_modules(
-        &self,
-        tenant_id: Uuid,
-    ) -> Result<Vec<PendingModuleItem>, DbError>;
-
-    /// 運行管理者 (社員) として承認する。承認者の検査 (生きている社員・manager か admin・自分の module の記録が承認済み)
-    /// と書き込みを 1 つの transaction で行う。`employee_id == approver_employee_id` の拒否は呼び手の仕事。
-    async fn approve_by_employee(
-        &self,
-        tenant_id: Uuid,
-        employee_id: Uuid,
-        approver_employee_id: Uuid,
-        updated_at: DateTime<Utc>,
-        device_id: Option<&str>,
-    ) -> Result<ApproveByEmployee, DbError>;
-
-    /// `format` の登録の人数 (承認待ちを含み、削除済みの乗務員を除く) と、
-    /// `employee_id` がその中に既に居るか (居れば PUT は上書きで人数が増えない)。
-    async fn registration_count(
-        &self,
-        tenant_id: Uuid,
-        employee_id: Uuid,
-        format: &str,
-    ) -> Result<(i64, bool), DbError>;
-
     /// 学習後のテンプレートを書き戻す。読んだときの `updated_at` のままのときだけ書き、
     /// 間に登録し直し・別の照合の書き戻しが入っていたら何もしない (`Ok(false)`)。
     async fn update_learned(
@@ -877,29 +971,6 @@ pub trait VeinTemplatesRepository: Send + Sync {
         template: &str,
         read_updated_at: DateTime<Utc>,
     ) -> Result<bool, DbError>;
-
-    /// 端末 `device_id` で撮った module の記録を預かる (1 乗務員 1 端末 1 行、同じ端末なら差し替え)。
-    /// `Ok(None)` = 承認済みの module の行が在る生きている乗務員が居ない (409 に写す)。
-    async fn upsert_device_record(
-        &self,
-        tenant_id: Uuid,
-        employee_id: Uuid,
-        device_id: &str,
-        record: &str,
-        approval: DeviceApproval,
-    ) -> Result<Option<DateTime<Utc>>, DbError>;
-
-    /// 端末 `device_id` の記録を `record` に入れ替える (承認済みとして預ける)。同じ transaction で、入れ替える前に
-    /// 配っていた記録 `previous` を履歴 (`vein_device_record_history`、kind = [`HISTORY_PREVIOUS`]) に 1 行足す。
-    /// `Ok(None)` = 承認済みの module の行が在る生きている乗務員が居ない (何も書かない。409 に写す)。
-    async fn replace_device_record(
-        &self,
-        tenant_id: Uuid,
-        employee_id: Uuid,
-        device_id: &str,
-        previous: &str,
-        record: &str,
-    ) -> Result<Option<DateTime<Utc>>, DbError>;
 
     /// 端末 `device_id` の記録の履歴に、`rows` (kind, 記録) を 1 行ずつ足す (1 transaction。生きている社員でなければ何も足さない)。
     async fn append_device_record_history(
@@ -919,20 +990,6 @@ pub trait VeinTemplatesRepository: Send + Sync {
         kind: &'static str,
         limit: i64,
     ) -> Result<Vec<String>, DbError>;
-
-    /// テナントの端末ごとの記録 (承認済みの module の行が在る乗務員の、承認済みの分。古い順)。
-    async fn list_device_records(&self, tenant_id: Uuid) -> Result<Vec<DeviceRecordRow>, DbError>;
-
-    /// テナントの、`since` 以降に預かった端末ごとの記録 (承認待ちも含む。預かった時刻の古い順に最大 `limit` 件)。
-    async fn list_device_records_since(
-        &self,
-        tenant_id: Uuid,
-        since: DateTime<Utc>,
-        limit: i64,
-    ) -> Result<Vec<DeviceRecordStateRow>, DbError>;
-
-    /// 乗務員のテンプレート (と端末ごとの記録) を消す。`Ok(false)` = 登録が無い。
-    async fn delete(&self, tenant_id: Uuid, employee_id: Uuid) -> Result<bool, DbError>;
 
     /// 認証ログの撮影と状態を足し、同じ transaction で最初の判定 (method ごとに 1 行) も足す。`Ok(false)` = 生きている乗務員が居ない
     /// (何も書かない。404 に写す)。
@@ -1025,33 +1082,6 @@ pub trait VeinTemplatesRepository: Send + Sync {
         enrolling_capture: Option<&str>,
     ) -> Result<CollisionNotice, DbError>;
 
-    /// 承認済みの module の基の記録 1 行 (生きている乗務員。無ければ `None`)。
-    async fn base_record(
-        &self,
-        tenant_id: Uuid,
-        employee_id: Uuid,
-    ) -> Result<Option<BaseRecord>, DbError>;
-
-    /// 基の記録を、本を抜いた後の記録 `trimmed_record` に書き換える (元の記録は退避。`updated_at` を進める)。
-    /// `expected_updated_at` は [`Self::base_record`] で読んだ版。`Ok(None)` = 版が違う (登録し直された・他で抜かれた) か、
-    /// 承認済みの module の行が無い。返すのは (新しい updated_at, 抜いた時刻)。
-    async fn base_trim(
-        &self,
-        tenant_id: Uuid,
-        employee_id: Uuid,
-        expected_updated_at: DateTime<Utc>,
-        trimmed_record: &str,
-        removed_indexes: &[i32],
-        trimmed_by_user_id: Uuid,
-    ) -> Result<Option<(DateTime<Utc>, DateTime<Utc>)>, DbError>;
-
-    /// 基の記録を、退避した元の記録に戻す。`Ok(None)` = 抜いていない。返すのは新しい updated_at。
-    async fn base_trim_revert(
-        &self,
-        tenant_id: Uuid,
-        employee_id: Uuid,
-    ) -> Result<Option<DateTime<Utc>>, DbError>;
-
     /// A (`enrolling_employee_id`) が B (`colliding_employee_id`) と重複したときに撮った 1 本入りの記録 (端末 `device_id` の分を先に)。無ければ `None`。
     async fn enrolling_capture(
         &self,
@@ -1060,50 +1090,6 @@ pub trait VeinTemplatesRepository: Send + Sync {
         colliding_employee_id: Uuid,
         device_id: &str,
     ) -> Result<Option<String>, DbError>;
-
-    /// 本を抜いた記録を入れる (効いている行があれば元に戻してから、1 transaction で)。
-    /// `Ok(None)` = 生きている社員が居ない (404 に写す)。
-    async fn create_record_trim(
-        &self,
-        tenant_id: Uuid,
-        employee_id: Uuid,
-        device_id: &str,
-        removed_indexes: &[i32],
-        trimmed_record: &str,
-        created_by_user_id: Uuid,
-    ) -> Result<Option<RecordTrimRow>, DbError>;
-
-    /// 本を抜いた記録を 1 つ元に戻す。`Ok(false)` = 無いか、もう戻した。
-    async fn revert_record_trim(&self, tenant_id: Uuid, id: Uuid) -> Result<bool, DbError>;
-
-    /// その端末で登録し直した乗務員の、効いている「本を抜いた記録」を元に戻す (無ければ何もしない)。
-    async fn revert_active_record_trim(
-        &self,
-        tenant_id: Uuid,
-        employee_id: Uuid,
-        device_id: &str,
-    ) -> Result<(), DbError>;
-
-    /// 端末 `device_id` で効いている「本を抜いた記録」(生きている社員だけ。古い順)。
-    async fn record_trims_on_device(
-        &self,
-        tenant_id: Uuid,
-        device_id: &str,
-    ) -> Result<Vec<RecordTrimRow>, DbError>;
-
-    /// テナントの効いている「本を抜いた記録」の一覧 (新しい順。記録は返さない)。
-    async fn list_record_trims(&self, tenant_id: Uuid) -> Result<Vec<RecordTrimItem>, DbError>;
-
-    /// テナント全体の、効いている「本を抜いた記録」(記録つき。生きている社員だけ。古い順)。
-    /// 端末へ配る記録を選ぶとき、引き継ぎ元の端末の印も見るために全端末ぶんを 1 回で引く。
-    async fn record_trims_of_tenant(&self, tenant_id: Uuid) -> Result<Vec<RecordTrimRow>, DbError>;
-
-    /// 乗務員 `employee_id` について、効いている「本を抜いた記録」を端末ごとに (古い順)。
-    async fn record_trims_of_employee(
-        &self,
-        tenant_id: Uuid,
-        employee_id: Uuid,
-    ) -> Result<Vec<RecordTrimRow>, DbError>;
 
     /// 端末が記録を書き直した報告を預かる ((テナント, 端末, 乗務員) ごとに最後の 1 行。上書き)。
     /// `Ok(false)` = 生きている社員が居ない (404 に写す)。
@@ -1191,4 +1177,166 @@ pub trait VeinTemplatesRepository: Send + Sync {
         employee_id: Uuid,
         device_id: &str,
     ) -> Result<(), DbError>;
+
+    /// 承認する (chara の行だけ。module の世代は [`Self::approve_generation`])。`updated_at` が一致し承認待ちのときだけ
+    /// 承認して `Ok(true)`、そうでなければ `Ok(false)` (409 に写す)。
+    async fn approve(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+        approved_by: Uuid,
+        updated_at: DateTime<Utc>,
+    ) -> Result<bool, DbError>;
+
+    /// 承認待ち (`approved` = false) か承認済み (true) の一覧 (古い順。chara の行と module の世代)。
+    async fn list_by_approval(
+        &self,
+        tenant_id: Uuid,
+        approved: bool,
+    ) -> Result<Vec<ApprovalItem>, DbError>;
+
+    /// chara の登録の人数 (承認待ちを含み、削除済みの乗務員を除く) と、`employee_id` がその中に既に居るか
+    /// (居れば PUT は上書きで人数が増えない)。module は [`Self::module_registration_count`]。
+    async fn registration_count(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+    ) -> Result<(i64, bool), DbError>;
+
+    /// module の登録の人数 (世代を持つ乗務員の数。取り消しだけの人と削除済みの乗務員を除く) と、`employee_id` がその中に既に居るか。
+    async fn module_registration_count(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+    ) -> Result<(i64, bool), DbError>;
+
+    /// 乗務員のテンプレート (と旧い端末ごとの記録・世代) を消す。`Ok(false)` = 登録が無い。
+    async fn delete(&self, tenant_id: Uuid, employee_id: Uuid) -> Result<bool, DbError>;
+
+    /// 配る世代 ([`sql::SERVABLE_GENERATIONS`]): 乗務員ごとに、承認済みで一番番号が大きい世代と、それより新しい承認待ちの世代。
+    /// `employee_id` があればその 1 人だけ。乗務員・番号の順。
+    async fn servable_generations(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Option<Uuid>,
+    ) -> Result<Vec<GenerationRow>, DbError>;
+
+    /// 承認済みの世代の全部 (見比べる相手。乗務員・番号の順)。
+    async fn approved_generations(&self, tenant_id: Uuid) -> Result<Vec<GenerationRow>, DbError>;
+
+    /// 乗務員 1 人の世代の全部 (取り消しも。新しい順)。
+    async fn generations_of_employee(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+    ) -> Result<Vec<GenerationRow>, DbError>;
+
+    /// 世代 1 つ (取り消しも)。生きている乗務員の分だけ。
+    async fn generation_by_id(
+        &self,
+        tenant_id: Uuid,
+        generation_id: Uuid,
+    ) -> Result<Option<GenerationRow>, DbError>;
+
+    /// `since` 以降に作った世代 (どの状態も。作った時刻の古い順に最大 `limit` 件)。
+    async fn generations_since(
+        &self,
+        tenant_id: Uuid,
+        since: DateTime<Utc>,
+        limit: i64,
+    ) -> Result<Vec<GenerationRow>, DbError>;
+
+    /// 新しい世代を作る (1 transaction)。`origin` が登録で端末があれば、同じ端末の承認待ちの世代は取り消し (置き換わった)、
+    /// 登録の履歴 (`vein_enroll_events`) に 1 行足す。`Ok(None)` = そのテナントに生きている乗務員が居ない (404 に写す)。
+    async fn create_generation(
+        &self,
+        tenant_id: Uuid,
+        new: &NewGeneration,
+    ) -> Result<Option<CreatedGeneration>, DbError>;
+
+    /// 世代を承認する。`approver` が運行管理者なら、承認者の検査 (生きている社員・manager か admin・自分の記録が承認済み) も
+    /// 同じ transaction で行う。`Approved` 以外は書き込んでいない。
+    async fn approve_generation(
+        &self,
+        tenant_id: Uuid,
+        selector: &GenSelector,
+        approver: Approver,
+    ) -> Result<ApproveByEmployee, DbError>;
+
+    /// 世代を取り消す。`reason` は `manual` か `rollback`。承認済みの最後の 1 つは `allow_empty` でなければ取り消さない。
+    async fn revoke_generation(
+        &self,
+        tenant_id: Uuid,
+        generation_id: Uuid,
+        revoked_by: Uuid,
+        reason: &'static str,
+        allow_empty: bool,
+    ) -> Result<RevokeOutcome, DbError>;
+
+    /// 承認待ちの世代の一覧 (古い順。記録の中身は含めない)。
+    async fn list_pending_modules(
+        &self,
+        tenant_id: Uuid,
+    ) -> Result<Vec<PendingModuleItem>, DbError>;
+
+    /// 世代に印を付ける (効いている印があれば戻してから、世代の版を進める。1 transaction)。
+    /// `Ok(None)` = 世代が無い・取り消してある・乗務員が居ない。
+    async fn set_generation_trim(
+        &self,
+        tenant_id: Uuid,
+        generation_id: Uuid,
+        removed_indexes: &[i32],
+        trimmed_record: &str,
+        created_by: Uuid,
+    ) -> Result<Option<GenerationTrim>, DbError>;
+
+    /// 印を 1 つ戻す (世代の版を進める)。`Ok(false)` = 無いか、もう戻した。
+    async fn revert_generation_trim(
+        &self,
+        tenant_id: Uuid,
+        trim_id: Uuid,
+        reverted_by: Uuid,
+    ) -> Result<bool, DbError>;
+
+    /// 効いている印の一覧 (新しい順。記録は返さない)。
+    async fn list_generation_trims(&self, tenant_id: Uuid) -> Result<Vec<RecordTrimItem>, DbError>;
+
+    /// 備考を足す。`Ok(None)` = 世代が無い・乗務員が居ない。
+    async fn add_generation_note(
+        &self,
+        tenant_id: Uuid,
+        generation_id: Uuid,
+        body: &str,
+        tags: &[String],
+        author_user_id: Uuid,
+    ) -> Result<Option<GenerationNote>, DbError>;
+
+    /// 世代の備考 (取り下げも。古い順)。
+    async fn generation_notes(
+        &self,
+        tenant_id: Uuid,
+        generation_id: Uuid,
+    ) -> Result<Vec<GenerationNote>, DbError>;
+
+    /// 備考の検索 (取り下げを除く。新しい順)。
+    async fn search_generation_notes(
+        &self,
+        tenant_id: Uuid,
+        search: &NoteSearch,
+    ) -> Result<Vec<GenerationNote>, DbError>;
+
+    /// 備考を取り下げる。`Ok(false)` = 無いか、もう取り下げた。
+    async fn retract_generation_note(
+        &self,
+        tenant_id: Uuid,
+        note_id: Uuid,
+        retracted_by: Uuid,
+    ) -> Result<bool, DbError>;
+
+    /// 乗務員 1 人の世代ごとの備考の件数 (取り下げを除く)。
+    async fn generation_note_counts(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+    ) -> Result<Vec<NoteCount>, DbError>;
 }

@@ -21,29 +21,12 @@ use vein_match_search::{
     RECORD_MAGIC, REC_SIZE, UPDATE_MAGIC,
 };
 
-use crate::auth_shots::{others_matching, strict_check, strict_check_scored};
+use crate::auth_shots::{others_matching, strict_check_scored};
 
 /// 覚えの 4〜6 件目 (k = 3, 4, 5) は、モジュールが本来の位置より 0xc バイト後ろに保存している
 /// (DLL の学習の保存と同じ癖。vein-match-search の learn.rs)。読むときに直す。
 const SHIFTED_FROM: usize = 3;
 const SHIFT: usize = 0xc;
-
-/// 選んだ結果。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Refine {
-    /// 覚えの見出しの件数 (空の件も数える)
-    pub learned: usize,
-    /// いい件 (1 件ずつ単独の記録にしたもの、base64。覚えの順)
-    pub accepted: Vec<String>,
-    /// 入れ替えた本の位置 (配っている記録の中での順、0 始まり)。入れ替えなければ `None`
-    pub replaced: Option<usize>,
-    /// 配っている記録の本どうしの総当たり (順序あり) で合格した組の数
-    pub before_pairs: usize,
-    /// 入れ替えた後の同じ数 (入れ替えなければ `before_pairs` と同じ)
-    pub after_pairs: usize,
-    /// 入れ替えた記録 (mode 1、base64)。入れ替えなければ `None`
-    pub record: Option<String>,
-}
 
 /// 覚えの読める 1 件 (覚えの中の位置と件)。
 pub type Learned = (usize, [u8; ENTRY]);
@@ -230,6 +213,9 @@ fn assemble(head: &[u8; 0x40], entries: &[[u8; ENTRY]]) -> Option<String> {
         .map(|t| STANDARD.encode(t))
 }
 
+/// 端末ごとに足していく覚えの件数の上限 (モジュールの覚えの枠と同じ)。超えたら一番古い件から外す。
+pub const KEEP_MAX: usize = MAXUPD;
+
 /// 1 本ずつの単独の記録 (読めない本は `None`)。
 fn singles(charas: &[[u8; REC_LEN]]) -> Vec<Option<String>> {
     charas
@@ -237,114 +223,6 @@ fn singles(charas: &[[u8; REC_LEN]]) -> Vec<Option<String>> {
         .map(|c| crate::matcher::enroll_template(&[c.to_vec()]).ok())
         .collect()
 }
-
-/// 本 `i` を、他の本の単独の記録に当てた結果 (合格の数, 粗い比較の点数の平均。点数が無ければ無限大)。
-fn strength(charas: &[[u8; REC_LEN]], singles: &[Option<String>], i: usize) -> (usize, f64) {
-    let checks: Vec<(bool, Option<u32>)> = singles
-        .iter()
-        .enumerate()
-        .filter(|(j, _)| *j != i)
-        .filter_map(|(_, s)| s.as_deref().and_then(|s| strict_check(s, &charas[i])))
-        .collect();
-    let passed = checks.iter().filter(|(p, _)| *p).count();
-    let coarse: Vec<f64> = checks
-        .iter()
-        .filter_map(|(_, c)| c.map(f64::from))
-        .collect();
-    let mean = if coarse.is_empty() {
-        f64::INFINITY
-    } else {
-        coarse.iter().sum::<f64>() / coarse.len() as f64
-    };
-    (passed, mean)
-}
-
-/// 本どうしの総当たり (順序あり) で合格した組の数。
-fn pair_count(charas: &[[u8; REC_LEN]]) -> usize {
-    let singles = singles(charas);
-    (0..charas.len())
-        .map(|i| strength(charas, &singles, i).0)
-        .sum()
-}
-
-/// 記録 `record` に当てて合格した特徴量の数。
-fn passing_count(record: &str, charas: &[[u8; REC_LEN]]) -> usize {
-    charas
-        .iter()
-        .filter(|c| strict_check(record, &c[..]).is_some_and(|(p, _)| p))
-        .count()
-}
-
-/// 配っている記録 `served` (base64) と覚え込みの記録 `study` (base64) から選ぶ。`own` は本人の承認済みの記録、
-/// `others` は他の乗務員の承認済みの記録。どちらかの記録が読めなければ `None`。
-/// 他の人と見比べられないとき (相手を組めない等) は、どの件も「いい件」にしない。
-pub fn refine(
-    served: &str,
-    study: &str,
-    own: &[&str],
-    others: &[(Uuid, String)],
-) -> Option<Refine> {
-    let served = record_entries(served)?;
-    let judged = judge_entries(study, own, others)?;
-    let learned = judged.learned;
-    // 本人と合い、他の人と見比べられて誰とも合わない件だけ
-    let accepted: Vec<[u8; ENTRY]> = judged
-        .entries
-        .into_iter()
-        .filter(|(j, _)| j.owner_pass && j.others.is_empty() && judged.others_checked)
-        .map(|(_, e)| e)
-        .collect();
-
-    let charas = served.charas();
-    let before_pairs = pair_count(&charas);
-    let served_record = assemble(&served.head, &served.entries)?;
-    let weakest = {
-        let singles = singles(&charas);
-        (0..charas.len())
-            .map(|i| (i, strength(&charas, &singles, i)))
-            .min_by(|(_, a), (_, b)| a.0.cmp(&b.0).then(b.1.total_cmp(&a.1)))
-            .map(|(i, _)| i)
-    };
-
-    let mut best: Option<(usize, String)> = None;
-    if let Some(w) = weakest.filter(|_| charas.len() >= 2) {
-        for (ci, cand) in accepted.iter().enumerate() {
-            let mut entries = served.entries.clone();
-            entries[w] = *cand;
-            let after = pair_count(&entries.iter().map(chara_of).collect::<Vec<_>>());
-            if after <= before_pairs || best.as_ref().is_some_and(|(b, _)| after <= *b) {
-                continue;
-            }
-            let Some(record) = assemble(&served.head, &entries) else {
-                continue;
-            };
-            let rest: Vec<[u8; REC_LEN]> = accepted
-                .iter()
-                .enumerate()
-                .filter(|(j, _)| *j != ci)
-                .map(|(_, e)| chara_of(e))
-                .collect();
-            if passing_count(&record, &rest) >= passing_count(&served_record, &rest) {
-                best = Some((after, record));
-            }
-        }
-    }
-
-    Some(Refine {
-        learned,
-        accepted: accepted
-            .iter()
-            .filter_map(|e| assemble(&served.head, std::slice::from_ref(e)))
-            .collect(),
-        replaced: best.as_ref().and(weakest),
-        before_pairs,
-        after_pairs: best.as_ref().map_or(before_pairs, |(a, _)| *a),
-        record: best.map(|(_, r)| r),
-    })
-}
-
-/// 端末ごとに足していく覚えの件数の上限 (モジュールの覚えの枠と同じ)。超えたら一番古い件から外す。
-pub const KEEP_MAX: usize = MAXUPD;
 
 /// 端末ごとに足していく覚え ([`keep`]) で組む覚え込みの記録の外側の層の mode (0 = 層なし)。
 /// alc-app#817 の実機で書き戻せたと確かめたのは mode 0 の覚え込みの記録だけ。
@@ -505,6 +383,14 @@ mod tests {
     use super::*;
     use crate::matcher::{enroll_template, synth};
 
+    /// 記録の見出し (マジック) が違う記録は、読めない記録として扱う。
+    #[test]
+    fn a_record_without_the_record_magic_is_unreadable() {
+        let junk = build_template(&vec![0u8; REC_SIZE], 0, 1, &[]).unwrap();
+        assert!(record_entries(&STANDARD.encode(&junk)).is_none());
+        assert!(study_entries(&junk).is_none());
+    }
+
     fn record(seeds: &[u64]) -> String {
         let charas: Vec<Vec<u8>> = seeds.iter().map(|s| synth::chara(*s)).collect();
         enroll_template(&charas).unwrap()
@@ -560,35 +446,6 @@ mod tests {
     }
 
     #[test]
-    fn refine_replaces_the_weakest_entry_with_an_own_entry() {
-        let served = record(&[1, 1, 1, 1, 1, 9]);
-        let base = record(&[8, 8, 8]);
-        let other = record(&[8, 8, 7]);
-        // 覚え: 本人 (1)・他の人だけ (7)・本人にも他の人にも合う (8)・空・ずれた位置の本人 (1)
-        let study = synthetic_study(&[1], &[Some(1), Some(7), Some(8), Some(1), None]);
-        let r = refine(
-            &served,
-            &study,
-            &[&base, &served],
-            &[(Uuid::new_v4(), other)],
-        )
-        .unwrap();
-        assert_eq!(r.learned, 5);
-        assert_eq!(r.accepted.len(), 2);
-        for a in &r.accepted {
-            assert_eq!(seeds_of(a), seeds_of(&record(&[1])));
-        }
-        assert_eq!(
-            (r.replaced, r.before_pairs, r.after_pairs),
-            (Some(5), 20, 30)
-        );
-        assert_eq!(
-            seeds_of(r.record.as_deref().unwrap()),
-            seeds_of(&record(&[1; 6]))
-        );
-    }
-
-    #[test]
     fn judge_entries_tell_the_owner_and_the_others_apart() {
         let other = Uuid::new_v4();
         let others = [(other, record(&[8, 8, 7]))];
@@ -636,25 +493,6 @@ mod tests {
         changed[ENTRY - 1] ^= 1;
         assert_ne!(digest(&e), digest(&changed));
         assert_eq!(digest(&e).len(), 16);
-    }
-
-    #[test]
-    fn refine_keeps_the_record_unless_it_gets_better() {
-        let served = record(&[1; 6]);
-        let study = synthetic_study(&[1], &[Some(1)]);
-        let r = refine(&served, &study, &[&served], &[]).unwrap();
-        assert_eq!(r.accepted.len(), 1);
-        assert_eq!((r.replaced, r.before_pairs, r.after_pairs), (None, 30, 30));
-        assert_eq!(r.record, None);
-        // 本人と合わない件は使わない。他の人と見比べられなければ使わない
-        let r = refine(&record(&[1, 9]), &study, &[&record(&[5])], &[]).unwrap();
-        assert!(r.accepted.is_empty());
-        let broken = vec![(Uuid::new_v4(), "AAEC".to_owned())];
-        let r = refine(&record(&[1, 9]), &study, &[&served], &broken).unwrap();
-        assert!(r.accepted.is_empty());
-        // 読めない記録
-        assert_eq!(refine("AAEC", &study, &[], &[]), None);
-        assert_eq!(refine(&served, "***", &[], &[]), None);
     }
 
     fn judged(study: &str, own: &[&str], others: &[(Uuid, String)]) -> StudyJudge {

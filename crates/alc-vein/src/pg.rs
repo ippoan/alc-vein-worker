@@ -26,22 +26,27 @@ use crate::auth_shots::{
     AuthShotStatus, Candidate, Judgment, NewAuthShot, StoredJudgment, StoredShot,
 };
 use crate::repo::{
-    sql, ApprovalItem, ApproveByEmployee, BaseRecord, BaseTrimInfo, BiometricConsentItem,
-    CollisionNotice, ConsentExclusionItem, DeviceApproval, DeviceExclusionItem, DeviceRecordRow,
-    DeviceRecordStateRow, NewMatchEvent, NewStudyCheckEvent, NewSyncReport, PendingModuleItem,
-    RecordTrimItem, RecordTrimRow, SyncReportRow, VeinTemplateRow, VeinTemplatesRepository,
-    FORMAT_MODULE, HISTORY_PREVIOUS,
+    sql, ApprovalItem, ApproveByEmployee, Approver, BaseTrimInfo, BiometricConsentItem,
+    CollisionNotice, ConsentExclusionItem, CreatedGeneration, DeviceExclusionItem, GenApproval,
+    GenSelector, GenerationNote, GenerationRow, GenerationTrim, NewGeneration, NewMatchEvent,
+    NewStudyCheckEvent, NewSyncReport, NoteCount, NoteSearch, PendingModuleItem, RecordTrimItem,
+    RevokeOutcome, SyncReportRow, VeinTemplateRow, VeinTemplatesRepository, APPROVAL_ADMIN,
+    APPROVAL_MANAGER, GEN_APPROVED, GEN_PENDING, GEN_REVOKED, ORIGIN_REGISTER,
 };
 use crate::report::{self, Enrolled, Facts, Mismatch, Other, Owner, REPORT_GROUP};
 use crate::report_events::{self, MatchEvent, ShotLog, StudyEvent};
+use crate::routes::{record_count, record_hash};
 
 impl TxOutput for VeinTemplateRow {}
 impl TxOutput for ApprovalItem {}
-impl TxOutput for BaseRecord {}
+impl TxOutput for GenerationRow {}
+impl TxOutput for GenerationTrim {}
+impl TxOutput for CreatedGeneration {}
+impl TxOutput for RevokeOutcome {}
+impl TxOutput for GenerationNote {}
+impl TxOutput for NoteCount {}
 impl TxOutput for PendingModuleItem {}
 impl TxOutput for ApproveByEmployee {}
-impl TxOutput for DeviceRecordRow {}
-impl TxOutput for DeviceRecordStateRow {}
 impl TxOutput for StoredShot {}
 impl TxOutput for AuthShotStatus {}
 impl TxOutput for CollisionNotice {}
@@ -50,7 +55,6 @@ impl TxOutput for crate::enroll_report::Context {}
 impl TxOutput for DeviceExclusionItem {}
 impl TxOutput for BiometricConsentItem {}
 impl TxOutput for ConsentExclusionItem {}
-impl TxOutput for RecordTrimRow {}
 impl TxOutput for SyncReportRow {}
 impl TxOutput for RecordTrimItem {}
 
@@ -129,230 +133,6 @@ fn base_trim_info(r: &tokio_postgres::Row, base: usize) -> Option<BaseTrimInfo> 
         })
 }
 
-/// [`sql::BASE_RECORD`]。
-pub async fn base_record(
-    tx: &TenantTx<'_>,
-    tenant_id: Uuid,
-    employee_id: Uuid,
-) -> Result<Option<BaseRecord>, tokio_postgres::Error> {
-    let row = tx
-        .query_typed_opt(
-            sql::BASE_RECORD,
-            &[(&tenant_id, Type::UUID), (&employee_id, Type::UUID)],
-        )
-        .await?;
-    Ok(row.map(|r| BaseRecord {
-        template: r.get(0),
-        updated_at: r.get(1),
-        original_record: r.get(2),
-        trim: base_trim_info(&r, 3),
-    }))
-}
-
-/// [`sql::BASE_TRIM`]。`Ok(None)` = 0 行 (版が違う・承認済みの module の行が無い)。
-pub async fn base_trim(
-    tx: &TenantTx<'_>,
-    tenant_id: Uuid,
-    employee_id: Uuid,
-    expected_updated_at: DateTime<Utc>,
-    trimmed_record: &str,
-    removed_indexes: &[i32],
-    trimmed_by_user_id: Uuid,
-) -> Result<Option<(DateTime<Utc>, DateTime<Utc>)>, tokio_postgres::Error> {
-    let removed = removed_indexes.to_vec();
-    let row = tx
-        .query_typed_opt(
-            sql::BASE_TRIM,
-            &[
-                (&tenant_id, Type::UUID),
-                (&employee_id, Type::UUID),
-                (&expected_updated_at, Type::TIMESTAMPTZ),
-                (&trimmed_record, Type::TEXT),
-                (&removed, Type::INT4_ARRAY),
-                (&trimmed_by_user_id, Type::UUID),
-            ],
-        )
-        .await?;
-    Ok(row.map(|r| (r.get(0), r.get(1))))
-}
-
-/// [`sql::BASE_TRIM_REVERT`]。`Ok(None)` = 抜いていない。
-pub async fn base_trim_revert(
-    tx: &TenantTx<'_>,
-    tenant_id: Uuid,
-    employee_id: Uuid,
-) -> Result<Option<DateTime<Utc>>, tokio_postgres::Error> {
-    let row = tx
-        .query_typed_opt(
-            sql::BASE_TRIM_REVERT,
-            &[(&tenant_id, Type::UUID), (&employee_id, Type::UUID)],
-        )
-        .await?;
-    Ok(row.map(|r| r.get(0)))
-}
-
-/// [`sql::LIST_BY_APPROVAL`]。
-pub async fn list_by_approval(
-    tx: &TenantTx<'_>,
-    tenant_id: Uuid,
-    approved: bool,
-) -> Result<Vec<ApprovalItem>, tokio_postgres::Error> {
-    let rows = tx
-        .query_typed(
-            sql::LIST_BY_APPROVAL,
-            &[(&tenant_id, Type::UUID), (&approved, Type::BOOL)],
-        )
-        .await?;
-    Ok(rows
-        .into_iter()
-        .map(|r| ApprovalItem {
-            employee_id: r.get(0),
-            updated_at: r.get(1),
-            base_trim: base_trim_info(&r, 2),
-        })
-        .collect())
-}
-
-/// [`sql::APPROVE`] (`device_id` があれば [`sql::APPROVE_DEVICE`])。`Ok(true)` = 1 行承認した。
-pub async fn approve(
-    tx: &TenantTx<'_>,
-    tenant_id: Uuid,
-    employee_id: Uuid,
-    approved_by: Uuid,
-    updated_at: DateTime<Utc>,
-    device_id: Option<&str>,
-) -> Result<bool, tokio_postgres::Error> {
-    let n = match device_id {
-        None => {
-            tx.execute_typed(
-                sql::APPROVE,
-                &[
-                    (&tenant_id, Type::UUID),
-                    (&employee_id, Type::UUID),
-                    (&approved_by, Type::UUID),
-                    (&updated_at, Type::TIMESTAMPTZ),
-                ],
-            )
-            .await?
-        }
-        Some(device_id) => {
-            tx.execute_typed(
-                sql::APPROVE_DEVICE,
-                &[
-                    (&tenant_id, Type::UUID),
-                    (&employee_id, Type::UUID),
-                    (&updated_at, Type::TIMESTAMPTZ),
-                    (&device_id, Type::TEXT),
-                ],
-            )
-            .await?
-        }
-    };
-    Ok(n == 1)
-}
-
-/// [`sql::LIST_PENDING_MODULE`]。
-pub async fn list_pending_modules(
-    tx: &TenantTx<'_>,
-    tenant_id: Uuid,
-) -> Result<Vec<PendingModuleItem>, tokio_postgres::Error> {
-    let rows = tx
-        .query_typed(sql::LIST_PENDING_MODULE, &[(&tenant_id, Type::UUID)])
-        .await?;
-    Ok(rows
-        .into_iter()
-        .map(|r| PendingModuleItem {
-            employee_id: r.get(0),
-            name: r.get(1),
-            updated_at: r.get(2),
-            registered_device_id: r.get(3),
-            device_id: r.get(4),
-        })
-        .collect())
-}
-
-/// [`sql::APPROVER_CHECK`] → [`sql::APPROVE_BY_EMPLOYEE`] を、渡された 1 つの transaction の中で続けて流す。
-pub async fn approve_by_employee(
-    tx: &TenantTx<'_>,
-    tenant_id: Uuid,
-    employee_id: Uuid,
-    approver_employee_id: Uuid,
-    updated_at: DateTime<Utc>,
-    device_id: Option<&str>,
-) -> Result<ApproveByEmployee, tokio_postgres::Error> {
-    let check = tx
-        .query_typed_opt(
-            sql::APPROVER_CHECK,
-            &[
-                (&tenant_id, Type::UUID),
-                (&approver_employee_id, Type::UUID),
-            ],
-        )
-        .await?;
-    let (is_manager, enrolled): (bool, bool) = match check {
-        Some(r) => (r.get(0), r.get(1)),
-        None => (false, false),
-    };
-    if !is_manager {
-        return Ok(ApproveByEmployee::ApproverNotManager);
-    }
-    if !enrolled {
-        return Ok(ApproveByEmployee::ApproverNotEnrolled);
-    }
-    let n = match device_id {
-        None => {
-            tx.execute_typed(
-                sql::APPROVE_BY_EMPLOYEE,
-                &[
-                    (&tenant_id, Type::UUID),
-                    (&employee_id, Type::UUID),
-                    (&approver_employee_id, Type::UUID),
-                    (&updated_at, Type::TIMESTAMPTZ),
-                ],
-            )
-            .await?
-        }
-        Some(device_id) => {
-            tx.execute_typed(
-                sql::APPROVE_DEVICE_BY_EMPLOYEE,
-                &[
-                    (&tenant_id, Type::UUID),
-                    (&employee_id, Type::UUID),
-                    (&approver_employee_id, Type::UUID),
-                    (&updated_at, Type::TIMESTAMPTZ),
-                    (&device_id, Type::TEXT),
-                ],
-            )
-            .await?
-        }
-    };
-    Ok(if n == 1 {
-        ApproveByEmployee::Approved
-    } else {
-        ApproveByEmployee::Conflict
-    })
-}
-
-/// [`sql::REGISTRATION_COUNT`]。
-pub async fn registration_count(
-    tx: &TenantTx<'_>,
-    tenant_id: Uuid,
-    employee_id: Uuid,
-    format: &str,
-) -> Result<(i64, bool), tokio_postgres::Error> {
-    let row = tx
-        .query_typed_one(
-            sql::REGISTRATION_COUNT,
-            &[
-                (&tenant_id, Type::UUID),
-                (&employee_id, Type::UUID),
-                (&format, Type::TEXT),
-            ],
-        )
-        .await?;
-    Ok((row.get(0), row.get(1)))
-}
-
 /// [`sql::UPDATE_LEARNED`]。`Ok(true)` = 1 行書いた。
 pub async fn update_learned(
     tx: &TenantTx<'_>,
@@ -373,81 +153,6 @@ pub async fn update_learned(
         )
         .await?;
     Ok(n == 1)
-}
-
-/// [`sql::UPSERT_DEVICE_RECORD`]。`Ok(None)` = 承認済みの module の行が在る乗務員が居ない。
-pub async fn upsert_device_record(
-    tx: &TenantTx<'_>,
-    tenant_id: Uuid,
-    employee_id: Uuid,
-    device_id: &str,
-    record: &str,
-    approval: DeviceApproval,
-) -> Result<Option<DateTime<Utc>>, tokio_postgres::Error> {
-    let (approved, auto_approved) = approval.flags();
-    let row = tx
-        .query_typed_opt(
-            sql::UPSERT_DEVICE_RECORD,
-            &[
-                (&tenant_id, Type::UUID),
-                (&employee_id, Type::UUID),
-                (&device_id, Type::TEXT),
-                (&record, Type::TEXT),
-                (&approved, Type::BOOL),
-                (&auto_approved, Type::BOOL),
-            ],
-        )
-        .await?;
-    let Some(row) = row else {
-        return Ok(None);
-    };
-    // 端末での登録 (自動承認・承認待ち) は、乗務員の記録の登録と同じく履歴に 1 行残す (拠点カメラの切り出し、
-    // ippoan/alc-cam#2)。「この端末の指を足す」・入れ替え (承認済み) は登録ではないので残さない
-    if approval != DeviceApproval::Approved {
-        tx.execute_typed(
-            sql::INSERT_ENROLL_EVENT,
-            &[
-                (&tenant_id, Type::UUID),
-                (&employee_id, Type::UUID),
-                (&Some(device_id), Type::TEXT),
-            ],
-        )
-        .await?;
-    }
-    Ok(Some(row.get(0)))
-}
-
-/// [`upsert_device_record`] (承認済み) と、入れ替える前の記録の履歴 [`sql::INSERT_DEVICE_RECORD_HISTORY`]
-/// ([`HISTORY_PREVIOUS`])。`Ok(None)` = 承認済みの module の行が在る乗務員が居ない (履歴も足さない)。
-pub async fn replace_device_record(
-    tx: &TenantTx<'_>,
-    tenant_id: Uuid,
-    employee_id: Uuid,
-    device_id: &str,
-    previous: &str,
-    record: &str,
-) -> Result<Option<DateTime<Utc>>, tokio_postgres::Error> {
-    let updated_at = upsert_device_record(
-        tx,
-        tenant_id,
-        employee_id,
-        device_id,
-        record,
-        DeviceApproval::Approved,
-    )
-    .await?;
-    if updated_at.is_some() {
-        insert_history(
-            tx,
-            tenant_id,
-            employee_id,
-            device_id,
-            HISTORY_PREVIOUS,
-            previous,
-        )
-        .await?;
-    }
-    Ok(updated_at)
 }
 
 /// [`sql::INSERT_DEVICE_RECORD_HISTORY`] を `rows` (kind, 記録) の 1 行ずつ。
@@ -509,76 +214,6 @@ pub async fn list_device_record_history(
         )
         .await?;
     Ok(rows.into_iter().map(|r| r.get(0)).collect())
-}
-
-/// [`sql::LIST_DEVICE_RECORDS`]。
-pub async fn list_device_records(
-    tx: &TenantTx<'_>,
-    tenant_id: Uuid,
-) -> Result<Vec<DeviceRecordRow>, tokio_postgres::Error> {
-    let rows = tx
-        .query_typed(sql::LIST_DEVICE_RECORDS, &[(&tenant_id, Type::UUID)])
-        .await?;
-    Ok(rows
-        .into_iter()
-        .map(|r| DeviceRecordRow {
-            employee_id: r.get(0),
-            device_id: r.get(1),
-            record: r.get(2),
-            updated_at: r.get(3),
-        })
-        .collect())
-}
-
-/// [`sql::LIST_DEVICE_RECORDS_SINCE`]。
-pub async fn list_device_records_since(
-    tx: &TenantTx<'_>,
-    tenant_id: Uuid,
-    since: DateTime<Utc>,
-    limit: i64,
-) -> Result<Vec<DeviceRecordStateRow>, tokio_postgres::Error> {
-    let rows = tx
-        .query_typed(
-            sql::LIST_DEVICE_RECORDS_SINCE,
-            &[
-                (&tenant_id, Type::UUID),
-                (&since, Type::TIMESTAMPTZ),
-                (&limit, Type::INT8),
-            ],
-        )
-        .await?;
-    Ok(rows
-        .into_iter()
-        .map(|r| DeviceRecordStateRow {
-            employee_id: r.get(0),
-            device_id: r.get(1),
-            record: r.get(2),
-            updated_at: r.get(3),
-            approved_at: r.get(4),
-            auto_approved: r.get(5),
-        })
-        .collect())
-}
-
-/// [`sql::DELETE_DEVICE_RECORDS`] → [`sql::DELETE`] を、渡された 1 つの transaction の中で続けて流す。
-/// `Ok(true)` = テンプレートの行を 1 行消した。
-pub async fn delete(
-    tx: &TenantTx<'_>,
-    tenant_id: Uuid,
-    employee_id: Uuid,
-) -> Result<bool, tokio_postgres::Error> {
-    tx.execute_typed(
-        sql::DELETE_DEVICE_RECORDS,
-        &[(&tenant_id, Type::UUID), (&employee_id, Type::UUID)],
-    )
-    .await?;
-    let n = tx
-        .execute_typed(
-            sql::DELETE,
-            &[(&tenant_id, Type::UUID), (&employee_id, Type::UUID)],
-        )
-        .await?;
-    Ok(n == 1)
 }
 
 /// [`sql::INSERT_AUTH_SHOT`] → [`sql::INSERT_AUTH_JUDGMENT`] (method ごとに 1 行) を、渡された 1 つの transaction の中で続けて流す。
@@ -1160,144 +795,6 @@ pub async fn enrolling_capture(
     Ok(row.map(|r| r.get(0)))
 }
 
-/// [`sql::REVERT_ACTIVE_RECORD_TRIM`]。
-pub async fn revert_active_record_trim(
-    tx: &TenantTx<'_>,
-    tenant_id: Uuid,
-    employee_id: Uuid,
-    device_id: &str,
-) -> Result<(), tokio_postgres::Error> {
-    tx.execute_typed(
-        sql::REVERT_ACTIVE_RECORD_TRIM,
-        &[
-            (&tenant_id, Type::UUID),
-            (&employee_id, Type::UUID),
-            (&device_id, Type::TEXT),
-        ],
-    )
-    .await?;
-    Ok(())
-}
-
-/// `vein_record_trims` の 1 行 (列の並びは [`sql::INSERT_RECORD_TRIM`] と [`sql::RECORD_TRIMS_ON_DEVICE`])。
-fn record_trim_row(r: &tokio_postgres::Row) -> RecordTrimRow {
-    RecordTrimRow {
-        id: r.get(0),
-        employee_id: r.get(1),
-        device_id: r.get(2),
-        removed_indexes: r.get(3),
-        trimmed_record: r.get(4),
-        created_at: r.get(5),
-        created_by_user_id: r.get(6),
-    }
-}
-
-/// [`revert_active_record_trim`] → [`sql::INSERT_RECORD_TRIM`] (効いている行は組ごとに 1 つ)。`Ok(None)` = 生きている社員が居ない。
-pub async fn create_record_trim(
-    tx: &TenantTx<'_>,
-    tenant_id: Uuid,
-    employee_id: Uuid,
-    device_id: &str,
-    removed_indexes: &[i32],
-    trimmed_record: &str,
-    created_by_user_id: Uuid,
-) -> Result<Option<RecordTrimRow>, tokio_postgres::Error> {
-    revert_active_record_trim(tx, tenant_id, employee_id, device_id).await?;
-    let removed = removed_indexes.to_vec();
-    let row = tx
-        .query_typed_opt(
-            sql::INSERT_RECORD_TRIM,
-            &[
-                (&tenant_id, Type::UUID),
-                (&employee_id, Type::UUID),
-                (&device_id, Type::TEXT),
-                (&removed, Type::INT4_ARRAY),
-                (&trimmed_record, Type::TEXT),
-                (&created_by_user_id, Type::UUID),
-            ],
-        )
-        .await?;
-    Ok(row.as_ref().map(record_trim_row))
-}
-
-/// [`sql::REVERT_RECORD_TRIM`]。`Ok(true)` = 1 行戻した。
-pub async fn revert_record_trim(
-    tx: &TenantTx<'_>,
-    tenant_id: Uuid,
-    id: Uuid,
-) -> Result<bool, tokio_postgres::Error> {
-    let n = tx
-        .execute_typed(
-            sql::REVERT_RECORD_TRIM,
-            &[(&tenant_id, Type::UUID), (&id, Type::UUID)],
-        )
-        .await?;
-    Ok(n == 1)
-}
-
-/// [`sql::RECORD_TRIMS_ON_DEVICE`]。
-pub async fn record_trims_on_device(
-    tx: &TenantTx<'_>,
-    tenant_id: Uuid,
-    device_id: &str,
-) -> Result<Vec<RecordTrimRow>, tokio_postgres::Error> {
-    let rows = tx
-        .query_typed(
-            sql::RECORD_TRIMS_ON_DEVICE,
-            &[(&tenant_id, Type::UUID), (&device_id, Type::TEXT)],
-        )
-        .await?;
-    Ok(rows.iter().map(record_trim_row).collect())
-}
-
-/// [`sql::LIST_RECORD_TRIMS`]。
-pub async fn list_record_trims(
-    tx: &TenantTx<'_>,
-    tenant_id: Uuid,
-) -> Result<Vec<RecordTrimItem>, tokio_postgres::Error> {
-    let rows = tx
-        .query_typed(sql::LIST_RECORD_TRIMS, &[(&tenant_id, Type::UUID)])
-        .await?;
-    Ok(rows
-        .iter()
-        .map(|r| RecordTrimItem {
-            id: r.get(0),
-            employee_id: r.get(1),
-            name: r.get(2),
-            device_id: r.get(3),
-            removed_indexes: r.get(4),
-            created_at: r.get(5),
-            created_by_user_id: r.get(6),
-        })
-        .collect())
-}
-
-/// [`sql::RECORD_TRIMS_OF_TENANT`]。
-pub async fn record_trims_of_tenant(
-    tx: &TenantTx<'_>,
-    tenant_id: Uuid,
-) -> Result<Vec<RecordTrimRow>, tokio_postgres::Error> {
-    let rows = tx
-        .query_typed(sql::RECORD_TRIMS_OF_TENANT, &[(&tenant_id, Type::UUID)])
-        .await?;
-    Ok(rows.iter().map(record_trim_row).collect())
-}
-
-/// [`sql::RECORD_TRIMS_OF_EMPLOYEE`]。
-pub async fn record_trims_of_employee(
-    tx: &TenantTx<'_>,
-    tenant_id: Uuid,
-    employee_id: Uuid,
-) -> Result<Vec<RecordTrimRow>, tokio_postgres::Error> {
-    let rows = tx
-        .query_typed(
-            sql::RECORD_TRIMS_OF_EMPLOYEE,
-            &[(&tenant_id, Type::UUID), (&employee_id, Type::UUID)],
-        )
-        .await?;
-    Ok(rows.iter().map(record_trim_row).collect())
-}
-
 /// [`sql::UPSERT_SYNC_REPORT`]。`Ok(true)` = 1 行入れた (上書きも含む)、`Ok(false)` = 生きている社員が居ない。
 pub async fn upsert_sync_report(
     tx: &TenantTx<'_>,
@@ -1346,6 +843,643 @@ pub async fn sync_reports_of_employee(
         .collect())
 }
 
+/// 世代の行の読み出し (列の並びは [`sql::SERVABLE_GENERATIONS`] の先頭の説明)。
+fn generation_row(r: &tokio_postgres::Row) -> GenerationRow {
+    let trim_id: Option<Uuid> = r.get(14);
+    let trim = trim_id.map(|id| GenerationTrim {
+        id,
+        removed_indexes: r.get(15),
+        trimmed_record: r.get(16),
+        created_at: r.get(17),
+        created_by_user_id: r.get(18),
+    });
+    GenerationRow {
+        id: r.get(0),
+        employee_id: r.get(1),
+        generation: r.get(2),
+        record: r.get(3),
+        entry_count: r.get(4),
+        registered_device_id: r.get(5),
+        status: r.get(6),
+        origin: r.get(7),
+        approval_kind: r.get(8),
+        approved_at: r.get(9),
+        revoked_at: r.get(10),
+        revoke_reason: r.get(11),
+        created_at: r.get(12),
+        content_version: r.get(13),
+        trim,
+    }
+}
+
+/// [`sql::SERVABLE_GENERATIONS`]。
+pub async fn servable_generations(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    employee_id: Option<Uuid>,
+) -> Result<Vec<GenerationRow>, tokio_postgres::Error> {
+    let rows = tx
+        .query_typed(
+            sql::SERVABLE_GENERATIONS,
+            &[(&tenant_id, Type::UUID), (&employee_id, Type::UUID)],
+        )
+        .await?;
+    Ok(rows.iter().map(generation_row).collect())
+}
+
+/// [`sql::APPROVED_GENERATIONS`]。
+pub async fn approved_generations(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+) -> Result<Vec<GenerationRow>, tokio_postgres::Error> {
+    let rows = tx
+        .query_typed(sql::APPROVED_GENERATIONS, &[(&tenant_id, Type::UUID)])
+        .await?;
+    Ok(rows.iter().map(generation_row).collect())
+}
+
+/// [`sql::GENERATIONS_OF_EMPLOYEE`]。
+pub async fn generations_of_employee(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    employee_id: Uuid,
+) -> Result<Vec<GenerationRow>, tokio_postgres::Error> {
+    let rows = tx
+        .query_typed(
+            sql::GENERATIONS_OF_EMPLOYEE,
+            &[(&tenant_id, Type::UUID), (&employee_id, Type::UUID)],
+        )
+        .await?;
+    Ok(rows.iter().map(generation_row).collect())
+}
+
+/// [`sql::GENERATION_BY_ID`]。
+pub async fn generation_by_id(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    generation_id: Uuid,
+) -> Result<Option<GenerationRow>, tokio_postgres::Error> {
+    let row = tx
+        .query_typed_opt(
+            sql::GENERATION_BY_ID,
+            &[(&tenant_id, Type::UUID), (&generation_id, Type::UUID)],
+        )
+        .await?;
+    Ok(row.as_ref().map(generation_row))
+}
+
+/// [`sql::GENERATIONS_SINCE`]。
+pub async fn generations_since(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    since: DateTime<Utc>,
+    limit: i64,
+) -> Result<Vec<GenerationRow>, tokio_postgres::Error> {
+    let rows = tx
+        .query_typed(
+            sql::GENERATIONS_SINCE,
+            &[
+                (&tenant_id, Type::UUID),
+                (&since, Type::TIMESTAMPTZ),
+                (&limit, Type::INT8),
+            ],
+        )
+        .await?;
+    Ok(rows.iter().map(generation_row).collect())
+}
+
+/// [`sql::INSERT_GENERATION`] → (行を返したときだけ、登録なら) 同じ端末の前の承認待ち ([`sql::REPLACE_PENDING_OF_DEVICE`]) を取り消し、[`sql::INSERT_ENROLL_EVENT`] を、渡された 1 つの transaction の中で続けて流す。
+/// `Ok(None)` = そのテナントに生きている乗務員が居ない (履歴も書かない)。
+pub async fn create_generation(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    new: &NewGeneration,
+) -> Result<Option<CreatedGeneration>, tokio_postgres::Error> {
+    let registers = new.origin == ORIGIN_REGISTER;
+    let (status, kind) = match new.approval {
+        GenApproval::Pending => (GEN_PENDING, None),
+        GenApproval::Approved(kind) => (GEN_APPROVED, Some(kind)),
+    };
+    let hash = record_hash(&new.record);
+    let count = record_count(&new.record).map_or(0, |n| n as i32);
+    let row = tx
+        .query_typed_opt(
+            sql::INSERT_GENERATION,
+            &[
+                (&tenant_id, Type::UUID),
+                (&new.employee_id, Type::UUID),
+                (&new.record, Type::TEXT),
+                (&hash, Type::TEXT),
+                (&count, Type::INT4),
+                (&new.device_id, Type::TEXT),
+                (&status, Type::TEXT),
+                (&new.origin, Type::TEXT),
+                (&kind, Type::TEXT),
+            ],
+        )
+        .await?;
+    let Some(row) = row else {
+        return Ok(None);
+    };
+    let new_id: Uuid = row.get(0);
+    if registers {
+        tx.execute_typed(
+            sql::REPLACE_PENDING_OF_DEVICE,
+            &[
+                (&tenant_id, Type::UUID),
+                (&new.employee_id, Type::UUID),
+                (&new.device_id, Type::TEXT),
+                (&new_id, Type::UUID),
+            ],
+        )
+        .await?;
+        tx.execute_typed(
+            sql::INSERT_ENROLL_EVENT,
+            &[
+                (&tenant_id, Type::UUID),
+                (&new.employee_id, Type::UUID),
+                (&new.device_id, Type::TEXT),
+            ],
+        )
+        .await?;
+    }
+    Ok(Some(CreatedGeneration {
+        id: new_id,
+        generation: row.get(1),
+        content_version: row.get(2),
+    }))
+}
+
+/// 運行管理者の検査 ([`sql::APPROVER_CHECK`]) → [`sql::APPROVE_GENERATION_BY_ID`] / [`sql::APPROVE_GENERATION_BY_VERSION`] を、
+/// 渡された 1 つの transaction の中で続けて流す。
+pub async fn approve_generation(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    selector: &GenSelector,
+    approver: Approver,
+) -> Result<ApproveByEmployee, tokio_postgres::Error> {
+    let (kind, by_user, by_employee): (&str, Option<Uuid>, Option<Uuid>) = match approver {
+        Approver::User(user_id) => (APPROVAL_ADMIN, Some(user_id), None),
+        Approver::Employee(employee_id) => {
+            let check = tx
+                .query_typed_opt(
+                    sql::APPROVER_CHECK,
+                    &[(&tenant_id, Type::UUID), (&employee_id, Type::UUID)],
+                )
+                .await?;
+            let (is_manager, enrolled): (bool, bool) = match check {
+                Some(r) => (r.get(0), r.get(1)),
+                None => (false, false),
+            };
+            if !is_manager {
+                return Ok(ApproveByEmployee::ApproverNotManager);
+            }
+            if !enrolled {
+                return Ok(ApproveByEmployee::ApproverNotEnrolled);
+            }
+            (APPROVAL_MANAGER, None, Some(employee_id))
+        }
+    };
+    let row = match selector {
+        GenSelector::Id(id) => {
+            tx.query_typed_opt(
+                sql::APPROVE_GENERATION_BY_ID,
+                &[
+                    (&tenant_id, Type::UUID),
+                    (id, Type::UUID),
+                    (&kind, Type::TEXT),
+                    (&by_user, Type::UUID),
+                    (&by_employee, Type::UUID),
+                ],
+            )
+            .await?
+        }
+        GenSelector::Version {
+            employee_id,
+            version,
+            device_id,
+        } => {
+            tx.query_typed_opt(
+                sql::APPROVE_GENERATION_BY_VERSION,
+                &[
+                    (&tenant_id, Type::UUID),
+                    (employee_id, Type::UUID),
+                    (&kind, Type::TEXT),
+                    (&by_user, Type::UUID),
+                    (&by_employee, Type::UUID),
+                    (version, Type::TIMESTAMPTZ),
+                    (device_id, Type::TEXT),
+                ],
+            )
+            .await?
+        }
+    };
+    Ok(if row.is_some() {
+        ApproveByEmployee::Approved
+    } else {
+        ApproveByEmployee::Conflict
+    })
+}
+
+/// [`sql::REVOKE_CHECK`] → [`sql::REVOKE_GENERATION`]。
+pub async fn revoke_generation(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    generation_id: Uuid,
+    revoked_by: Uuid,
+    reason: &'static str,
+    allow_empty: bool,
+) -> Result<RevokeOutcome, tokio_postgres::Error> {
+    let check = tx
+        .query_typed_opt(
+            sql::REVOKE_CHECK,
+            &[(&tenant_id, Type::UUID), (&generation_id, Type::UUID)],
+        )
+        .await?;
+    let Some(check) = check else {
+        return Ok(RevokeOutcome::NotFound);
+    };
+    let (status, has_other): (String, bool) = (check.get(0), check.get(1));
+    if status == GEN_REVOKED {
+        return Ok(RevokeOutcome::NotFound);
+    }
+    if status == GEN_APPROVED && !has_other && !allow_empty {
+        return Ok(RevokeOutcome::WouldEmpty);
+    }
+    tx.execute_typed(
+        sql::REVOKE_GENERATION,
+        &[
+            (&tenant_id, Type::UUID),
+            (&generation_id, Type::UUID),
+            (&revoked_by, Type::UUID),
+            (&reason, Type::TEXT),
+        ],
+    )
+    .await?;
+    Ok(RevokeOutcome::Revoked)
+}
+
+/// [`sql::LIST_PENDING_GENERATIONS`]。
+pub async fn list_pending_modules(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+) -> Result<Vec<PendingModuleItem>, tokio_postgres::Error> {
+    let rows = tx
+        .query_typed(sql::LIST_PENDING_GENERATIONS, &[(&tenant_id, Type::UUID)])
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| PendingModuleItem {
+            employee_id: r.get(0),
+            name: r.get(1),
+            updated_at: r.get(2),
+            registered_device_id: r.get(3),
+            device_id: r.get(3),
+            generation_id: r.get(4),
+            generation: r.get(5),
+        })
+        .collect())
+}
+
+/// [`sql::LIST_BY_APPROVAL`]。
+pub async fn list_by_approval(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    approved: bool,
+) -> Result<Vec<ApprovalItem>, tokio_postgres::Error> {
+    let rows = tx
+        .query_typed(
+            sql::LIST_BY_APPROVAL,
+            &[(&tenant_id, Type::UUID), (&approved, Type::BOOL)],
+        )
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| ApprovalItem {
+            employee_id: r.get(0),
+            updated_at: r.get(1),
+            base_trim: base_trim_info(&r, 2),
+        })
+        .collect())
+}
+
+/// [`sql::APPROVE`] (chara の行だけ)。`Ok(true)` = 1 行承認した。
+pub async fn approve(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    employee_id: Uuid,
+    approved_by: Uuid,
+    updated_at: DateTime<Utc>,
+) -> Result<bool, tokio_postgres::Error> {
+    let n = tx
+        .execute_typed(
+            sql::APPROVE,
+            &[
+                (&tenant_id, Type::UUID),
+                (&employee_id, Type::UUID),
+                (&approved_by, Type::UUID),
+                (&updated_at, Type::TIMESTAMPTZ),
+            ],
+        )
+        .await?;
+    Ok(n == 1)
+}
+
+/// [`sql::REGISTRATION_COUNT`] (chara) か [`sql::REGISTRATION_COUNT_MODULE`] (module の世代)。
+pub async fn registration_count(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    employee_id: Uuid,
+    module: bool,
+) -> Result<(i64, bool), tokio_postgres::Error> {
+    let query = if module {
+        sql::REGISTRATION_COUNT_MODULE
+    } else {
+        sql::REGISTRATION_COUNT
+    };
+    let row = tx
+        .query_typed_one(
+            query,
+            &[(&tenant_id, Type::UUID), (&employee_id, Type::UUID)],
+        )
+        .await?;
+    Ok((row.get(0), row.get(1)))
+}
+
+/// [`sql::DELETE_GENERATIONS`] と [`sql::DELETE_DEVICE_RECORDS`] → [`sql::DELETE`]。登録 (基か世代) が 1 つでも在れば `true`。
+pub async fn delete(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    employee_id: Uuid,
+) -> Result<bool, tokio_postgres::Error> {
+    let args: [(&(dyn tokio_postgres::types::ToSql + Sync), Type); 2] =
+        [(&tenant_id, Type::UUID), (&employee_id, Type::UUID)];
+    let generations = tx.execute_typed(sql::DELETE_GENERATIONS, &args).await?;
+    tx.execute_typed(sql::DELETE_DEVICE_RECORDS, &args).await?;
+    let templates = tx.execute_typed(sql::DELETE, &args).await?;
+    Ok(templates == 1 || generations > 0)
+}
+
+/// 印を付ける: [`sql::TRIMMABLE_GENERATION`] → [`sql::REVERT_ACTIVE_GENERATION_TRIM`] → [`sql::INSERT_GENERATION_TRIM`] →
+/// [`sql::BUMP_GENERATION_VERSION`]。`Ok(None)` = 世代が無い・取り消してある。
+pub async fn set_generation_trim(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    generation_id: Uuid,
+    removed_indexes: &[i32],
+    trimmed_record: &str,
+    created_by: Uuid,
+) -> Result<Option<GenerationTrim>, tokio_postgres::Error> {
+    let target = tx
+        .query_typed_opt(
+            sql::TRIMMABLE_GENERATION,
+            &[(&tenant_id, Type::UUID), (&generation_id, Type::UUID)],
+        )
+        .await?;
+    let Some(target) = target else {
+        return Ok(None);
+    };
+    let employee_id: Uuid = target.get(0);
+    tx.execute_typed(
+        sql::REVERT_ACTIVE_GENERATION_TRIM,
+        &[
+            (&tenant_id, Type::UUID),
+            (&generation_id, Type::UUID),
+            (&created_by, Type::UUID),
+        ],
+    )
+    .await?;
+    let removed = removed_indexes.to_vec();
+    let hash = record_hash(trimmed_record);
+    let row = tx
+        .query_typed_one(
+            sql::INSERT_GENERATION_TRIM,
+            &[
+                (&tenant_id, Type::UUID),
+                (&generation_id, Type::UUID),
+                (&employee_id, Type::UUID),
+                (&removed, Type::INT4_ARRAY),
+                (&trimmed_record, Type::TEXT),
+                (&hash, Type::TEXT),
+                (&created_by, Type::UUID),
+            ],
+        )
+        .await?;
+    bump_generation_version(tx, tenant_id, generation_id).await?;
+    Ok(Some(GenerationTrim {
+        id: row.get(0),
+        removed_indexes: removed,
+        trimmed_record: trimmed_record.to_owned(),
+        created_at: row.get(1),
+        created_by_user_id: Some(created_by),
+    }))
+}
+
+/// [`sql::BUMP_GENERATION_VERSION`]。
+async fn bump_generation_version(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    generation_id: Uuid,
+) -> Result<(), tokio_postgres::Error> {
+    tx.execute_typed(
+        sql::BUMP_GENERATION_VERSION,
+        &[(&tenant_id, Type::UUID), (&generation_id, Type::UUID)],
+    )
+    .await?;
+    Ok(())
+}
+
+/// [`sql::REVERT_GENERATION_TRIM`] → (戻したときだけ) [`sql::BUMP_GENERATION_VERSION`]。
+pub async fn revert_generation_trim(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    trim_id: Uuid,
+    reverted_by: Uuid,
+) -> Result<bool, tokio_postgres::Error> {
+    let row = tx
+        .query_typed_opt(
+            sql::REVERT_GENERATION_TRIM,
+            &[
+                (&tenant_id, Type::UUID),
+                (&trim_id, Type::UUID),
+                (&reverted_by, Type::UUID),
+            ],
+        )
+        .await?;
+    let Some(row) = row else {
+        return Ok(false);
+    };
+    let generation_id: Uuid = row.get(0);
+    bump_generation_version(tx, tenant_id, generation_id).await?;
+    Ok(true)
+}
+
+/// [`sql::LIST_GENERATION_TRIMS`]。
+pub async fn list_generation_trims(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+) -> Result<Vec<RecordTrimItem>, tokio_postgres::Error> {
+    let rows = tx
+        .query_typed(sql::LIST_GENERATION_TRIMS, &[(&tenant_id, Type::UUID)])
+        .await?;
+    Ok(rows
+        .iter()
+        .map(|r| RecordTrimItem {
+            id: r.get(0),
+            employee_id: r.get(1),
+            name: r.get(2),
+            generation_id: r.get(3),
+            generation: r.get(4),
+            device_id: r.get(5),
+            removed_indexes: r.get(6),
+            created_at: r.get(7),
+            created_by_user_id: r.get(8),
+        })
+        .collect())
+}
+
+/// 備考の行の読み出し (列の並びは [`sql::LIST_GENERATION_NOTES`])。
+fn note_row(r: &tokio_postgres::Row) -> GenerationNote {
+    GenerationNote {
+        id: r.get(0),
+        generation_id: r.get(1),
+        employee_id: r.get(2),
+        generation: r.get(3),
+        body: r.get(4),
+        tags: r.get(5),
+        author_user_id: r.get(6),
+        created_at: r.get(7),
+        retracted_at: r.get(8),
+        retracted_by_user_id: r.get(9),
+    }
+}
+
+/// [`sql::INSERT_GENERATION_NOTE`]。`Ok(None)` = 世代が無い・乗務員が居ない。
+pub async fn add_generation_note(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    generation_id: Uuid,
+    body: &str,
+    tags: &[String],
+    author_user_id: Uuid,
+) -> Result<Option<GenerationNote>, tokio_postgres::Error> {
+    let tag_list = tags.to_vec();
+    let row = tx
+        .query_typed_opt(
+            sql::INSERT_GENERATION_NOTE,
+            &[
+                (&tenant_id, Type::UUID),
+                (&generation_id, Type::UUID),
+                (&body, Type::TEXT),
+                (&tag_list, Type::TEXT_ARRAY),
+                (&author_user_id, Type::UUID),
+            ],
+        )
+        .await?;
+    Ok(row.map(|r| GenerationNote {
+        id: r.get(0),
+        generation_id,
+        employee_id: r.get(2),
+        generation: r.get(3),
+        body: body.to_owned(),
+        tags: tag_list,
+        author_user_id,
+        created_at: r.get(1),
+        retracted_at: None,
+        retracted_by_user_id: None,
+    }))
+}
+
+/// [`sql::LIST_GENERATION_NOTES`]。
+pub async fn generation_notes(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    generation_id: Uuid,
+) -> Result<Vec<GenerationNote>, tokio_postgres::Error> {
+    let rows = tx
+        .query_typed(
+            sql::LIST_GENERATION_NOTES,
+            &[(&tenant_id, Type::UUID), (&generation_id, Type::UUID)],
+        )
+        .await?;
+    Ok(rows.iter().map(note_row).collect())
+}
+
+/// LIKE の語に使う文字 (`\` `%` `_`) を逃がす。
+fn like_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// [`sql::SEARCH_GENERATION_NOTES`]。
+pub async fn search_generation_notes(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    search: &NoteSearch,
+) -> Result<Vec<GenerationNote>, tokio_postgres::Error> {
+    let query = search.query.as_deref().map(like_escape);
+    let rows = tx
+        .query_typed(
+            sql::SEARCH_GENERATION_NOTES,
+            &[
+                (&tenant_id, Type::UUID),
+                (&query, Type::TEXT),
+                (&search.tag, Type::TEXT),
+                (&search.employee_id, Type::UUID),
+                (&search.limit, Type::INT8),
+            ],
+        )
+        .await?;
+    Ok(rows.iter().map(note_row).collect())
+}
+
+/// [`sql::RETRACT_GENERATION_NOTE`]。`Ok(true)` = 1 行取り下げた。
+pub async fn retract_generation_note(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    note_id: Uuid,
+    retracted_by: Uuid,
+) -> Result<bool, tokio_postgres::Error> {
+    let n = tx
+        .execute_typed(
+            sql::RETRACT_GENERATION_NOTE,
+            &[
+                (&tenant_id, Type::UUID),
+                (&note_id, Type::UUID),
+                (&retracted_by, Type::UUID),
+            ],
+        )
+        .await?;
+    Ok(n == 1)
+}
+
+/// [`sql::GENERATION_NOTE_COUNTS`]。
+pub async fn generation_note_counts(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    employee_id: Uuid,
+) -> Result<Vec<NoteCount>, tokio_postgres::Error> {
+    let rows = tx
+        .query_typed(
+            sql::GENERATION_NOTE_COUNTS,
+            &[(&tenant_id, Type::UUID), (&employee_id, Type::UUID)],
+        )
+        .await?;
+    Ok(rows
+        .iter()
+        .map(|r| NoteCount {
+            generation_id: r.get(0),
+            count: r.get(1),
+        })
+        .collect())
+}
+
 /// 日報の材料 ([`Facts`])。宛先 ([`report::sql::RECIPIENTS`]) が無ければ、記録は引かずに空の材料を返す。
 /// 見比べる相手は承認済みの module の記録 ([`list`])。記録を引くのは、見比べる記録が在るときだけ。
 pub async fn report_facts(
@@ -1381,13 +1515,13 @@ pub async fn report_facts(
     let others = if enrolled.is_empty() {
         Vec::new()
     } else {
-        list(tx, tenant_id, FORMAT_MODULE)
+        tx.query_typed(report::sql::OTHERS, &[(&tenant_id, Type::UUID)])
             .await?
-            .into_iter()
+            .iter()
             .map(|r| Other {
-                employee_id: r.employee_id,
-                name: r.name,
-                record: r.template,
+                employee_id: r.get(0),
+                name: r.get(1),
+                record: r.get(2),
             })
             .collect()
     };
@@ -1551,107 +1685,6 @@ impl VeinTemplatesRepository for PgVeinTemplates {
             .map_err(db_err)
     }
 
-    async fn list_by_approval(
-        &self,
-        tenant_id: Uuid,
-        approved: bool,
-    ) -> Result<Vec<ApprovalItem>, DbError> {
-        let mut client = self.client.lock().await;
-        client
-            .tenant_tx(tenant_id, move |tx| {
-                Box::pin(async move { list_by_approval(tx, tenant_id, approved).await })
-            })
-            .await
-            .map_err(db_err)
-    }
-
-    async fn approve(
-        &self,
-        tenant_id: Uuid,
-        employee_id: Uuid,
-        approved_by: Uuid,
-        updated_at: DateTime<Utc>,
-        device_id: Option<&str>,
-    ) -> Result<bool, DbError> {
-        let device_id = device_id.map(str::to_owned);
-        let mut client = self.client.lock().await;
-        client
-            .tenant_tx(tenant_id, move |tx| {
-                Box::pin(async move {
-                    approve(
-                        tx,
-                        tenant_id,
-                        employee_id,
-                        approved_by,
-                        updated_at,
-                        device_id.as_deref(),
-                    )
-                    .await
-                })
-            })
-            .await
-            .map_err(db_err)
-    }
-
-    async fn list_pending_modules(
-        &self,
-        tenant_id: Uuid,
-    ) -> Result<Vec<PendingModuleItem>, DbError> {
-        let mut client = self.client.lock().await;
-        client
-            .tenant_tx(tenant_id, move |tx| {
-                Box::pin(async move { list_pending_modules(tx, tenant_id).await })
-            })
-            .await
-            .map_err(db_err)
-    }
-
-    async fn approve_by_employee(
-        &self,
-        tenant_id: Uuid,
-        employee_id: Uuid,
-        approver_employee_id: Uuid,
-        updated_at: DateTime<Utc>,
-        device_id: Option<&str>,
-    ) -> Result<ApproveByEmployee, DbError> {
-        let device_id = device_id.map(str::to_owned);
-        let mut client = self.client.lock().await;
-        client
-            .tenant_tx(tenant_id, move |tx| {
-                Box::pin(async move {
-                    approve_by_employee(
-                        tx,
-                        tenant_id,
-                        employee_id,
-                        approver_employee_id,
-                        updated_at,
-                        device_id.as_deref(),
-                    )
-                    .await
-                })
-            })
-            .await
-            .map_err(db_err)
-    }
-
-    async fn registration_count(
-        &self,
-        tenant_id: Uuid,
-        employee_id: Uuid,
-        format: &str,
-    ) -> Result<(i64, bool), DbError> {
-        let format = format.to_owned();
-        let mut client = self.client.lock().await;
-        client
-            .tenant_tx(tenant_id, move |tx| {
-                Box::pin(
-                    async move { registration_count(tx, tenant_id, employee_id, &format).await },
-                )
-            })
-            .await
-            .map_err(db_err)
-    }
-
     async fn update_learned(
         &self,
         tenant_id: Uuid,
@@ -1665,58 +1698,6 @@ impl VeinTemplatesRepository for PgVeinTemplates {
             .tenant_tx(tenant_id, move |tx| {
                 Box::pin(async move {
                     update_learned(tx, tenant_id, id, &template, read_updated_at).await
-                })
-            })
-            .await
-            .map_err(db_err)
-    }
-
-    async fn upsert_device_record(
-        &self,
-        tenant_id: Uuid,
-        employee_id: Uuid,
-        device_id: &str,
-        record: &str,
-        approval: DeviceApproval,
-    ) -> Result<Option<DateTime<Utc>>, DbError> {
-        let device_id = device_id.to_owned();
-        let record = record.to_owned();
-        let mut client = self.client.lock().await;
-        client
-            .tenant_tx(tenant_id, move |tx| {
-                Box::pin(async move {
-                    upsert_device_record(tx, tenant_id, employee_id, &device_id, &record, approval)
-                        .await
-                })
-            })
-            .await
-            .map_err(db_err)
-    }
-
-    async fn replace_device_record(
-        &self,
-        tenant_id: Uuid,
-        employee_id: Uuid,
-        device_id: &str,
-        previous: &str,
-        record: &str,
-    ) -> Result<Option<DateTime<Utc>>, DbError> {
-        let device_id = device_id.to_owned();
-        let previous = previous.to_owned();
-        let record = record.to_owned();
-        let mut client = self.client.lock().await;
-        client
-            .tenant_tx(tenant_id, move |tx| {
-                Box::pin(async move {
-                    replace_device_record(
-                        tx,
-                        tenant_id,
-                        employee_id,
-                        &device_id,
-                        &previous,
-                        &record,
-                    )
-                    .await
                 })
             })
             .await
@@ -1759,43 +1740,6 @@ impl VeinTemplatesRepository for PgVeinTemplates {
                     list_device_record_history(tx, tenant_id, employee_id, &device_id, kind, limit)
                         .await
                 })
-            })
-            .await
-            .map_err(db_err)
-    }
-
-    async fn list_device_records(&self, tenant_id: Uuid) -> Result<Vec<DeviceRecordRow>, DbError> {
-        let mut client = self.client.lock().await;
-        client
-            .tenant_tx(tenant_id, move |tx| {
-                Box::pin(async move { list_device_records(tx, tenant_id).await })
-            })
-            .await
-            .map_err(db_err)
-    }
-
-    async fn list_device_records_since(
-        &self,
-        tenant_id: Uuid,
-        since: DateTime<Utc>,
-        limit: i64,
-    ) -> Result<Vec<DeviceRecordStateRow>, DbError> {
-        let mut client = self.client.lock().await;
-        client
-            .tenant_tx(tenant_id, move |tx| {
-                Box::pin(
-                    async move { list_device_records_since(tx, tenant_id, since, limit).await },
-                )
-            })
-            .await
-            .map_err(db_err)
-    }
-
-    async fn delete(&self, tenant_id: Uuid, employee_id: Uuid) -> Result<bool, DbError> {
-        let mut client = self.client.lock().await;
-        client
-            .tenant_tx(tenant_id, move |tx| {
-                Box::pin(async move { delete(tx, tenant_id, employee_id).await })
             })
             .await
             .map_err(db_err)
@@ -2208,174 +2152,6 @@ impl VeinTemplatesRepository for PgVeinTemplates {
             .map_err(db_err)
     }
 
-    async fn base_record(
-        &self,
-        tenant_id: Uuid,
-        employee_id: Uuid,
-    ) -> Result<Option<BaseRecord>, DbError> {
-        let mut client = self.client.lock().await;
-        client
-            .tenant_tx(tenant_id, move |tx| {
-                Box::pin(async move { base_record(tx, tenant_id, employee_id).await })
-            })
-            .await
-            .map_err(db_err)
-    }
-
-    async fn base_trim(
-        &self,
-        tenant_id: Uuid,
-        employee_id: Uuid,
-        expected_updated_at: DateTime<Utc>,
-        trimmed_record: &str,
-        removed_indexes: &[i32],
-        trimmed_by_user_id: Uuid,
-    ) -> Result<Option<(DateTime<Utc>, DateTime<Utc>)>, DbError> {
-        let trimmed = trimmed_record.to_owned();
-        let removed = removed_indexes.to_vec();
-        let mut client = self.client.lock().await;
-        client
-            .tenant_tx(tenant_id, move |tx| {
-                Box::pin(async move {
-                    base_trim(
-                        tx,
-                        tenant_id,
-                        employee_id,
-                        expected_updated_at,
-                        &trimmed,
-                        &removed,
-                        trimmed_by_user_id,
-                    )
-                    .await
-                })
-            })
-            .await
-            .map_err(db_err)
-    }
-
-    async fn base_trim_revert(
-        &self,
-        tenant_id: Uuid,
-        employee_id: Uuid,
-    ) -> Result<Option<DateTime<Utc>>, DbError> {
-        let mut client = self.client.lock().await;
-        client
-            .tenant_tx(tenant_id, move |tx| {
-                Box::pin(async move { base_trim_revert(tx, tenant_id, employee_id).await })
-            })
-            .await
-            .map_err(db_err)
-    }
-
-    async fn create_record_trim(
-        &self,
-        tenant_id: Uuid,
-        employee_id: Uuid,
-        device_id: &str,
-        removed_indexes: &[i32],
-        trimmed_record: &str,
-        created_by_user_id: Uuid,
-    ) -> Result<Option<RecordTrimRow>, DbError> {
-        let device_id = device_id.to_owned();
-        let removed = removed_indexes.to_vec();
-        let trimmed = trimmed_record.to_owned();
-        let mut client = self.client.lock().await;
-        client
-            .tenant_tx(tenant_id, move |tx| {
-                Box::pin(async move {
-                    create_record_trim(
-                        tx,
-                        tenant_id,
-                        employee_id,
-                        &device_id,
-                        &removed,
-                        &trimmed,
-                        created_by_user_id,
-                    )
-                    .await
-                })
-            })
-            .await
-            .map_err(db_err)
-    }
-
-    async fn revert_record_trim(&self, tenant_id: Uuid, id: Uuid) -> Result<bool, DbError> {
-        let mut client = self.client.lock().await;
-        client
-            .tenant_tx(tenant_id, move |tx| {
-                Box::pin(async move { revert_record_trim(tx, tenant_id, id).await })
-            })
-            .await
-            .map_err(db_err)
-    }
-
-    async fn revert_active_record_trim(
-        &self,
-        tenant_id: Uuid,
-        employee_id: Uuid,
-        device_id: &str,
-    ) -> Result<(), DbError> {
-        let device_id = device_id.to_owned();
-        let mut client = self.client.lock().await;
-        client
-            .tenant_tx(tenant_id, move |tx| {
-                Box::pin(async move {
-                    revert_active_record_trim(tx, tenant_id, employee_id, &device_id).await
-                })
-            })
-            .await
-            .map_err(db_err)
-    }
-
-    async fn record_trims_on_device(
-        &self,
-        tenant_id: Uuid,
-        device_id: &str,
-    ) -> Result<Vec<RecordTrimRow>, DbError> {
-        let device_id = device_id.to_owned();
-        let mut client = self.client.lock().await;
-        client
-            .tenant_tx(tenant_id, move |tx| {
-                Box::pin(async move { record_trims_on_device(tx, tenant_id, &device_id).await })
-            })
-            .await
-            .map_err(db_err)
-    }
-
-    async fn list_record_trims(&self, tenant_id: Uuid) -> Result<Vec<RecordTrimItem>, DbError> {
-        let mut client = self.client.lock().await;
-        client
-            .tenant_tx(tenant_id, move |tx| {
-                Box::pin(async move { list_record_trims(tx, tenant_id).await })
-            })
-            .await
-            .map_err(db_err)
-    }
-
-    async fn record_trims_of_tenant(&self, tenant_id: Uuid) -> Result<Vec<RecordTrimRow>, DbError> {
-        let mut client = self.client.lock().await;
-        client
-            .tenant_tx(tenant_id, move |tx| {
-                Box::pin(async move { record_trims_of_tenant(tx, tenant_id).await })
-            })
-            .await
-            .map_err(db_err)
-    }
-
-    async fn record_trims_of_employee(
-        &self,
-        tenant_id: Uuid,
-        employee_id: Uuid,
-    ) -> Result<Vec<RecordTrimRow>, DbError> {
-        let mut client = self.client.lock().await;
-        client
-            .tenant_tx(tenant_id, move |tx| {
-                Box::pin(async move { record_trims_of_employee(tx, tenant_id, employee_id).await })
-            })
-            .await
-            .map_err(db_err)
-    }
-
     async fn upsert_sync_report(
         &self,
         tenant_id: Uuid,
@@ -2400,6 +2176,354 @@ impl VeinTemplatesRepository for PgVeinTemplates {
         client
             .tenant_tx(tenant_id, move |tx| {
                 Box::pin(async move { sync_reports_of_employee(tx, tenant_id, employee_id).await })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn approve(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+        approved_by: Uuid,
+        updated_at: DateTime<Utc>,
+    ) -> Result<bool, DbError> {
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move {
+                    approve(tx, tenant_id, employee_id, approved_by, updated_at).await
+                })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn list_by_approval(
+        &self,
+        tenant_id: Uuid,
+        approved: bool,
+    ) -> Result<Vec<ApprovalItem>, DbError> {
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move { list_by_approval(tx, tenant_id, approved).await })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn registration_count(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+    ) -> Result<(i64, bool), DbError> {
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move { registration_count(tx, tenant_id, employee_id, false).await })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn module_registration_count(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+    ) -> Result<(i64, bool), DbError> {
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move { registration_count(tx, tenant_id, employee_id, true).await })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn delete(&self, tenant_id: Uuid, employee_id: Uuid) -> Result<bool, DbError> {
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move { delete(tx, tenant_id, employee_id).await })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn servable_generations(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Option<Uuid>,
+    ) -> Result<Vec<GenerationRow>, DbError> {
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move { servable_generations(tx, tenant_id, employee_id).await })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn approved_generations(&self, tenant_id: Uuid) -> Result<Vec<GenerationRow>, DbError> {
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move { approved_generations(tx, tenant_id).await })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn generations_of_employee(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+    ) -> Result<Vec<GenerationRow>, DbError> {
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move { generations_of_employee(tx, tenant_id, employee_id).await })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn generation_by_id(
+        &self,
+        tenant_id: Uuid,
+        generation_id: Uuid,
+    ) -> Result<Option<GenerationRow>, DbError> {
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move { generation_by_id(tx, tenant_id, generation_id).await })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn generations_since(
+        &self,
+        tenant_id: Uuid,
+        since: DateTime<Utc>,
+        limit: i64,
+    ) -> Result<Vec<GenerationRow>, DbError> {
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move { generations_since(tx, tenant_id, since, limit).await })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn create_generation(
+        &self,
+        tenant_id: Uuid,
+        new: &NewGeneration,
+    ) -> Result<Option<CreatedGeneration>, DbError> {
+        let new = new.clone();
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move { create_generation(tx, tenant_id, &new).await })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn approve_generation(
+        &self,
+        tenant_id: Uuid,
+        selector: &GenSelector,
+        approver: Approver,
+    ) -> Result<ApproveByEmployee, DbError> {
+        let selector = selector.clone();
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(
+                    async move { approve_generation(tx, tenant_id, &selector, approver).await },
+                )
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn revoke_generation(
+        &self,
+        tenant_id: Uuid,
+        generation_id: Uuid,
+        revoked_by: Uuid,
+        reason: &'static str,
+        allow_empty: bool,
+    ) -> Result<RevokeOutcome, DbError> {
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move {
+                    revoke_generation(
+                        tx,
+                        tenant_id,
+                        generation_id,
+                        revoked_by,
+                        reason,
+                        allow_empty,
+                    )
+                    .await
+                })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn list_pending_modules(
+        &self,
+        tenant_id: Uuid,
+    ) -> Result<Vec<PendingModuleItem>, DbError> {
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move { list_pending_modules(tx, tenant_id).await })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn set_generation_trim(
+        &self,
+        tenant_id: Uuid,
+        generation_id: Uuid,
+        removed_indexes: &[i32],
+        trimmed_record: &str,
+        created_by: Uuid,
+    ) -> Result<Option<GenerationTrim>, DbError> {
+        let removed = removed_indexes.to_vec();
+        let trimmed = trimmed_record.to_owned();
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move {
+                    set_generation_trim(
+                        tx,
+                        tenant_id,
+                        generation_id,
+                        &removed,
+                        &trimmed,
+                        created_by,
+                    )
+                    .await
+                })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn revert_generation_trim(
+        &self,
+        tenant_id: Uuid,
+        trim_id: Uuid,
+        reverted_by: Uuid,
+    ) -> Result<bool, DbError> {
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move {
+                    revert_generation_trim(tx, tenant_id, trim_id, reverted_by).await
+                })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn list_generation_trims(&self, tenant_id: Uuid) -> Result<Vec<RecordTrimItem>, DbError> {
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move { list_generation_trims(tx, tenant_id).await })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn add_generation_note(
+        &self,
+        tenant_id: Uuid,
+        generation_id: Uuid,
+        body: &str,
+        tags: &[String],
+        author_user_id: Uuid,
+    ) -> Result<Option<GenerationNote>, DbError> {
+        let body = body.to_owned();
+        let tags = tags.to_vec();
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move {
+                    add_generation_note(tx, tenant_id, generation_id, &body, &tags, author_user_id)
+                        .await
+                })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn generation_notes(
+        &self,
+        tenant_id: Uuid,
+        generation_id: Uuid,
+    ) -> Result<Vec<GenerationNote>, DbError> {
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move { generation_notes(tx, tenant_id, generation_id).await })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn search_generation_notes(
+        &self,
+        tenant_id: Uuid,
+        search: &NoteSearch,
+    ) -> Result<Vec<GenerationNote>, DbError> {
+        let search = search.clone();
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move { search_generation_notes(tx, tenant_id, &search).await })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn retract_generation_note(
+        &self,
+        tenant_id: Uuid,
+        note_id: Uuid,
+        retracted_by: Uuid,
+    ) -> Result<bool, DbError> {
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move {
+                    retract_generation_note(tx, tenant_id, note_id, retracted_by).await
+                })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn generation_note_counts(
+        &self,
+        tenant_id: Uuid,
+        employee_id: Uuid,
+    ) -> Result<Vec<NoteCount>, DbError> {
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move { generation_note_counts(tx, tenant_id, employee_id).await })
             })
             .await
             .map_err(db_err)

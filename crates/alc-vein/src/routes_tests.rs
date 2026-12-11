@@ -24,11 +24,12 @@ use crate::auth_shots::{
 use crate::matcher::{self, synth, MAX_TEMPLATES};
 use crate::mismatch_alert::{Decision, Hit, Source};
 use crate::repo::{
-    ApprovalItem, ApproveByEmployee, BaseRecord, BaseTrimInfo, BiometricConsentItem,
-    CollisionNotice, ConsentExclusionItem, DeviceApproval, DeviceExclusionItem, DeviceRecordRow,
-    DeviceRecordStateRow, NewMatchEvent, NewStudyCheckEvent, NewSyncReport, PendingModuleItem,
-    RecordTrimItem, RecordTrimRow, SyncReportRow, VeinTemplateRow, VeinTemplatesRepository,
-    FORMAT_MODULE, HISTORY_PREVIOUS,
+    ApprovalItem, ApproveByEmployee, Approver, BaseTrimInfo, BiometricConsentItem, CollisionNotice,
+    ConsentExclusionItem, CreatedGeneration, DeviceExclusionItem, GenApproval, GenSelector,
+    GenerationNote, GenerationRow, GenerationTrim, NewGeneration, NewMatchEvent,
+    NewStudyCheckEvent, NewSyncReport, NoteCount, NoteSearch, PendingModuleItem, RecordTrimItem,
+    RevokeOutcome, SyncReportRow, VeinTemplateRow, VeinTemplatesRepository, APPROVAL_ADMIN,
+    APPROVAL_MANAGER, FORMAT_MODULE, GEN_APPROVED, GEN_PENDING, GEN_REVOKED, ORIGIN_REGISTER,
 };
 use crate::VeinState;
 
@@ -40,26 +41,34 @@ struct FakeRepo {
     rows: Mutex<Vec<VeinTemplateRow>>,
     /// 承認待ちの乗務員 (`rows` のうち `list` に出さないもの)。
     pending: Mutex<Vec<Uuid>>,
-    /// `rows` のうち形式が module の乗務員 (それ以外は chara)。
-    modules: Mutex<Vec<Uuid>>,
     /// 承認した管理者の user_id (承認した順)。
     approved_by: Mutex<Vec<Uuid>>,
     /// role に manager か admin を持つ乗務員。
     managers: Mutex<Vec<Uuid>>,
     /// 運行管理者として承認された (対象, 承認者)。
     approved_by_employee: Mutex<Vec<(Uuid, Uuid)>>,
-    /// 端末ごとの記録 (`vein_device_records`)。
-    device_records: Mutex<Vec<DeviceRecordRow>>,
-    /// 端末ごとの記録の承認 ((乗務員, 端末) → 承認の種類。無ければ承認済み)。
-    device_approvals: Mutex<Vec<((Uuid, String), DeviceApproval)>>,
+    /// module の世代 (全員分)。
+    gens: Mutex<Vec<GenerationRow>>,
+    /// 世代の備考 (足した順)。
+    notes: Mutex<Vec<GenerationNote>>,
+    /// 世代のメソッドのうち、DB エラーにするもの (メソッド名)。
+    fail_gen: Mutex<Vec<&'static str>>,
+    /// 登録の履歴 (`vein_enroll_events`) に足した行 (乗務員, 端末)。
+    enroll_events: Mutex<Vec<(Uuid, Option<String>)>>,
+    /// 世代を読むメソッド (一覧・承認済み) だけを DB エラーにする。
+    fail_device_list: AtomicBool,
+    /// 世代を作る (`create_generation`) だけを DB エラーにする。
+    fail_device_upsert: AtomicBool,
+    /// 配る世代の読み出し (`servable_generations`) が空を返す (読み出しの間に取り消された)。
+    servable_empty: AtomicBool,
+    /// 世代を作る (`create_generation`) が「乗務員が居ない」(None) を返す。
+    create_none: AtomicBool,
+    /// 世代の時刻を進める数 ([`FakeRepo::tick`])。
+    clock: std::sync::atomic::AtomicI64,
     fail: AtomicBool,
     /// upsert だけを DB エラーにする (人数の数えは通す)。
     fail_upsert: AtomicBool,
     conflict: AtomicBool,
-    /// list_device_records だけを DB エラーにする。
-    fail_device_list: AtomicBool,
-    /// upsert_device_record (と replace_device_record) だけを DB エラーにする。
-    fail_device_upsert: AtomicBool,
     /// 端末の記録の履歴 (乗務員, 端末, kind, 記録)。足した順
     history: Mutex<Vec<(Uuid, String, &'static str, String)>>,
     /// update_learned の呼び出し (id, 読んだ updated_at)。
@@ -94,10 +103,6 @@ struct FakeRepo {
     exclusions: Mutex<Vec<DeviceExclusionItem>>,
     /// 重複の通知・外す印・本を抜いた記録のメソッドのうち、DB エラーにするもの (メソッド名)
     fail_exclusion_methods: Mutex<Vec<&'static str>>,
-    /// 本を抜いた記録 (効いている行だけ。元に戻したら消す)
-    trims: Mutex<Vec<RecordTrimRow>>,
-    /// 基の記録の本を抜いた跡 (乗務員, 退避した元の記録, 跡)。登録し直したら消える
-    base_trims: Mutex<Vec<(Uuid, String, BaseTrimInfo)>>,
     /// 端末が預けた書き直しの報告 (乗務員, 報告)。(端末, 乗務員) ごとに 1 行
     sync_reports: Mutex<Vec<(Uuid, SyncReportRow)>>,
     /// 重複の通知の行に残した A の 1 本 ((A, B, 端末), 記録)
@@ -112,20 +117,36 @@ struct FakeRepo {
 type CaptureKey = (Uuid, Uuid, String);
 
 impl FakeRepo {
-    fn device_approval(&self, d: &DeviceRecordRow) -> DeviceApproval {
-        self.device_approvals
+    /// 世代の時刻 (呼ぶたびに 1 秒進む)。
+    fn tick(&self) -> DateTime<Utc> {
+        // 1 時間前から 1 秒ずつ進む (点検の `since` の既定 = 直近 24 時間に入る)
+        Utc::now() - chrono::Duration::hours(1)
+            + chrono::Duration::seconds(self.clock.fetch_add(1, Ordering::SeqCst))
+    }
+
+    fn is_live(&self, employee_id: Uuid) -> bool {
+        self.employees
             .lock()
             .unwrap()
             .iter()
-            .find(|((e, dev), _)| *e == d.employee_id && *dev == d.device_id)
-            .map(|(_, a)| *a)
-            .unwrap_or(DeviceApproval::Approved)
+            .any(|(id, _)| *id == employee_id)
     }
 
-    fn set_device_approval(&self, employee_id: Uuid, device_id: &str, approval: DeviceApproval) {
-        let mut approvals = self.device_approvals.lock().unwrap();
-        approvals.retain(|((e, dev), _)| !(*e == employee_id && dev == device_id));
-        approvals.push(((employee_id, device_id.to_string()), approval));
+    fn gen_check(&self, method: &'static str) -> Result<(), DbError> {
+        self.check()?;
+        let reads = matches!(
+            method,
+            "servable_generations" | "approved_generations" | "generations_since"
+        );
+        if (reads && self.fail_device_list.load(Ordering::SeqCst))
+            || (method == "create_generation" && self.fail_device_upsert.load(Ordering::SeqCst))
+        {
+            return Err(DbError::Other("pool timed out".into()));
+        }
+        if self.fail_gen.lock().unwrap().contains(&method) {
+            return Err(DbError::Other("pool timed out".into()));
+        }
+        Ok(())
     }
 
     fn name_of(&self, employee_id: Uuid) -> String {
@@ -187,241 +208,29 @@ impl FakeRepo {
             .template
             .clone()
     }
+
+    /// 乗務員の世代 (番号の小さい順)。
+    fn gens_of(&self, employee_id: Uuid) -> Vec<GenerationRow> {
+        let mut gens: Vec<GenerationRow> = self
+            .gens
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|g| g.employee_id == employee_id)
+            .cloned()
+            .collect();
+        gens.sort_by_key(|g| g.generation);
+        gens
+    }
+
+    /// 乗務員の一番新しい世代 (番号が最大。取り消しも含む)。
+    fn latest_gen(&self, employee_id: Uuid) -> GenerationRow {
+        self.gens_of(employee_id).pop().unwrap()
+    }
 }
 
 #[async_trait]
 impl VeinTemplatesRepository for FakeRepo {
-    async fn upsert(
-        &self,
-        _tenant_id: Uuid,
-        employee_id: Uuid,
-        template: &str,
-        format: &str,
-        registered_device_id: Option<&str>,
-    ) -> Result<Option<DateTime<Utc>>, DbError> {
-        self.check()?;
-        if self.fail_upsert.load(Ordering::SeqCst) {
-            return Err(DbError::Other("pool timed out".into()));
-        }
-        let employees = self.employees.lock().unwrap();
-        let Some((_, name)) = employees.iter().find(|(id, _)| *id == employee_id) else {
-            return Ok(None);
-        };
-        let now = Utc::now();
-        // 登録し直すと、基の記録の本を抜いた跡と退避した元の記録は消える
-        self.base_trims
-            .lock()
-            .unwrap()
-            .retain(|(e, _, _)| *e != employee_id);
-        let mut rows = self.rows.lock().unwrap();
-        rows.retain(|r| r.employee_id != employee_id);
-        rows.push(VeinTemplateRow {
-            id: Uuid::new_v4(),
-            employee_id,
-            name: name.clone(),
-            template: template.to_string(),
-            updated_at: now,
-            registered_device_id: registered_device_id.map(str::to_owned),
-        });
-        // 形式も上書きする
-        let mut modules = self.modules.lock().unwrap();
-        modules.retain(|e| *e != employee_id);
-        if format == FORMAT_MODULE {
-            modules.push(employee_id);
-        }
-        // 登録は上書きも承認待ち
-        let mut pending = self.pending.lock().unwrap();
-        pending.retain(|e| *e != employee_id);
-        pending.push(employee_id);
-        Ok(Some(now))
-    }
-
-    async fn list(&self, _tenant_id: Uuid, format: &str) -> Result<Vec<VeinTemplateRow>, DbError> {
-        self.check()?;
-        let pending = self.pending.lock().unwrap();
-        let modules = self.modules.lock().unwrap();
-        let rows = self.rows.lock().unwrap();
-        Ok(rows
-            .iter()
-            .filter(|r| {
-                !pending.contains(&r.employee_id)
-                    && modules.contains(&r.employee_id) == (format == FORMAT_MODULE)
-            })
-            .cloned()
-            .collect())
-    }
-
-    async fn list_by_approval(
-        &self,
-        _tenant_id: Uuid,
-        approved: bool,
-    ) -> Result<Vec<ApprovalItem>, DbError> {
-        self.check()?;
-        let pending = self.pending.lock().unwrap();
-        let rows = self.rows.lock().unwrap();
-        Ok(rows
-            .iter()
-            .filter(|r| pending.contains(&r.employee_id) != approved)
-            .map(|r| ApprovalItem {
-                employee_id: r.employee_id,
-                updated_at: r.updated_at,
-                base_trim: self
-                    .base_trims
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .find(|(e, _, _)| *e == r.employee_id)
-                    .map(|(_, _, t)| t.clone()),
-            })
-            .collect())
-    }
-
-    async fn approve(
-        &self,
-        _tenant_id: Uuid,
-        employee_id: Uuid,
-        approved_by: Uuid,
-        updated_at: DateTime<Utc>,
-        device_id: Option<&str>,
-    ) -> Result<bool, DbError> {
-        self.check()?;
-        if let Some(device_id) = device_id {
-            let waiting = self.device_records.lock().unwrap().iter().any(|d| {
-                d.employee_id == employee_id
-                    && d.device_id == device_id
-                    && d.updated_at == updated_at
-                    && self.device_approval(d) == DeviceApproval::Pending
-            });
-            if !waiting {
-                return Ok(false);
-            }
-            self.set_device_approval(employee_id, device_id, DeviceApproval::Approved);
-            self.approved_by.lock().unwrap().push(approved_by);
-            return Ok(true);
-        }
-        let mut pending = self.pending.lock().unwrap();
-        let rows = self.rows.lock().unwrap();
-        let version_matches = rows
-            .iter()
-            .any(|r| r.employee_id == employee_id && r.updated_at == updated_at);
-        if !version_matches || !pending.contains(&employee_id) {
-            return Ok(false);
-        }
-        pending.retain(|e| *e != employee_id);
-        self.approved_by.lock().unwrap().push(approved_by);
-        Ok(true)
-    }
-
-    async fn list_pending_modules(
-        &self,
-        _tenant_id: Uuid,
-    ) -> Result<Vec<PendingModuleItem>, DbError> {
-        self.check()?;
-        let pending = self.pending.lock().unwrap();
-        let modules = self.modules.lock().unwrap();
-        let rows = self.rows.lock().unwrap();
-        Ok(rows
-            .iter()
-            .filter(|r| pending.contains(&r.employee_id) && modules.contains(&r.employee_id))
-            .map(|r| PendingModuleItem {
-                employee_id: r.employee_id,
-                name: r.name.clone(),
-                updated_at: r.updated_at,
-                registered_device_id: r.registered_device_id.clone(),
-                device_id: None,
-            })
-            .chain(
-                self.device_records
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .filter(|d| self.device_approval(d) == DeviceApproval::Pending)
-                    .map(|d| PendingModuleItem {
-                        employee_id: d.employee_id,
-                        name: self.name_of(d.employee_id),
-                        updated_at: d.updated_at,
-                        registered_device_id: Some(d.device_id.clone()),
-                        device_id: Some(d.device_id.clone()),
-                    }),
-            )
-            .collect())
-    }
-
-    async fn approve_by_employee(
-        &self,
-        _tenant_id: Uuid,
-        employee_id: Uuid,
-        approver_employee_id: Uuid,
-        updated_at: DateTime<Utc>,
-        device_id: Option<&str>,
-    ) -> Result<ApproveByEmployee, DbError> {
-        self.check()?;
-        if !self
-            .managers
-            .lock()
-            .unwrap()
-            .contains(&approver_employee_id)
-        {
-            return Ok(ApproveByEmployee::ApproverNotManager);
-        }
-        let mut pending = self.pending.lock().unwrap();
-        let modules = self.modules.lock().unwrap();
-        let rows = self.rows.lock().unwrap();
-        let enrolled = rows.iter().any(|r| r.employee_id == approver_employee_id)
-            && modules.contains(&approver_employee_id)
-            && !pending.contains(&approver_employee_id);
-        if !enrolled {
-            return Ok(ApproveByEmployee::ApproverNotEnrolled);
-        }
-        if let Some(device_id) = device_id {
-            let devices = self.device_records.lock().unwrap();
-            let waiting = devices.iter().any(|d| {
-                d.employee_id == employee_id
-                    && d.device_id == device_id
-                    && d.updated_at == updated_at
-                    && self.device_approval(d) == DeviceApproval::Pending
-            });
-            if !waiting {
-                return Ok(ApproveByEmployee::Conflict);
-            }
-            self.set_device_approval(employee_id, device_id, DeviceApproval::Approved);
-            self.approved_by_employee
-                .lock()
-                .unwrap()
-                .push((employee_id, approver_employee_id));
-            return Ok(ApproveByEmployee::Approved);
-        }
-        let version_matches = rows
-            .iter()
-            .any(|r| r.employee_id == employee_id && r.updated_at == updated_at);
-        if !version_matches || !pending.contains(&employee_id) {
-            return Ok(ApproveByEmployee::Conflict);
-        }
-        pending.retain(|e| *e != employee_id);
-        self.approved_by_employee
-            .lock()
-            .unwrap()
-            .push((employee_id, approver_employee_id));
-        Ok(ApproveByEmployee::Approved)
-    }
-
-    async fn registration_count(
-        &self,
-        _tenant_id: Uuid,
-        employee_id: Uuid,
-        format: &str,
-    ) -> Result<(i64, bool), DbError> {
-        self.check()?;
-        let modules = self.modules.lock().unwrap();
-        let rows = self.rows.lock().unwrap();
-        let of_format: Vec<_> = rows
-            .iter()
-            .filter(|r| modules.contains(&r.employee_id) == (format == FORMAT_MODULE))
-            .collect();
-        let enrolled = of_format.iter().any(|r| r.employee_id == employee_id);
-        Ok((of_format.len() as i64, enrolled))
-    }
-
     async fn update_learned(
         &self,
         _tenant_id: Uuid,
@@ -444,70 +253,6 @@ impl VeinTemplatesRepository for FakeRepo {
         row.template = template.to_string();
         row.updated_at = Utc::now();
         Ok(true)
-    }
-
-    async fn upsert_device_record(
-        &self,
-        _tenant_id: Uuid,
-        employee_id: Uuid,
-        device_id: &str,
-        record: &str,
-        approval: DeviceApproval,
-    ) -> Result<Option<DateTime<Utc>>, DbError> {
-        self.check()?;
-        if self.fail_device_upsert.load(Ordering::SeqCst) {
-            return Err(DbError::Other("pool timed out".into()));
-        }
-        let approved_module = self.modules.lock().unwrap().contains(&employee_id)
-            && !self.pending.lock().unwrap().contains(&employee_id)
-            && self
-                .rows
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|r| r.employee_id == employee_id);
-        if !approved_module {
-            return Ok(None);
-        }
-        let now = Utc::now();
-        let mut devices = self.device_records.lock().unwrap();
-        devices.retain(|d| !(d.employee_id == employee_id && d.device_id == device_id));
-        devices.push(DeviceRecordRow {
-            employee_id,
-            device_id: device_id.to_string(),
-            record: record.to_string(),
-            updated_at: now,
-        });
-        self.set_device_approval(employee_id, device_id, approval);
-        Ok(Some(now))
-    }
-
-    async fn replace_device_record(
-        &self,
-        tenant_id: Uuid,
-        employee_id: Uuid,
-        device_id: &str,
-        previous: &str,
-        record: &str,
-    ) -> Result<Option<DateTime<Utc>>, DbError> {
-        let updated_at = self
-            .upsert_device_record(
-                tenant_id,
-                employee_id,
-                device_id,
-                record,
-                DeviceApproval::Approved,
-            )
-            .await?;
-        if updated_at.is_some() {
-            self.history.lock().unwrap().push((
-                employee_id,
-                device_id.to_string(),
-                HISTORY_PREVIOUS,
-                previous.to_string(),
-            ));
-        }
-        Ok(updated_at)
     }
 
     async fn append_device_record_history(
@@ -544,51 +289,6 @@ impl VeinTemplatesRepository for FakeRepo {
             .take(usize::try_from(limit).unwrap())
             .map(|h| h.3.clone())
             .collect())
-    }
-
-    async fn list_device_records(&self, _tenant_id: Uuid) -> Result<Vec<DeviceRecordRow>, DbError> {
-        self.check()?;
-        if self.fail_device_list.load(Ordering::SeqCst) {
-            return Err(DbError::Other("pool timed out".into()));
-        }
-        Ok(self
-            .device_records
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|d| self.device_approval(d) != DeviceApproval::Pending)
-            .cloned()
-            .collect())
-    }
-
-    async fn list_device_records_since(
-        &self,
-        _tenant_id: Uuid,
-        since: DateTime<Utc>,
-        limit: i64,
-    ) -> Result<Vec<DeviceRecordStateRow>, DbError> {
-        self.check()?;
-        let mut rows: Vec<DeviceRecordStateRow> = self
-            .device_records
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|d| d.updated_at >= since)
-            .map(|d| {
-                let (approved, auto_approved) = self.device_approval(d).flags();
-                DeviceRecordStateRow {
-                    employee_id: d.employee_id,
-                    device_id: d.device_id.clone(),
-                    record: d.record.clone(),
-                    updated_at: d.updated_at,
-                    approved_at: approved.then_some(d.updated_at),
-                    auto_approved,
-                }
-            })
-            .collect();
-        rows.sort_by_key(|r| r.updated_at);
-        rows.truncate(limit as usize);
-        Ok(rows)
     }
 
     async fn insert_auth_shot(
@@ -1066,180 +766,6 @@ impl VeinTemplatesRepository for FakeRepo {
         Ok(found.first().map(|(_, c)| c.clone()))
     }
 
-    async fn base_record(
-        &self,
-        _tenant_id: Uuid,
-        employee_id: Uuid,
-    ) -> Result<Option<BaseRecord>, DbError> {
-        self.check_exclusion("base_record")?;
-        let approved_module = !self.pending.lock().unwrap().contains(&employee_id)
-            && self.modules.lock().unwrap().contains(&employee_id);
-        let rows = self.rows.lock().unwrap();
-        let row = rows.iter().find(|r| r.employee_id == employee_id);
-        let trims = self.base_trims.lock().unwrap();
-        let trim = trims.iter().find(|(e, _, _)| *e == employee_id);
-        Ok(row.filter(|_| approved_module).map(|r| BaseRecord {
-            template: r.template.clone(),
-            updated_at: r.updated_at,
-            original_record: trim.map(|(_, o, _)| o.clone()),
-            trim: trim.map(|(_, _, t)| t.clone()),
-        }))
-    }
-
-    async fn base_trim(
-        &self,
-        _tenant_id: Uuid,
-        employee_id: Uuid,
-        expected_updated_at: DateTime<Utc>,
-        trimmed_record: &str,
-        removed_indexes: &[i32],
-        trimmed_by_user_id: Uuid,
-    ) -> Result<Option<(DateTime<Utc>, DateTime<Utc>)>, DbError> {
-        self.check_exclusion("base_trim")?;
-        if self.conflict.load(Ordering::SeqCst) {
-            return Ok(None);
-        }
-        let mut rows = self.rows.lock().unwrap();
-        let Some(row) = rows
-            .iter_mut()
-            .find(|r| r.employee_id == employee_id && r.updated_at == expected_updated_at)
-        else {
-            return Ok(None);
-        };
-        let now = Utc::now();
-        let mut trims = self.base_trims.lock().unwrap();
-        // 退避するのは最初の元の記録だけ (二重に抜いても、元は上書きしない)
-        let original = trims
-            .iter()
-            .find(|(e, _, _)| *e == employee_id)
-            .map_or_else(|| row.template.clone(), |(_, o, _)| o.clone());
-        trims.retain(|(e, _, _)| *e != employee_id);
-        trims.push((
-            employee_id,
-            original,
-            BaseTrimInfo {
-                removed_indexes: removed_indexes.to_vec(),
-                trimmed_at: now,
-                trimmed_by_user_id: Some(trimmed_by_user_id),
-            },
-        ));
-        row.template = trimmed_record.to_owned();
-        row.updated_at = now;
-        Ok(Some((now, now)))
-    }
-
-    async fn base_trim_revert(
-        &self,
-        _tenant_id: Uuid,
-        employee_id: Uuid,
-    ) -> Result<Option<DateTime<Utc>>, DbError> {
-        self.check_exclusion("base_trim_revert")?;
-        let mut trims = self.base_trims.lock().unwrap();
-        let Some(at) = trims.iter().position(|(e, _, _)| *e == employee_id) else {
-            return Ok(None);
-        };
-        let (_, original, _) = trims.remove(at);
-        let now = Utc::now();
-        let mut rows = self.rows.lock().unwrap();
-        let row = rows
-            .iter_mut()
-            .find(|r| r.employee_id == employee_id)
-            .unwrap();
-        row.template = original;
-        row.updated_at = now;
-        Ok(Some(now))
-    }
-
-    async fn create_record_trim(
-        &self,
-        _tenant_id: Uuid,
-        employee_id: Uuid,
-        device_id: &str,
-        removed_indexes: &[i32],
-        trimmed_record: &str,
-        created_by_user_id: Uuid,
-    ) -> Result<Option<RecordTrimRow>, DbError> {
-        self.check_exclusion("create_record_trim")?;
-        if self.name_of(employee_id).is_empty() {
-            return Ok(None);
-        }
-        let row = RecordTrimRow {
-            id: Uuid::new_v4(),
-            employee_id,
-            device_id: device_id.to_owned(),
-            removed_indexes: removed_indexes.to_vec(),
-            trimmed_record: trimmed_record.to_owned(),
-            created_at: Utc::now(),
-            created_by_user_id: Some(created_by_user_id),
-        };
-        let mut trims = self.trims.lock().unwrap();
-        trims.retain(|t| !(t.employee_id == employee_id && t.device_id == device_id));
-        trims.push(row.clone());
-        Ok(Some(row))
-    }
-
-    async fn revert_record_trim(&self, _tenant_id: Uuid, id: Uuid) -> Result<bool, DbError> {
-        self.check_exclusion("revert_record_trim")?;
-        let mut trims = self.trims.lock().unwrap();
-        let before = trims.len();
-        trims.retain(|t| t.id != id);
-        Ok(trims.len() < before)
-    }
-
-    async fn revert_active_record_trim(
-        &self,
-        _tenant_id: Uuid,
-        employee_id: Uuid,
-        device_id: &str,
-    ) -> Result<(), DbError> {
-        self.check_exclusion("revert_active_record_trim")?;
-        self.trims
-            .lock()
-            .unwrap()
-            .retain(|t| !(t.employee_id == employee_id && t.device_id == device_id));
-        Ok(())
-    }
-
-    async fn record_trims_on_device(
-        &self,
-        _tenant_id: Uuid,
-        device_id: &str,
-    ) -> Result<Vec<RecordTrimRow>, DbError> {
-        self.check_exclusion("record_trims_on_device")?;
-        Ok(self
-            .trims
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|t| t.device_id == device_id)
-            .cloned()
-            .collect())
-    }
-
-    async fn record_trims_of_tenant(
-        &self,
-        _tenant_id: Uuid,
-    ) -> Result<Vec<RecordTrimRow>, DbError> {
-        self.check_exclusion("record_trims_of_tenant")?;
-        Ok(self.trims.lock().unwrap().clone())
-    }
-
-    async fn record_trims_of_employee(
-        &self,
-        _tenant_id: Uuid,
-        employee_id: Uuid,
-    ) -> Result<Vec<RecordTrimRow>, DbError> {
-        self.check_exclusion("record_trims_of_employee")?;
-        Ok(self
-            .trims
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|t| t.employee_id == employee_id)
-            .cloned()
-            .collect())
-    }
-
     async fn upsert_sync_report(
         &self,
         _tenant_id: Uuid,
@@ -1283,36 +809,627 @@ impl VeinTemplatesRepository for FakeRepo {
         Ok(rows)
     }
 
-    async fn list_record_trims(&self, _tenant_id: Uuid) -> Result<Vec<RecordTrimItem>, DbError> {
-        self.check_exclusion("list_record_trims")?;
-        Ok(self
-            .trims
+    async fn upsert(
+        &self,
+        _tenant_id: Uuid,
+        employee_id: Uuid,
+        template: &str,
+        _format: &str,
+        registered_device_id: Option<&str>,
+    ) -> Result<Option<DateTime<Utc>>, DbError> {
+        self.check()?;
+        if self.fail_upsert.load(Ordering::SeqCst) {
+            return Err(DbError::Other("pool timed out".into()));
+        }
+        let employees = self.employees.lock().unwrap();
+        let Some((_, name)) = employees.iter().find(|(id, _)| *id == employee_id) else {
+            return Ok(None);
+        };
+        let now = Utc::now();
+        let mut rows = self.rows.lock().unwrap();
+        rows.retain(|r| r.employee_id != employee_id);
+        rows.push(VeinTemplateRow {
+            id: Uuid::new_v4(),
+            employee_id,
+            name: name.clone(),
+            template: template.to_string(),
+            updated_at: now,
+            registered_device_id: registered_device_id.map(str::to_owned),
+        });
+        // 登録は上書きも承認待ち
+        let mut pending = self.pending.lock().unwrap();
+        pending.retain(|e| *e != employee_id);
+        pending.push(employee_id);
+        Ok(Some(now))
+    }
+
+    /// chara の承認済みの行だけ (module は世代で持つので、`FORMAT_MODULE` は空)。
+    async fn list(&self, _tenant_id: Uuid, format: &str) -> Result<Vec<VeinTemplateRow>, DbError> {
+        self.check()?;
+        if format == FORMAT_MODULE {
+            return Ok(vec![]);
+        }
+        let pending = self.pending.lock().unwrap();
+        let rows = self.rows.lock().unwrap();
+        Ok(rows
+            .iter()
+            .filter(|r| !pending.contains(&r.employee_id))
+            .cloned()
+            .collect())
+    }
+
+    async fn list_by_approval(
+        &self,
+        _tenant_id: Uuid,
+        approved: bool,
+    ) -> Result<Vec<ApprovalItem>, DbError> {
+        self.check()?;
+        let pending = self.pending.lock().unwrap();
+        let rows = self.rows.lock().unwrap();
+        let mut out: Vec<ApprovalItem> = rows
+            .iter()
+            .filter(|r| pending.contains(&r.employee_id) != approved)
+            .map(|r| ApprovalItem {
+                employee_id: r.employee_id,
+                updated_at: r.updated_at,
+                base_trim: None,
+            })
+            .collect();
+        let gens = self.gens.lock().unwrap();
+        for g in gens.iter().filter(|g| self.is_live(g.employee_id)) {
+            let latest = gens
+                .iter()
+                .filter(|o| o.employee_id == g.employee_id && o.is_approved())
+                .map(|o| o.generation)
+                .max();
+            let listed = if approved {
+                g.is_approved() && Some(g.generation) == latest
+            } else {
+                g.status == GEN_PENDING
+            };
+            if listed {
+                out.push(ApprovalItem {
+                    employee_id: g.employee_id,
+                    updated_at: g.content_version,
+                    base_trim: g.trim.as_ref().map(|t| BaseTrimInfo {
+                        removed_indexes: t.removed_indexes.clone(),
+                        trimmed_at: t.created_at,
+                        trimmed_by_user_id: t.created_by_user_id,
+                    }),
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    async fn approve(
+        &self,
+        _tenant_id: Uuid,
+        employee_id: Uuid,
+        approved_by: Uuid,
+        updated_at: DateTime<Utc>,
+    ) -> Result<bool, DbError> {
+        self.check()?;
+        let mut pending = self.pending.lock().unwrap();
+        let rows = self.rows.lock().unwrap();
+        let version_matches = rows
+            .iter()
+            .any(|r| r.employee_id == employee_id && r.updated_at == updated_at);
+        if !version_matches || !pending.contains(&employee_id) {
+            return Ok(false);
+        }
+        pending.retain(|e| *e != employee_id);
+        self.approved_by.lock().unwrap().push(approved_by);
+        Ok(true)
+    }
+
+    async fn list_pending_modules(
+        &self,
+        _tenant_id: Uuid,
+    ) -> Result<Vec<PendingModuleItem>, DbError> {
+        self.gen_check("list_pending_modules")?;
+        let mut out: Vec<PendingModuleItem> = self
+            .gens
             .lock()
             .unwrap()
             .iter()
-            .rev()
-            .map(|t| RecordTrimItem {
-                id: t.id,
-                employee_id: t.employee_id,
-                name: self.name_of(t.employee_id),
-                device_id: t.device_id.clone(),
-                removed_indexes: t.removed_indexes.clone(),
-                created_at: t.created_at,
-                created_by_user_id: t.created_by_user_id,
+            .filter(|g| g.status == GEN_PENDING && self.is_live(g.employee_id))
+            .map(|g| PendingModuleItem {
+                employee_id: g.employee_id,
+                name: self.name_of(g.employee_id),
+                updated_at: g.content_version,
+                registered_device_id: g.registered_device_id.clone(),
+                device_id: g.registered_device_id.clone(),
+                generation_id: g.id,
+                generation: g.generation,
             })
+            .collect();
+        out.sort_by_key(|p| (p.updated_at, p.employee_id));
+        Ok(out)
+    }
+
+    async fn registration_count(
+        &self,
+        _tenant_id: Uuid,
+        employee_id: Uuid,
+    ) -> Result<(i64, bool), DbError> {
+        self.check()?;
+        let rows = self.rows.lock().unwrap();
+        let enrolled = rows.iter().any(|r| r.employee_id == employee_id);
+        Ok((rows.len() as i64, enrolled))
+    }
+
+    async fn module_registration_count(
+        &self,
+        _tenant_id: Uuid,
+        employee_id: Uuid,
+    ) -> Result<(i64, bool), DbError> {
+        self.gen_check("module_registration_count")?;
+        let gens = self.gens.lock().unwrap();
+        let mut people: Vec<Uuid> = gens
+            .iter()
+            .filter(|g| g.status != GEN_REVOKED && self.is_live(g.employee_id))
+            .map(|g| g.employee_id)
+            .collect();
+        people.sort();
+        people.dedup();
+        Ok((people.len() as i64, people.contains(&employee_id)))
+    }
+
+    async fn servable_generations(
+        &self,
+        _tenant_id: Uuid,
+        employee_id: Option<Uuid>,
+    ) -> Result<Vec<GenerationRow>, DbError> {
+        self.gen_check("servable_generations")?;
+        if self.servable_empty.load(Ordering::SeqCst) {
+            return Ok(vec![]);
+        }
+        let gens = self.gens.lock().unwrap();
+        let mut out: Vec<GenerationRow> = gens
+            .iter()
+            .filter(|g| {
+                self.is_live(g.employee_id) && employee_id.is_none_or(|e| e == g.employee_id)
+            })
+            .filter(|g| {
+                let latest = gens
+                    .iter()
+                    .filter(|o| o.employee_id == g.employee_id && o.is_approved())
+                    .map(|o| o.generation)
+                    .max();
+                (g.is_approved() && Some(g.generation) == latest)
+                    || (g.status == GEN_PENDING && g.generation > latest.unwrap_or(0))
+            })
+            .cloned()
+            .collect();
+        out.sort_by_key(|g| (g.employee_id, g.generation));
+        Ok(out)
+    }
+
+    async fn approved_generations(&self, _tenant_id: Uuid) -> Result<Vec<GenerationRow>, DbError> {
+        self.gen_check("approved_generations")?;
+        let mut out: Vec<GenerationRow> = self
+            .gens
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|g| g.is_approved() && self.is_live(g.employee_id))
+            .cloned()
+            .collect();
+        out.sort_by_key(|g| (g.employee_id, g.generation));
+        Ok(out)
+    }
+
+    async fn generations_of_employee(
+        &self,
+        _tenant_id: Uuid,
+        employee_id: Uuid,
+    ) -> Result<Vec<GenerationRow>, DbError> {
+        self.gen_check("generations_of_employee")?;
+        let mut out: Vec<GenerationRow> = self
+            .gens
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|g| g.employee_id == employee_id && self.is_live(employee_id))
+            .cloned()
+            .collect();
+        out.sort_by_key(|g| std::cmp::Reverse(g.generation));
+        Ok(out)
+    }
+
+    async fn generation_by_id(
+        &self,
+        _tenant_id: Uuid,
+        generation_id: Uuid,
+    ) -> Result<Option<GenerationRow>, DbError> {
+        self.gen_check("generation_by_id")?;
+        Ok(self
+            .gens
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|g| g.id == generation_id && self.is_live(g.employee_id))
+            .cloned())
+    }
+
+    async fn generations_since(
+        &self,
+        _tenant_id: Uuid,
+        since: DateTime<Utc>,
+        limit: i64,
+    ) -> Result<Vec<GenerationRow>, DbError> {
+        self.gen_check("generations_since")?;
+        let mut out: Vec<GenerationRow> = self
+            .gens
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|g| g.created_at >= since && self.is_live(g.employee_id))
+            .cloned()
+            .collect();
+        out.sort_by_key(|g| (g.created_at, g.id));
+        out.truncate(limit as usize);
+        Ok(out)
+    }
+
+    async fn create_generation(
+        &self,
+        _tenant_id: Uuid,
+        new: &NewGeneration,
+    ) -> Result<Option<CreatedGeneration>, DbError> {
+        self.gen_check("create_generation")?;
+        if !self.is_live(new.employee_id) || self.create_none.load(Ordering::SeqCst) {
+            return Ok(None);
+        }
+        let mut gens = self.gens.lock().unwrap();
+        let at = self.tick();
+        if new.origin == ORIGIN_REGISTER {
+            for g in gens.iter_mut().filter(|g| {
+                g.employee_id == new.employee_id
+                    && g.status == GEN_PENDING
+                    && g.registered_device_id == new.device_id
+            }) {
+                g.status = GEN_REVOKED.to_owned();
+                g.revoked_at = Some(at);
+                g.revoke_reason = Some("replaced".to_owned());
+            }
+            self.enroll_events
+                .lock()
+                .unwrap()
+                .push((new.employee_id, new.device_id.clone()));
+        }
+        let generation = gens
+            .iter()
+            .filter(|g| g.employee_id == new.employee_id)
+            .map(|g| g.generation)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let (status, kind) = match new.approval {
+            GenApproval::Pending => (GEN_PENDING, None),
+            GenApproval::Approved(kind) => (GEN_APPROVED, Some(kind.to_owned())),
+        };
+        let id = Uuid::new_v4();
+        gens.push(GenerationRow {
+            id,
+            employee_id: new.employee_id,
+            generation,
+            record: new.record.clone(),
+            entry_count: crate::routes::record_count(&new.record).map_or(0, |n| n as i32),
+            registered_device_id: new.device_id.clone(),
+            status: status.to_owned(),
+            origin: new.origin.to_owned(),
+            approval_kind: kind,
+            approved_at: (status == GEN_APPROVED).then_some(at),
+            revoked_at: None,
+            revoke_reason: None,
+            created_at: at,
+            content_version: at,
+            trim: None,
+        });
+        Ok(Some(CreatedGeneration {
+            id,
+            generation,
+            content_version: at,
+        }))
+    }
+
+    async fn approve_generation(
+        &self,
+        _tenant_id: Uuid,
+        selector: &GenSelector,
+        approver: Approver,
+    ) -> Result<ApproveByEmployee, DbError> {
+        self.gen_check("approve_generation")?;
+        let mut gens = self.gens.lock().unwrap();
+        let kind = match approver {
+            Approver::User(_) => APPROVAL_ADMIN,
+            Approver::Employee(e) => {
+                if !self.managers.lock().unwrap().contains(&e) {
+                    return Ok(ApproveByEmployee::ApproverNotManager);
+                }
+                if !gens.iter().any(|g| g.employee_id == e && g.is_approved()) {
+                    return Ok(ApproveByEmployee::ApproverNotEnrolled);
+                }
+                APPROVAL_MANAGER
+            }
+        };
+        let at = self.tick();
+        let Some(g) = gens.iter_mut().find(|g| match selector {
+            GenSelector::Id(id) => {
+                g.id == *id && (g.status == GEN_PENDING || g.status == GEN_REVOKED)
+            }
+            GenSelector::Version {
+                employee_id,
+                version,
+                device_id,
+            } => {
+                g.employee_id == *employee_id
+                    && g.content_version == *version
+                    && g.status == GEN_PENDING
+                    && device_id
+                        .as_ref()
+                        .is_none_or(|d| g.registered_device_id.as_ref() == Some(d))
+            }
+        }) else {
+            return Ok(ApproveByEmployee::Conflict);
+        };
+        g.status = GEN_APPROVED.to_owned();
+        g.approval_kind = Some(kind.to_owned());
+        g.approved_at = Some(at);
+        g.revoked_at = None;
+        g.revoke_reason = None;
+        match approver {
+            Approver::User(u) => self.approved_by.lock().unwrap().push(u),
+            Approver::Employee(e) => self
+                .approved_by_employee
+                .lock()
+                .unwrap()
+                .push((g.employee_id, e)),
+        }
+        Ok(ApproveByEmployee::Approved)
+    }
+
+    async fn revoke_generation(
+        &self,
+        _tenant_id: Uuid,
+        generation_id: Uuid,
+        _revoked_by: Uuid,
+        reason: &'static str,
+        allow_empty: bool,
+    ) -> Result<RevokeOutcome, DbError> {
+        self.gen_check("revoke_generation")?;
+        let mut gens = self.gens.lock().unwrap();
+        let Some(target) = gens.iter().find(|g| g.id == generation_id).cloned() else {
+            return Ok(RevokeOutcome::NotFound);
+        };
+        if target.status == GEN_REVOKED {
+            return Ok(RevokeOutcome::NotFound);
+        }
+        let other = gens
+            .iter()
+            .any(|g| g.employee_id == target.employee_id && g.is_approved() && g.id != target.id);
+        if target.is_approved() && !other && !allow_empty {
+            return Ok(RevokeOutcome::WouldEmpty);
+        }
+        let at = self.tick();
+        let g = gens.iter_mut().find(|g| g.id == generation_id).unwrap();
+        g.status = GEN_REVOKED.to_owned();
+        g.revoked_at = Some(at);
+        g.revoke_reason = Some(reason.to_owned());
+        Ok(RevokeOutcome::Revoked)
+    }
+
+    async fn set_generation_trim(
+        &self,
+        _tenant_id: Uuid,
+        generation_id: Uuid,
+        removed_indexes: &[i32],
+        trimmed_record: &str,
+        created_by: Uuid,
+    ) -> Result<Option<GenerationTrim>, DbError> {
+        self.gen_check("set_generation_trim")?;
+        let mut gens = self.gens.lock().unwrap();
+        let at = self.tick();
+        let Some(g) = gens
+            .iter_mut()
+            .find(|g| g.id == generation_id && g.status != GEN_REVOKED)
+        else {
+            return Ok(None);
+        };
+        let trim = GenerationTrim {
+            id: Uuid::new_v4(),
+            removed_indexes: removed_indexes.to_vec(),
+            trimmed_record: trimmed_record.to_owned(),
+            created_at: at,
+            created_by_user_id: Some(created_by),
+        };
+        g.trim = Some(trim.clone());
+        g.content_version = at;
+        Ok(Some(trim))
+    }
+
+    async fn revert_generation_trim(
+        &self,
+        _tenant_id: Uuid,
+        trim_id: Uuid,
+        _reverted_by: Uuid,
+    ) -> Result<bool, DbError> {
+        self.gen_check("revert_generation_trim")?;
+        let mut gens = self.gens.lock().unwrap();
+        let at = self.tick();
+        let Some(g) = gens
+            .iter_mut()
+            .find(|g| g.trim.as_ref().is_some_and(|t| t.id == trim_id))
+        else {
+            return Ok(false);
+        };
+        g.trim = None;
+        g.content_version = at;
+        Ok(true)
+    }
+
+    async fn list_generation_trims(
+        &self,
+        _tenant_id: Uuid,
+    ) -> Result<Vec<RecordTrimItem>, DbError> {
+        self.gen_check("list_generation_trims")?;
+        let mut out: Vec<RecordTrimItem> = self
+            .gens
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|g| g.status != GEN_REVOKED && self.is_live(g.employee_id))
+            .filter_map(|g| {
+                g.trim.as_ref().map(|t| RecordTrimItem {
+                    id: t.id,
+                    employee_id: g.employee_id,
+                    name: self.name_of(g.employee_id),
+                    generation_id: g.id,
+                    generation: g.generation,
+                    device_id: g.registered_device_id.clone(),
+                    removed_indexes: t.removed_indexes.clone(),
+                    created_at: t.created_at,
+                    created_by_user_id: t.created_by_user_id,
+                })
+            })
+            .collect();
+        out.sort_by_key(|t| std::cmp::Reverse(t.created_at));
+        Ok(out)
+    }
+
+    async fn add_generation_note(
+        &self,
+        _tenant_id: Uuid,
+        generation_id: Uuid,
+        body: &str,
+        tags: &[String],
+        author_user_id: Uuid,
+    ) -> Result<Option<GenerationNote>, DbError> {
+        self.gen_check("add_generation_note")?;
+        let gens = self.gens.lock().unwrap();
+        let Some(g) = gens
+            .iter()
+            .find(|g| g.id == generation_id && self.is_live(g.employee_id))
+        else {
+            return Ok(None);
+        };
+        let note = GenerationNote {
+            id: Uuid::new_v4(),
+            generation_id,
+            employee_id: g.employee_id,
+            generation: g.generation,
+            body: body.to_owned(),
+            tags: tags.to_vec(),
+            author_user_id,
+            created_at: self.tick(),
+            retracted_at: None,
+            retracted_by_user_id: None,
+        };
+        self.notes.lock().unwrap().push(note.clone());
+        Ok(Some(note))
+    }
+
+    async fn generation_notes(
+        &self,
+        _tenant_id: Uuid,
+        generation_id: Uuid,
+    ) -> Result<Vec<GenerationNote>, DbError> {
+        self.gen_check("generation_notes")?;
+        Ok(self
+            .notes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|n| n.generation_id == generation_id)
+            .cloned()
             .collect())
+    }
+
+    async fn search_generation_notes(
+        &self,
+        _tenant_id: Uuid,
+        search: &NoteSearch,
+    ) -> Result<Vec<GenerationNote>, DbError> {
+        self.gen_check("search_generation_notes")?;
+        let mut out: Vec<GenerationNote> = self
+            .notes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|n| n.retracted_at.is_none())
+            .filter(|n| {
+                search
+                    .query
+                    .as_ref()
+                    .is_none_or(|q| n.body.to_lowercase().contains(&q.to_lowercase()))
+            })
+            .filter(|n| search.tag.as_ref().is_none_or(|t| n.tags.contains(t)))
+            .filter(|n| search.employee_id.is_none_or(|e| n.employee_id == e))
+            .cloned()
+            .collect();
+        out.sort_by_key(|n| std::cmp::Reverse(n.created_at));
+        out.truncate(search.limit as usize);
+        Ok(out)
+    }
+
+    async fn retract_generation_note(
+        &self,
+        _tenant_id: Uuid,
+        note_id: Uuid,
+        retracted_by: Uuid,
+    ) -> Result<bool, DbError> {
+        self.gen_check("retract_generation_note")?;
+        let at = self.tick();
+        let mut notes = self.notes.lock().unwrap();
+        let Some(n) = notes
+            .iter_mut()
+            .find(|n| n.id == note_id && n.retracted_at.is_none())
+        else {
+            return Ok(false);
+        };
+        n.retracted_at = Some(at);
+        n.retracted_by_user_id = Some(retracted_by);
+        Ok(true)
+    }
+
+    async fn generation_note_counts(
+        &self,
+        _tenant_id: Uuid,
+        employee_id: Uuid,
+    ) -> Result<Vec<NoteCount>, DbError> {
+        self.gen_check("generation_note_counts")?;
+        let notes = self.notes.lock().unwrap();
+        let mut out: Vec<NoteCount> = Vec::new();
+        for n in notes
+            .iter()
+            .filter(|n| n.employee_id == employee_id && n.retracted_at.is_none())
+        {
+            match out.iter_mut().find(|c| c.generation_id == n.generation_id) {
+                Some(c) => c.count += 1,
+                None => out.push(NoteCount {
+                    generation_id: n.generation_id,
+                    count: 1,
+                }),
+            }
+        }
+        Ok(out)
     }
 
     async fn delete(&self, _tenant_id: Uuid, employee_id: Uuid) -> Result<bool, DbError> {
         self.check()?;
-        self.device_records
+        let mut gens = self.gens.lock().unwrap();
+        let gens_before = gens.len();
+        gens.retain(|g| g.employee_id != employee_id);
+        self.notes
             .lock()
             .unwrap()
-            .retain(|d| d.employee_id != employee_id);
+            .retain(|n| n.employee_id != employee_id);
         let mut rows = self.rows.lock().unwrap();
         let before = rows.len();
         rows.retain(|r| r.employee_id != employee_id);
-        Ok(rows.len() < before)
+        Ok(rows.len() < before || gens.len() < gens_before)
     }
 }
 
@@ -1890,22 +2007,6 @@ async fn put_module(repo: &Arc<FakeRepo>, id: Uuid, record: &str) -> (StatusCode
     .await
 }
 
-#[tokio::test]
-async fn put_module_stores_the_record_as_is_and_is_pending() {
-    let repo = Arc::new(FakeRepo::default());
-    let id = repo.add_employee("山田");
-    let rec = record(MAX_MODULE_RECORD_BYTES);
-    let (status, v) = put_module(&repo, id, &rec).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(v["employee_id"], id.to_string());
-    assert!(v["updated_at"].is_string());
-    // base64 のまま・module の行として入り、承認待ち (一覧に出ない)
-    assert_eq!(repo.template_of(id), rec);
-    assert_eq!(*repo.modules.lock().unwrap(), vec![id]);
-    let (_, v) = call(&repo, "GET", "/vein/module-templates", Value::Null).await;
-    assert_eq!(v["templates"], json!([]));
-}
-
 /// `X-Device-Id` を付けて `PUT /vein/templates/{id}/module` を叩く。
 async fn put_module_from(repo: &Arc<FakeRepo>, id: Uuid, device: &[u8]) -> (StatusCode, Value) {
     let uri = format!("/vein/templates/{id}/module");
@@ -1914,12 +2015,7 @@ async fn put_module_from(repo: &Arc<FakeRepo>, id: Uuid, device: &[u8]) -> (Stat
 }
 
 fn stored_device(repo: &FakeRepo, id: Uuid) -> Option<String> {
-    let rows = repo.rows.lock().unwrap();
-    rows.iter()
-        .find(|r| r.employee_id == id)
-        .unwrap()
-        .registered_device_id
-        .clone()
+    repo.latest_gen(id).registered_device_id
 }
 
 #[tokio::test]
@@ -1928,7 +2024,7 @@ async fn put_module_saves_x_device_id_and_get_returns_it() {
     let id = repo.add_employee("山田");
     let other = repo.add_employee("鈴木");
     let max = "a".repeat(64);
-    // ヘッダ無し = NULL。ヘッダ有りは保存され、登録し直すと上書き (ヘッダ無しなら NULL に戻る)
+    // ヘッダ無し = NULL。ヘッダ有りは保存され、登録し直すと新しい世代になる (ヘッダ無しなら NULL)
     assert_eq!(put_module(&repo, id, &record(4)).await.0, StatusCode::OK);
     assert_eq!(stored_device(&repo, id), None);
     for device in ["alarm:0123456789abcdef", "dev-1_X", "a", max.as_str()] {
@@ -1938,7 +2034,9 @@ async fn put_module_saves_x_device_id_and_get_returns_it() {
     }
     assert_eq!(put_module(&repo, id, &record(4)).await.0, StatusCode::OK);
     assert_eq!(stored_device(&repo, id), None);
-    // chara の PUT は端末を持たない
+    // 登録のたびに世代が増える (端末ごとの承認待ちは置き換わって取り消される)
+    assert_eq!(repo.latest_gen(id).generation, 6);
+    // chara の PUT は世代を作らない
     let (status, _) = call(
         &repo,
         "PUT",
@@ -1947,25 +2045,33 @@ async fn put_module_saves_x_device_id_and_get_returns_it() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(stored_device(&repo, other), None);
+    assert!(repo.gens_of(other).is_empty());
 
-    // 承認済みの一覧は registered_device_id を null か文字列で返す
+    // 承認済みの世代の一覧は registered_device_id を null か文字列で返す
     assert_eq!(
         put_module_from(&repo, id, b"alarm:0123456789abcdef")
             .await
             .0,
         StatusCode::OK
     );
-    repo.pending.lock().unwrap().clear();
+    let latest = repo.latest_gen(id);
+    approve_gen(&repo, latest.id).await;
     let (_, v) = call(&repo, "GET", "/vein/module-templates", Value::Null).await;
     assert_eq!(
         v["templates"][0]["registered_device_id"],
         "alarm:0123456789abcdef"
     );
     assert_eq!(put_module(&repo, id, &record(4)).await.0, StatusCode::OK);
-    repo.pending.lock().unwrap().clear();
+    approve_gen(&repo, repo.latest_gen(id).id).await;
     let (_, v) = call(&repo, "GET", "/vein/module-templates", Value::Null).await;
     assert!(v["templates"][0]["registered_device_id"].is_null());
+}
+
+/// 管理者として世代を承認する (`POST /vein/generations/{id}/approve`)。
+async fn approve_gen(repo: &Arc<FakeRepo>, generation_id: Uuid) {
+    let uri = format!("/vein/generations/{generation_id}/approve");
+    let (status, v) = call_as(repo, Some("admin"), "POST", &uri, Value::Null).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{v}");
 }
 
 #[tokio::test]
@@ -1986,7 +2092,7 @@ async fn put_module_rejects_invalid_x_device_id() {
         assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{device:?}");
         assert_eq!(v["error"], "invalid_device_id");
     }
-    assert!(repo.rows.lock().unwrap().is_empty());
+    assert!(repo.gens.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -2001,7 +2107,7 @@ async fn put_module_rejects_bad_base64_empty_and_too_long() {
     let (status, v) = put_module(&repo, id, &record(MAX_MODULE_RECORD_BYTES + 1)).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(v["error"], "module_record_too_long");
-    assert!(repo.rows.lock().unwrap().is_empty());
+    assert!(repo.gens.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -2011,9 +2117,9 @@ async fn put_module_unknown_employee_is_404_and_db_error_is_500() {
     let (status, v) = put_module(&repo, id, &record(8)).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(v["error"], "employee_not_found");
-    // 同意の記録は社員の居ることを先に確かめるので、upsert の失敗は居る社員で見る
+    // 同意の記録は社員の居ることを先に確かめるので、世代を作る失敗は居る社員で見る
     let known = repo.add_employee("山田");
-    repo.fail_upsert.store(true, Ordering::SeqCst);
+    repo.fail_device_upsert.store(true, Ordering::SeqCst);
     assert_eq!(
         put_module(&repo, known, &record(8)).await.0,
         StatusCode::INTERNAL_SERVER_ERROR
@@ -2265,48 +2371,6 @@ async fn put_module_new_employee_at_500_is_409_but_overwrite_and_chara_rows_pass
 }
 
 #[tokio::test]
-async fn module_rows_stay_out_of_identify_and_the_chara_list() {
-    let repo = Arc::new(FakeRepo::default());
-    let chara_id = enroll(&repo, "山田", 1).await;
-    let id = repo.add_employee("鈴木");
-    let (_, put) = put_module(&repo, id, &record(64)).await;
-    assert_eq!(
-        approve(&repo, id, &put["updated_at"]).await,
-        StatusCode::NO_CONTENT
-    );
-
-    // 承認済みの module 行は module の一覧にだけ出る (形式を問わない承認・一覧は両方を扱う)
-    let (status, v) = call(&repo, "GET", "/vein/module-templates", Value::Null).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        v,
-        json!({ "templates": [{
-            "employee_id": id,
-            "record": record(64),
-            "updated_at": put["updated_at"],
-            "registered_device_id": null,
-            "composed": false,
-        }] })
-    );
-    let (_, v) = call(&repo, "GET", "/vein/templates", Value::Null).await;
-    assert_eq!(v["templates"].as_array().unwrap().len(), 1);
-    assert_eq!(v["templates"][0]["employee_id"], chara_id.to_string());
-    let (_, v) = call(&repo, "POST", "/vein/identify", json!({ "chara": hex(1) })).await;
-    assert_eq!(v["employee_id"], chara_id.to_string());
-    assert_eq!(repo.learned_calls.lock().unwrap().len(), 1);
-
-    // chara で登録し直すと chara に戻り、module の一覧から外れる
-    let body = json!({ "consent_version": CONSENT, "charas": [hex(2), hex(2)] });
-    assert_eq!(
-        call(&repo, "PUT", &format!("/vein/templates/{id}"), body)
-            .await
-            .0,
-        StatusCode::OK
-    );
-    assert!(repo.modules.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
 async fn list_module_templates_db_error_is_500() {
     let repo = Arc::new(FakeRepo::default());
     repo.fail.store(true, Ordering::SeqCst);
@@ -2352,6 +2416,7 @@ async fn pending_modules_lists_only_pending_module_rows_without_records() {
     approved_manager(&repo, "佐藤").await;
     let (status, v) = call(&repo, "GET", "/vein/module-templates/pending", Value::Null).await;
     assert_eq!(status, StatusCode::OK);
+    let g = repo.latest_gen(target);
     assert_eq!(
         v,
         json!({ "templates": [{
@@ -2359,6 +2424,8 @@ async fn pending_modules_lists_only_pending_module_rows_without_records() {
             "name": "山田",
             "updated_at": updated_at,
             "registered_device_id": null,
+            "generation_id": g.id,
+            "generation": 1,
         }] })
     );
 }
@@ -2386,6 +2453,10 @@ async fn approve_by_employee_approves_and_records_the_approver() {
     // 承認済みなので module の一覧に載り、もう一度は 409
     let (_, v) = call(&repo, "GET", "/vein/module-templates", Value::Null).await;
     assert_eq!(v["templates"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        repo.latest_gen(target).approval_kind.as_deref(),
+        Some("manager")
+    );
     let (status, v) = approve_by_employee(&repo, target, manager, &updated_at).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(v["error"], "approve_conflict");
@@ -2471,18 +2542,70 @@ fn count_of(b64: &str) -> u8 {
     vein_match_search::parse_template(&t).unwrap().0.count
 }
 
-/// 承認済みの module の行を作る (`device` はその行の登録した端末)。
-fn approved_module(repo: &FakeRepo, name: &str, record: &str, device: Option<&str>) -> Uuid {
-    let id = repo.add_employee(name);
-    repo.rows.lock().unwrap().push(VeinTemplateRow {
+/// 世代を直接足す (テストの準備)。`at` があればその時刻 (秒) で作った世代にする。
+fn add_gen_at(
+    repo: &FakeRepo,
+    id: Uuid,
+    device: Option<&str>,
+    record: &str,
+    status: &str,
+    kind: Option<&str>,
+    at: Option<i64>,
+) -> GenerationRow {
+    let mut gens = repo.gens.lock().unwrap();
+    let generation = gens
+        .iter()
+        .filter(|g| g.employee_id == id)
+        .map(|g| g.generation)
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let at = at.map_or_else(|| repo.tick(), ts);
+    let row = GenerationRow {
         id: Uuid::new_v4(),
         employee_id: id,
-        name: name.to_string(),
-        template: record.to_string(),
-        updated_at: ts(100),
+        generation,
+        record: record.to_string(),
+        entry_count: crate::routes::record_count(record).map_or(0, |n| n as i32),
         registered_device_id: device.map(str::to_owned),
-    });
-    repo.modules.lock().unwrap().push(id);
+        status: status.to_owned(),
+        origin: "register".to_owned(),
+        approval_kind: kind.map(str::to_owned),
+        approved_at: (status == GEN_APPROVED).then_some(at),
+        revoked_at: (status == GEN_REVOKED).then_some(at),
+        revoke_reason: (status == GEN_REVOKED).then(|| "manual".to_owned()),
+        created_at: at,
+        content_version: at,
+        trim: None,
+    };
+    gens.push(row.clone());
+    row
+}
+
+fn add_gen(
+    repo: &FakeRepo,
+    id: Uuid,
+    device: Option<&str>,
+    record: &str,
+    status: &str,
+) -> GenerationRow {
+    let kind = (status == GEN_APPROVED).then_some(APPROVAL_ADMIN);
+    add_gen_at(repo, id, device, record, status, kind, None)
+}
+
+/// 承認済みの世代を持つ乗務員を作る (`device` はその世代を登録した端末)。
+fn approved_module(repo: &FakeRepo, name: &str, record: &str, device: Option<&str>) -> Uuid {
+    let id = repo.add_employee(name);
+    // 初めの世代は、あとから足す世代・点検の `since` より古い時刻にしておく
+    add_gen_at(
+        repo,
+        id,
+        device,
+        record,
+        GEN_APPROVED,
+        Some(APPROVAL_ADMIN),
+        Some(100),
+    );
     id
 }
 
@@ -2491,13 +2614,17 @@ fn ts(n: i64) -> DateTime<Utc> {
     DateTime::from_timestamp(1_700_000_000 + n, 0).unwrap()
 }
 
+/// 承認済みの世代を、時刻 (秒) を指定して直接足す。
 fn add_device_record(repo: &FakeRepo, id: Uuid, device: &str, record: &str, at: i64) {
-    repo.device_records.lock().unwrap().push(DeviceRecordRow {
-        employee_id: id,
-        device_id: device.to_string(),
-        record: record.to_string(),
-        updated_at: ts(at),
-    });
+    add_gen_at(
+        repo,
+        id,
+        Some(device),
+        record,
+        GEN_APPROVED,
+        Some(APPROVAL_ADMIN),
+        Some(at),
+    );
 }
 
 async fn put_device(
@@ -2526,120 +2653,123 @@ async fn get_modules_as(repo: &Arc<FakeRepo>, device: &[u8]) -> (StatusCode, Val
 }
 
 #[tokio::test]
-async fn put_device_record_requires_device_id_and_a_valid_record() {
-    let repo = Arc::new(FakeRepo::default());
-    let id = approved_module(&repo, "山田", &record(4), Some("kiosk-1"));
-    let rec = record(4);
-    let (status, v) = put_device(&repo, id, None, &rec).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(v["error"], "device_id_required");
-    let (status, v) = put_device(&repo, id, Some(b"a b"), &rec).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(v["error"], "invalid_device_id");
-    for (bad, code) in [
-        ("!!!".to_string(), "invalid_module_record"),
-        (String::new(), "invalid_module_record"),
-        (
-            record(MAX_MODULE_RECORD_BYTES + 1),
-            "module_record_too_long",
-        ),
-    ] {
-        let (status, v) = put_device(&repo, id, Some(b"kiosk-2"), &bad).await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-        assert_eq!(v["error"], code);
-    }
-    assert!(repo.device_records.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn put_device_record_needs_an_approved_module_row() {
-    let repo = Arc::new(FakeRepo::default());
-    let rec = record(4);
-    // 登録が無い・chara の行・承認待ちの module の行はどれも 409
-    let nobody = Uuid::new_v4();
-    let (status, v) = put_device(&repo, nobody, Some(b"kiosk-2"), &rec).await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(v["error"], "no_approved_module_record");
-    let chara = enroll(&repo, "鈴木", 1).await;
-    assert_eq!(
-        put_device(&repo, chara, Some(b"kiosk-2"), &rec).await.0,
-        StatusCode::CONFLICT
-    );
-    let pending = repo.add_employee("佐藤");
-    assert_eq!(put_module(&repo, pending, &rec).await.0, StatusCode::OK);
-    assert_eq!(
-        put_device(&repo, pending, Some(b"kiosk-2"), &rec).await.0,
-        StatusCode::CONFLICT
-    );
-    assert!(repo.device_records.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn put_device_record_upserts_per_device_without_touching_approval() {
-    let repo = Arc::new(FakeRepo::default());
-    let id = approved_module(&repo, "山田", &record(4), Some("kiosk-1"));
-    let (status, v) = put_device(&repo, id, Some(b"kiosk-2"), "AAEC").await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(v["employee_id"], id.to_string());
-    assert!(v["updated_at"].is_string());
-    // 同じ端末は差し替え、別の端末は別の行
-    assert_eq!(
-        put_device(&repo, id, Some(b"kiosk-2"), "AAED").await.0,
-        StatusCode::OK
-    );
-    assert_eq!(
-        put_device(&repo, id, Some(b"kiosk-3"), "AAEC").await.0,
-        StatusCode::OK
-    );
-    let devices = repo.device_records.lock().unwrap().clone();
-    assert_eq!(devices.len(), 2);
-    assert_eq!(
-        devices
-            .iter()
-            .find(|d| d.device_id == "kiosk-2")
-            .unwrap()
-            .record,
-        "AAED"
-    );
-    // 元の行は承認済みのまま・record もそのまま
-    assert!(!repo.pending.lock().unwrap().contains(&id));
-    assert_eq!(repo.template_of(id), record(4));
-}
-
-#[tokio::test]
-async fn put_device_record_db_error_is_500() {
-    let repo = Arc::new(FakeRepo::default());
-    let id = approved_module(&repo, "山田", &record(4), None);
-    repo.fail.store(true, Ordering::SeqCst);
-    let (status, _) = put_device(&repo, id, Some(b"kiosk-2"), &record(4)).await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-}
-
-#[tokio::test]
-async fn module_list_without_device_id_or_device_records_is_unchanged() {
+async fn module_list_serves_the_newest_approved_generation_to_every_device() {
     let repo = Arc::new(FakeRepo::default());
     let base = template_of_seed(1, 3);
     let id = approved_module(&repo, "山田", &base, Some("kiosk-1"));
-    let before = json!({ "templates": [{
-        "employee_id": id, "record": base, "updated_at": ts(100),
-        "registered_device_id": "kiosk-1", "composed": false,
-    }] });
-    // ヘッダ無し (管理者のログイン) はそのまま。端末ごとの記録が無い乗務員もそのまま
+    let g1 = repo.latest_gen(id);
+    let item = |g: &GenerationRow, record: &str, device: &str, n: i32| {
+        json!({
+            "employee_id": id, "record": record, "updated_at": g.content_version,
+            "registered_device_id": device, "composed": false,
+            "generation": n, "generation_id": g.id, "generation_state": "approved",
+        })
+    };
+    let before = json!({ "templates": [item(&g1, &base, "kiosk-1", 1)] });
+    // ヘッダ無し (管理者のログイン)
     let (_, v) = call(&repo, "GET", "/vein/module-templates", Value::Null).await;
     assert_eq!(v, before);
-    // 端末の一括同期には、外している人の一覧 (ここでは空) が足される
+    // 端末の一括同期には、外している人・印が効いている人の一覧 (ここでは空) が足される。どの端末にも同じ世代
     let mut for_device = before.clone();
     for_device["excluded_employee_ids"] = json!([]);
     for_device["trimmed_employee_ids"] = json!([]);
-    // 元の行をそれを撮った端末へ返すときは自分の記録 (`source: own`)、他の端末へは元の行のまま (`source` 無し)
-    let mut for_kiosk_1 = for_device.clone();
-    for_kiosk_1["templates"][0]["source"] = json!("own");
-    assert_eq!(get_modules_as(&repo, b"kiosk-1").await.1, for_kiosk_1);
+    assert_eq!(get_modules_as(&repo, b"kiosk-1").await.1, for_device);
     assert_eq!(get_modules_as(&repo, b"kiosk-2").await.1, for_device);
-    // ヘッダ無しは端末ごとの記録が在っても混ぜない
-    add_device_record(&repo, id, "kiosk-2", &template_of_seed(2, 3), 200);
+    // 別の端末で足した承認済みの世代が一番新しい。全員 (ヘッダ無しも) がそれを配られ、前の世代は履歴になる
+    let newer = template_of_seed(2, 3);
+    add_device_record(&repo, id, "kiosk-2", &newer, 5000);
+    let g2 = repo.latest_gen(id);
+    let after = json!({ "templates": [item(&g2, &newer, "kiosk-2", 2)] });
     let (_, v) = call(&repo, "GET", "/vein/module-templates", Value::Null).await;
-    assert_eq!(v, before);
+    assert_eq!(v, after);
+    assert_eq!(
+        get_modules_as(&repo, b"kiosk-1").await.1["templates"],
+        after["templates"]
+    );
+    assert_eq!(
+        get_modules_as(&repo, b"kiosk-2").await.1["templates"],
+        after["templates"]
+    );
+    // 古い `pick` は読んで捨てる
+    let (_, v) = get_modules_query(&repo, b"kiosk-1", "pick=own").await;
+    assert_eq!(v["templates"], after["templates"]);
+}
+
+#[tokio::test]
+async fn a_pending_generation_is_served_only_to_the_device_that_registered_it() {
+    let repo = Arc::new(FakeRepo::default());
+    let id = enrolled_7(&repo);
+    let g1 = repo.latest_gen(id);
+    let fresh = template_of_seeds(&[7, 7, 7, 8, 9, 10]);
+    let (status, v) = register_from(&repo, id, b"bp-1", &fresh).await;
+    assert_eq!(
+        (status, &v["approved"]),
+        (StatusCode::OK, &json!(false)),
+        "{v}"
+    );
+    let g2 = repo.latest_gen(id);
+    assert_eq!((g2.generation, g2.status.as_str()), (2, "pending"));
+    // 古い画面 (generations=1 無し) は承認待ちを知らない: どの端末も承認済みの世代 1
+    for device in [&b"bp-1"[..], b"kiosk-9"] {
+        let (_, v) = get_modules_as(&repo, device).await;
+        assert_eq!(v["templates"][0]["generation"], 1);
+        assert_eq!(v["templates"][0]["record"], g1.record);
+    }
+    // 新しい画面: 登録した端末だけ承認待ちの世代 (その端末のモジュールの記録のまま)
+    let (_, v) = get_modules_query(&repo, b"bp-1", "generations=1").await;
+    let t = &v["templates"][0];
+    assert_eq!(
+        (&t["generation"], &t["generation_state"], &t["record"]),
+        (&json!(2), &json!("pending_own"), &json!(fresh)),
+        "{v}"
+    );
+    let (_, v) = get_modules_query(&repo, b"kiosk-9", "generations=1").await;
+    let t = &v["templates"][0];
+    assert_eq!(
+        (&t["generation"], &t["generation_state"]),
+        (&json!(1), &json!("approved"))
+    );
+    // 承認すると全端末が新しい世代に切り替わる
+    approve_gen(&repo, g2.id).await;
+    for device in [&b"bp-1"[..], b"kiosk-9"] {
+        let (_, v) = get_modules_query(&repo, device, "generations=1").await;
+        let t = &v["templates"][0];
+        assert_eq!(
+            (&t["generation"], &t["generation_state"], &t["record"]),
+            (&json!(2), &json!("approved"), &json!(fresh))
+        );
+    }
+    // 承認済みが 1 つも無い人の承認待ちは、登録した端末だけに配る (ほかには何も配らない)
+    let alone = repo.add_employee("新人");
+    let (_, v) = register_from(&repo, alone, b"bp-1", &record(8)).await;
+    assert_eq!(v["approved"], false, "{v}");
+    let ids = |v: &Value| -> Vec<String> {
+        v["templates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["employee_id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let (_, v) = get_modules_query(&repo, b"bp-1", "generations=1").await;
+    assert!(ids(&v).contains(&alone.to_string()));
+    let (_, v) = get_modules_query(&repo, b"kiosk-9", "generations=1").await;
+    assert!(!ids(&v).contains(&alone.to_string()));
+    let (_, v) = get_modules_as(&repo, b"bp-1").await;
+    assert!(!ids(&v).contains(&alone.to_string()));
+    // 承認済みより古い承認待ちは、承認されても配られない (一番新しい承認済みのまま)
+    let old = repo.latest_gen(alone);
+    let (_, _) = put_module(&repo, alone, &record(8)).await;
+    approve_gen(&repo, repo.latest_gen(alone).id).await;
+    approve_gen(&repo, old.id).await;
+    let (_, v) = get_modules_as(&repo, b"bp-1").await;
+    let t = v["templates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["employee_id"] == alone.to_string())
+        .unwrap();
+    assert_eq!(t["generation"], repo.latest_gen(alone).generation);
 }
 
 #[tokio::test]
@@ -2655,27 +2785,6 @@ async fn module_list_rejects_invalid_device_id_and_db_errors() {
     );
 }
 
-#[tokio::test]
-async fn delete_also_removes_the_device_records_of_that_employee() {
-    let repo = Arc::new(FakeRepo::default());
-    let a = approved_module(&repo, "山田", &record(4), Some("kiosk-1"));
-    let b = approved_module(&repo, "鈴木", &record(4), Some("kiosk-1"));
-    add_device_record(&repo, a, "kiosk-2", &record(4), 200);
-    add_device_record(&repo, b, "kiosk-2", &record(4), 200);
-    let (status, _) = call_as(
-        &repo,
-        Some("admin"),
-        "DELETE",
-        &format!("/vein/templates/{a}"),
-        Value::Null,
-    )
-    .await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
-    let devices = repo.device_records.lock().unwrap().clone();
-    assert_eq!(devices.len(), 1);
-    assert_eq!(devices[0].employee_id, b);
-}
-
 /// `X-Device-Id` つきで `GET /vein/module-templates?<query>`。
 async fn get_modules_query(
     repo: &Arc<FakeRepo>,
@@ -2685,100 +2794,6 @@ async fn get_modules_query(
     let h: [(&str, &[u8]); 1] = [("x-device-id", device)];
     let uri = format!("/vein/module-templates?{query}");
     call_full(repo, None, &h, "GET", &uri, Value::Null).await
-}
-
-#[tokio::test]
-async fn module_list_serves_the_requesters_own_record_as_it_is_and_never_mixes() {
-    let repo = Arc::new(FakeRepo::default());
-    // 元の行 = kiosk-1 の 3 件。kiosk-2 (古い) と kiosk-3 (新しい) の端末ごとの記録 (3 件 = 6 件に満たない)
-    let base = template_of_seed(1, 3);
-    let id = approved_module(&repo, "山田", &base, Some("kiosk-1"));
-    add_device_record(&repo, id, "kiosk-2", &template_of_seed(2, 3), 200);
-    add_device_record(&repo, id, "kiosk-3", &template_of_seed(3, 3), 300);
-    // 別の乗務員 (端末ごとの記録が無い) は元の行のまま
-    let alone = approved_module(&repo, "鈴木", &template_of_seed(9, 3), Some("kiosk-2"));
-
-    // kiosk-1 向け: 元の行がその端末のもの = 自分。他の端末のほうが新しくても、6 件に満たなくても混ぜない
-    let (status, v) = get_modules_as(&repo, b"kiosk-1").await;
-    assert_eq!(status, StatusCode::OK);
-    let item = &v["templates"][0];
-    assert_eq!(item["employee_id"], id.to_string());
-    assert_eq!(item["composed"], false);
-    assert_eq!(item["source"], "own");
-    assert!(item.get("source_device_id").is_none());
-    assert_eq!(item["registered_device_id"], "kiosk-1");
-    assert_eq!(item["updated_at"], json!(ts(100)));
-    assert_eq!(item["record"], base);
-    assert_eq!(v["templates"][1]["employee_id"], alone.to_string());
-    assert_eq!(v["templates"][1]["composed"], false);
-    assert_eq!(v["templates"][1]["record"], template_of_seed(9, 3));
-
-    // kiosk-2 向け: kiosk-2 の端末ごとの記録 (3 件) がそのまま。kiosk-3 のほうが新しくても混ぜない
-    let (_, v) = get_modules_as(&repo, b"kiosk-2").await;
-    let item = &v["templates"][0];
-    assert_eq!(item["composed"], false);
-    assert_eq!(item["source"], "own");
-    assert_eq!(item["updated_at"], json!(ts(200)));
-    assert_eq!(item["record"], template_of_seed(2, 3));
-    assert_eq!(count_of(item["record"].as_str().unwrap()), 3);
-    // 別の乗務員は kiosk-2 が登録した元の行 = 自分
-    assert_eq!(v["templates"][1]["source"], "own");
-
-    // kiosk-3 向け: kiosk-3 の端末ごとの記録
-    let (_, v) = get_modules_as(&repo, b"kiosk-3").await;
-    let item = &v["templates"][0];
-    assert_eq!(item["source"], "own");
-    assert_eq!(item["updated_at"], json!(ts(300)));
-    assert_eq!(item["record"], template_of_seed(3, 3));
-}
-
-#[tokio::test]
-async fn module_list_with_several_own_records_takes_the_newest_of_them() {
-    let repo = Arc::new(FakeRepo::default());
-    let base = template_of_seed(1, 6);
-    let id = approved_module(&repo, "山田", &base, Some("kiosk-1"));
-    add_device_record(&repo, id, "kiosk-2", &template_of_seed(2, 6), 200);
-    add_device_record(&repo, id, "kiosk-2", &template_of_seed(4, 6), 250);
-    add_device_record(&repo, id, "kiosk-3", &template_of_seed(3, 6), 300);
-    let (_, v) = get_modules_as(&repo, b"kiosk-2").await;
-    let item = &v["templates"][0];
-    assert_eq!(item["record"], template_of_seed(4, 6));
-    assert_eq!(item["updated_at"], json!(ts(250)));
-    assert_eq!(item["source"], "own");
-}
-
-#[tokio::test]
-async fn module_list_without_an_own_record_inherits_the_newer_other_or_keeps_the_base() {
-    let repo = Arc::new(FakeRepo::default());
-    let base = template_of_seed(1, 6);
-    // 他の端末のほうが新しい = 引き継ぎ (一番新しい kiosk-3 から)
-    let a = approved_module(&repo, "山田", &base, Some("kiosk-1"));
-    add_device_record(&repo, a, "kiosk-2", &template_of_seed(2, 6), 200);
-    add_device_record(&repo, a, "kiosk-3", &template_of_seed(3, 6), 300);
-    // 元の行と同時刻 = 元の行 (登録した端末が分からなくても同じ)
-    let b = approved_module(&repo, "鈴木", &base, None);
-    add_device_record(&repo, b, "kiosk-2", &template_of_seed(2, 6), 100);
-    // 他の端末のほうが古い = 元の行
-    let c = approved_module(&repo, "高橋", &base, Some("kiosk-1"));
-    add_device_record(&repo, c, "kiosk-2", &template_of_seed(2, 6), 50);
-    // 端末ごとの記録が無い = 元の行
-    approved_module(&repo, "佐藤", &base, Some("kiosk-1"));
-
-    let (_, v) = get_modules_as(&repo, b"kiosk-9").await;
-    let items = v["templates"].as_array().unwrap();
-    assert_eq!(items[0]["record"], template_of_seed(3, 6));
-    assert_eq!(items[0]["updated_at"], json!(ts(300)));
-    assert_eq!(items[0]["source"], "other");
-    assert_eq!(items[0]["source_device_id"], "kiosk-3");
-    for item in items {
-        assert_eq!(item["composed"], false);
-    }
-    for item in &items[1..] {
-        assert_eq!(item["record"], base);
-        assert_eq!(item["updated_at"], json!(ts(100)));
-        assert!(item.get("source").is_none());
-        assert!(item.get("source_device_id").is_none());
-    }
 }
 
 #[tokio::test]
@@ -2853,331 +2868,6 @@ fn template_of_seeds(seeds: &[u64]) -> String {
     matcher::enroll_template(&charas).unwrap()
 }
 
-#[tokio::test]
-async fn rotate_requires_device_id_valid_input_and_an_approved_row() {
-    let repo = Arc::new(FakeRepo::default());
-    let id = approved_module(
-        &repo,
-        "山田",
-        &template_of_seeds(&[1, 2, 3, 4]),
-        Some("kiosk-1"),
-    );
-    let fresh = template_of_seeds(&[9]);
-    let (status, v) = rotate(&repo, id, None, json!({ "record": fresh })).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(v["error"], "device_id_required");
-    for bad in ["!!!".to_string(), String::new(), record(8)] {
-        let (status, v) = rotate(&repo, id, Some(b"kiosk-9"), json!({ "record": bad })).await;
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-        assert_eq!(v["error"], "invalid_module_record");
-    }
-    // 承認済みの module の行が無い (登録が無い・承認待ち) は 409
-    let (status, v) = rotate(
-        &repo,
-        Uuid::new_v4(),
-        Some(b"kiosk-9"),
-        json!({ "record": fresh }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(v["error"], "no_approved_module_record");
-    let pending = repo.add_employee("佐藤");
-    assert_eq!(put_module(&repo, pending, &fresh).await.0, StatusCode::OK);
-    assert_eq!(
-        rotate(&repo, pending, Some(b"kiosk-9"), json!({ "record": fresh }))
-            .await
-            .0,
-        StatusCode::CONFLICT
-    );
-    assert!(repo.device_records.lock().unwrap().is_empty());
-}
-
-#[tokio::test]
-async fn rotate_puts_the_fresh_one_first_and_drops_the_oldest_once_full() {
-    let repo = Arc::new(FakeRepo::default());
-    // 他の端末 (kiosk-1) で登録した 4 件。kiosk-9 には自分の記録が無い
-    let base = template_of_seeds(&[1, 2, 3, 4]);
-    let id = approved_module(&repo, "山田", &base, Some("kiosk-1"));
-    let mut served = base.clone();
-
-    // 1 回目: 撮った 1 件 + 配っている元の行の 4 件 = 5 件 (まだ落とさない)
-    let (status, v) = rotate(
-        &repo,
-        id,
-        Some(b"kiosk-9"),
-        json!({ "record": template_of_seeds(&[11, 99]) }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(v["employee_id"], id.to_string());
-    let first = v["record"].as_str().unwrap().to_string();
-    let c = |s: u64| charas_of(&template_of_seeds(&[s])).remove(0);
-    // 撮った記録は先頭の 1 件だけを使う
-    assert_eq!(charas_of(&first), vec![c(11), c(1), c(2), c(3), c(4)]);
-    // その端末の記録として預かり、その端末へはそれを返す
-    let (_, listed) = get_modules_as(&repo, b"kiosk-9").await;
-    assert_eq!(listed["templates"][0]["record"], first);
-    assert_eq!(listed["templates"][0]["source"], "own");
-    assert_eq!(listed["templates"][0]["updated_at"], v["updated_at"]);
-    // 入れ替える前に配っていた記録 (元の行) を履歴に残す
-    assert_eq!(
-        repo.history.lock().unwrap().last().unwrap(),
-        &(id, "kiosk-9".to_string(), "previous", served.clone())
-    );
-    served = first;
-
-    // 2 回目で 6 件、3 回目からは一番古い (末尾の) 1 件が落ちる
-    for (seed, expect) in [
-        (12, vec![12, 11, 1, 2, 3, 4]),
-        (13, vec![13, 12, 11, 1, 2, 3]),
-    ] {
-        let (status, v) = rotate(
-            &repo,
-            id,
-            Some(b"kiosk-9"),
-            json!({ "record": template_of_seeds(&[seed]) }),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK);
-        let want: Vec<_> = expect.into_iter().map(c).collect();
-        assert_eq!(charas_of(v["record"].as_str().unwrap()), want);
-        // 前の回に預けた記録が、入れ替える前の記録として残る
-        assert_eq!(
-            repo.history.lock().unwrap().last().unwrap(),
-            &(id, "kiosk-9".to_string(), "previous", served.clone())
-        );
-        served = v["record"].as_str().unwrap().to_string();
-    }
-    // 履歴は回ごとに 1 行ずつ足すだけ (消さない)
-    assert_eq!(repo.history.lock().unwrap().len(), 3);
-    // 元の行と他の端末の記録には触らない
-    assert_eq!(repo.template_of(id), base);
-    assert_eq!(repo.device_records.lock().unwrap().len(), 1);
-}
-
-#[tokio::test]
-async fn rotate_starts_from_the_inherited_record_and_the_rotated_record_is_served_as_it_is() {
-    let repo = Arc::new(FakeRepo::default());
-    let id = approved_module(
-        &repo,
-        "山田",
-        &template_of_seeds(&[1, 2, 3]),
-        Some("kiosk-1"),
-    );
-    add_device_record(&repo, id, "kiosk-2", &template_of_seeds(&[4, 5, 6]), 200);
-    let c = |s: u64| charas_of(&template_of_seeds(&[s])).remove(0);
-
-    // kiosk-9 に配っているのは引き継ぎの記録 (元の行より新しい kiosk-2 の 3 件。混ぜない)
-    let (status, v) = rotate(
-        &repo,
-        id,
-        Some(b"kiosk-9"),
-        json!({ "record": template_of_seeds(&[11]) }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let rotated = v["record"].as_str().unwrap().to_string();
-    assert_eq!(charas_of(&rotated), vec![c(11), c(4), c(5), c(6)]);
-
-    // 自分の記録になった (件数が 6 件に満たなくてもそのまま返す)
-    let (_, listed) = get_modules_as(&repo, b"kiosk-9").await;
-    let item = &listed["templates"][0];
-    assert_eq!(item["record"], rotated);
-    assert_eq!(item["composed"], false);
-    assert_eq!(item["source"], "own");
-    assert_eq!(item["updated_at"], v["updated_at"]);
-    assert_eq!(item["registered_device_id"], "kiosk-1");
-    // 他の端末向けは変わらない: kiosk-1 は自分の元の行のまま (混ぜない)、kiosk-2 は自分の記録
-    let (_, listed) = get_modules_as(&repo, b"kiosk-1").await;
-    let item = &listed["templates"][0];
-    assert_eq!(item["composed"], false);
-    assert_eq!(item["source"], "own");
-    assert_eq!(
-        charas_of(item["record"].as_str().unwrap()),
-        vec![c(1), c(2), c(3)]
-    );
-    let (_, listed) = get_modules_as(&repo, b"kiosk-2").await;
-    assert_eq!(
-        charas_of(listed["templates"][0]["record"].as_str().unwrap()),
-        vec![c(4), c(5), c(6)]
-    ); // 記録を持たない端末へは、入れ替えた記録 (一番新しい) を引き継ぎとして返す
-    let (_, listed) = get_modules_as(&repo, b"kiosk-8").await;
-    let item = &listed["templates"][0];
-    assert_eq!(item["record"], rotated);
-    assert_eq!(item["source"], "other");
-    assert_eq!(item["source_device_id"], "kiosk-9");
-    assert_eq!(item["composed"], false);
-}
-
-/// 覚え込みの記録を添えて rotate (撮った 1 本は使われない)。
-async fn rotate_with_study(repo: &Arc<FakeRepo>, id: Uuid, study: &str) -> (StatusCode, Value) {
-    let body = json!({ "record": template_of_seeds(&[11]), "study_record": study });
-    rotate(repo, id, Some(b"kiosk-9"), body).await
-}
-
-#[tokio::test]
-async fn rotate_with_study_replaces_the_weakest_entry_with_an_own_one() {
-    let repo = Arc::new(FakeRepo::default());
-    let id = approved_module(
-        &repo,
-        "山田",
-        &template_of_seeds(&[8, 8, 8]),
-        Some("kiosk-1"),
-    );
-    // kiosk-9 に配っている記録 (6 本揃った自分の記録はそのまま配る)。5 本目までが同じ指、6 本目だけ合わない
-    let served = template_of_seeds(&[1, 1, 1, 1, 1, 9]);
-    add_device_record(&repo, id, "kiosk-9", &served, 200);
-    approved_module(
-        &repo,
-        "鈴木",
-        &template_of_seeds(&[8, 8, 7]),
-        Some("kiosk-1"),
-    );
-    // 覚え: 本人 (1)・他の人だけ (7)・本人にも他の人にも合う (8)・ずれた位置の本人 (1)・空
-    let study = crate::refine::synthetic_study(&[1], &[Some(1), Some(7), Some(8), Some(1), None]);
-
-    let (status, v) = rotate_with_study(&repo, id, &study).await;
-    assert_eq!(status, StatusCode::OK, "{v}");
-    assert_eq!(
-        v["refine"],
-        json!({ "learned": 5, "accepted": 2, "replaced": [5], "before_pairs": 20, "after_pairs": 30 })
-    );
-    let replaced = v["record"].as_str().unwrap().to_string();
-    assert_eq!(charas_of(&replaced), charas_of(&template_of_seeds(&[1; 6])));
-    let kinds = |repo: &FakeRepo| -> Vec<&'static str> {
-        repo.history.lock().unwrap().iter().map(|h| h.2).collect()
-    };
-    assert_eq!(
-        kinds(&repo),
-        vec!["study", "accepted", "accepted", "previous"]
-    );
-    {
-        let history = repo.history.lock().unwrap();
-        assert_eq!(
-            (&history[0].1, &history[0].3),
-            (&"kiosk-9".to_string(), &study)
-        );
-        assert_eq!(
-            charas_of(&history[1].3),
-            charas_of(&template_of_seeds(&[1]))
-        );
-        assert_eq!(history[3].3, served);
-    }
-    let (_, listed) = get_modules_as(&repo, b"kiosk-9").await;
-    assert_eq!(listed["templates"][0]["record"], replaced);
-    assert_eq!(listed["templates"][0]["updated_at"], v["updated_at"]);
-
-    // もう良くならなければ入れ替えず、配っている記録をそのまま返す (覚えと選んだ件は残す)
-    let (status, v) = rotate_with_study(&repo, id, &study).await;
-    assert_eq!(status, StatusCode::OK, "{v}");
-    assert_eq!(v["refine"]["replaced"], json!([]));
-    assert_eq!(
-        (&v["refine"]["before_pairs"], &v["refine"]["after_pairs"]),
-        (&json!(30), &json!(30))
-    );
-    assert_eq!(v["record"], replaced);
-    assert_eq!(v["updated_at"], listed["templates"][0]["updated_at"]);
-    assert_eq!(kinds(&repo).len(), 7);
-    assert_eq!(kinds(&repo)[4..], ["study", "accepted", "accepted"]);
-    // 撮った 1 本だけの rotate は今までどおり (覚えの応答は付かない)
-    let (status, v) = rotate(
-        &repo,
-        id,
-        Some(b"kiosk-9"),
-        json!({ "record": template_of_seeds(&[11]) }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(v.get("refine"), None);
-}
-
-#[tokio::test]
-async fn rotate_with_study_checks_the_record_and_db_errors_are_500() {
-    let repo = Arc::new(FakeRepo::default());
-    let id = approved_module(&repo, "山田", &template_of_seeds(&[1, 1, 1, 1, 1, 9]), None);
-    let study = crate::refine::synthetic_study(&[1], &[Some(1)]);
-    // base64 でない・大きすぎる・覚え込みの記録として読めない
-    assert_eq!(
-        error_of(rotate_with_study(&repo, id, "***").await),
-        (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            json!("invalid_module_record")
-        )
-    );
-    let huge = STANDARD.encode(vec![1u8; super::MAX_STUDY_RECORD_BYTES + 1]);
-    assert_eq!(
-        error_of(rotate_with_study(&repo, id, &huge).await),
-        (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            json!("module_record_too_long")
-        )
-    );
-    assert_eq!(
-        error_of(rotate_with_study(&repo, id, "AAEC").await),
-        (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            json!("invalid_study_record")
-        )
-    );
-    assert!(repo.history.lock().unwrap().is_empty());
-    // 履歴に残せなければ 500 (入れ替えもしない)
-    repo.fail_exclusion_methods
-        .lock()
-        .unwrap()
-        .push("append_device_record_history");
-    assert_eq!(
-        rotate_with_study(&repo, id, &study).await.0,
-        StatusCode::INTERNAL_SERVER_ERROR
-    );
-    assert!(repo.device_records.lock().unwrap().is_empty());
-    repo.fail_exclusion_methods.lock().unwrap().clear();
-    // 入れ替えられなければ 500
-    repo.fail_device_upsert.store(true, Ordering::SeqCst);
-    assert_eq!(
-        rotate_with_study(&repo, id, &study).await.0,
-        StatusCode::INTERNAL_SERVER_ERROR
-    );
-    repo.fail_device_upsert.store(false, Ordering::SeqCst);
-    let (status, v) = rotate_with_study(&repo, id, &study).await;
-    assert_eq!(status, StatusCode::OK, "{v}");
-    assert_eq!(v["refine"]["replaced"], json!([5]));
-}
-
-#[tokio::test]
-async fn rotate_with_study_may_omit_the_record_but_not_both() {
-    let repo = Arc::new(FakeRepo::default());
-    let id = approved_module(
-        &repo,
-        "山田",
-        &template_of_seeds(&[8, 8, 8]),
-        Some("kiosk-1"),
-    );
-    let served = template_of_seeds(&[1, 1, 1, 1, 1, 9]);
-    add_device_record(&repo, id, "kiosk-9", &served, 200);
-    let study = crate::refine::synthetic_study(&[1], &[Some(1), Some(1)]);
-    // record も study_record も無い → 400 (入れ替えもしない)
-    assert_eq!(
-        error_of(rotate(&repo, id, Some(b"kiosk-9"), json!({})).await),
-        (StatusCode::BAD_REQUEST, json!("record_required"))
-    );
-    assert!(repo.history.lock().unwrap().is_empty());
-    // record を省いて study_record だけ → 覚えから選ぶ経路だけ (撮った 1 本で入れ替える経路は通らない)
-    let (status, v) = rotate(
-        &repo,
-        id,
-        Some(b"kiosk-9"),
-        json!({ "study_record": study }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{v}");
-    assert_eq!(v["refine"]["learned"], 2);
-    assert_eq!(v["refine"]["replaced"], json!([5]));
-    assert_eq!(
-        charas_of(v["record"].as_str().unwrap()),
-        charas_of(&template_of_seeds(&[1; 6]))
-    );
-}
-
 /// 覚えの各件を照らすだけの口 (`study-check`)。
 async fn study_check(
     repo: &Arc<FakeRepo>,
@@ -3240,88 +2930,6 @@ fn chara_of_seed(seed: u64) -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn study_check_keep_adds_passed_entries_per_device_and_returns_the_study() {
-    let repo = Arc::new(FakeRepo::default());
-    let id = approved_module(
-        &repo,
-        "山田",
-        &template_of_seeds(&[8, 8, 8]),
-        Some("kiosk-1"),
-    );
-    let served = template_of_seeds(&[1, 1, 1, 1, 1, 9]);
-    add_device_record(&repo, id, "kiosk-9", &served, 200);
-    approved_module(
-        &repo,
-        "鈴木",
-        &template_of_seeds(&[8, 8, 7]),
-        Some("kiosk-1"),
-    );
-    // 覚え: 本人 (1)・他の人だけ (7)・本人にも他の人にも合う (8)・ずれた位置の本人 (1)・空
-    let study = crate::refine::synthetic_study(&[1], &[Some(1), Some(7), Some(8), Some(1), None]);
-    // keep: false は今と同じ (書かない・記録を返さない)
-    let (status, plain) = study_check(&repo, id, Some(b"kiosk-9"), &study).await;
-    assert_eq!(status, StatusCode::OK, "{plain}");
-    let body = json!({ "study_record": study, "keep": false, "pick": "nope" });
-    assert_eq!(
-        study_check_body(&repo, id, Some(b"kiosk-9"), body).await,
-        (StatusCode::OK, plain.clone())
-    );
-    assert!(repo.history.lock().unwrap().is_empty());
-
-    let (status, v) = study_keep(&repo, id, b"kiosk-9", &study).await;
-    assert_eq!(status, StatusCode::OK, "{v}");
-    assert_eq!(
-        (&v["learned"], &v["entries"]),
-        (&plain["learned"], &plain["entries"])
-    );
-    // 越えたのは 0 と 3 (同じ件) → 足すのは 1 行
-    assert_eq!(v["kept"], 1);
-    let kept = v["kept_study"].as_str().unwrap();
-    // 書き戻す形は mode 0 (層なし)
-    let (hdr, _) = vein_match_search::parse_template(&STANDARD.decode(kept).unwrap()).unwrap();
-    assert_eq!(hdr.mode, 0);
-    assert_eq!(crate::refine::kept_charas(kept), vec![chara_of_seed(1)]);
-    // 登録部は kiosk-9 に配っている記録のまま
-    assert_eq!(charas_of(kept), charas_of(&served));
-    assert_eq!(
-        history_charas(&repo),
-        vec![("kiosk-9".to_string(), "accepted", vec![chara_of_seed(1)])]
-    );
-    // 同じ件をもう一度送っても足さない。共通の記録・端末の記録は変えない
-    let (status, again) = study_keep(&repo, id, b"kiosk-9", &study).await;
-    assert_eq!(status, StatusCode::OK, "{again}");
-    assert_eq!(again["kept_study"], v["kept_study"]);
-    assert_eq!(repo.history.lock().unwrap().len(), 1);
-    assert_eq!(repo.device_records.lock().unwrap()[0].record, served);
-    assert_eq!(repo.device_records.lock().unwrap().len(), 1);
-
-    // 別の端末の覚えは別に足す (kiosk-3 には配っている記録 = 元の行と kiosk-9 を混ぜたもの)
-    let (status, v3) = study_keep(&repo, id, b"kiosk-3", &study).await;
-    assert_eq!(status, StatusCode::OK, "{v3}");
-    assert_eq!(v3["kept"], 1);
-    let (_, listed) = get_modules_as(&repo, b"kiosk-3").await;
-    let served3 = listed["templates"][0]["record"].as_str().unwrap();
-    assert_eq!(
-        charas_of(v3["kept_study"].as_str().unwrap()),
-        charas_of(served3)
-    );
-    assert_eq!(repo.history.lock().unwrap().len(), 2);
-    assert_eq!(repo.history.lock().unwrap()[1].1, "kiosk-3");
-
-    // 越えた件が無ければ null・0 で、何も足さない
-    let none = crate::refine::synthetic_study(&[1], &[Some(7), Some(8)]);
-    let (status, v) = study_keep(&repo, Uuid::new_v4(), b"kiosk-9", &none).await;
-    assert_eq!(status, StatusCode::CONFLICT, "{v}");
-    let other_device = study_keep(&repo, id, b"kiosk-5", &none).await;
-    assert_eq!(other_device.0, StatusCode::OK);
-    assert_eq!(
-        (&other_device.1["kept_study"], &other_device.1["kept"]),
-        (&Value::Null, &json!(0))
-    );
-    assert_eq!(repo.history.lock().unwrap().len(), 2);
-}
-
-#[tokio::test]
 async fn study_check_keep_drops_the_oldest_past_six() {
     let repo = Arc::new(FakeRepo::default());
     let id = approved_module(
@@ -3364,11 +2972,7 @@ async fn study_check_keep_checks_the_input_and_errors() {
     assert_eq!((status, &v["kept"]), (StatusCode::OK, &json!(1)), "{v}");
     repo.history.lock().unwrap().clear();
     // DB エラーは 500 (読めなければ足さない)
-    for method in [
-        "record_trims_of_tenant",
-        "list_device_record_history",
-        "append_device_record_history",
-    ] {
+    for method in ["list_device_record_history", "append_device_record_history"] {
         repo.fail_exclusion_methods.lock().unwrap().push(method);
         assert_eq!(
             study_keep(&repo, id, b"kiosk-9", &study).await.0,
@@ -3387,62 +2991,6 @@ async fn study_check_keep_checks_the_input_and_errors() {
             json!("invalid_module_record")
         )
     );
-}
-
-#[tokio::test]
-async fn study_check_reports_who_each_learned_entry_matches_without_writing() {
-    let repo = Arc::new(FakeRepo::default());
-    let id = approved_module(
-        &repo,
-        "山田",
-        &template_of_seeds(&[8, 8, 8]),
-        Some("kiosk-1"),
-    );
-    let served = template_of_seeds(&[1, 1, 1, 1, 1, 9]);
-    add_device_record(&repo, id, "kiosk-9", &served, 200);
-    let other = approved_module(
-        &repo,
-        "鈴木",
-        &template_of_seeds(&[8, 8, 7]),
-        Some("kiosk-1"),
-    );
-    // 覚え: 本人 (1)・他の人だけ (7)・本人にも他の人にも合う (8)・ずれた位置の本人 (1)・空
-    let study = crate::refine::synthetic_study(&[1], &[Some(1), Some(7), Some(8), Some(1), None]);
-
-    let (status, v) = study_check(&repo, id, Some(b"kiosk-9"), &study).await;
-    assert_eq!(status, StatusCode::OK, "{v}");
-    // 要約と点数は、本人の記録 (共通の記録と kiosk-9 の記録) に当てた値
-    let base = template_of_seeds(&[8, 8, 8]);
-    let ds = digests_and_scores(&study, &[&base, &served]);
-    assert!(ds.iter().all(|(_, score)| score.is_some()), "{ds:?}");
-    // 0 と 3 は同じ件 (ずれた位置に置いただけ) なので要約も同じ
-    assert_eq!(ds[0], ds[3]);
-    assert_ne!(ds[0].0, ds[1].0);
-    assert_eq!(
-        v,
-        json!({
-            "learned": 5,
-            "entries": [
-                { "index": 0, "owner_pass": true, "others": [], "digest": ds[0].0, "owner_score": ds[0].1 },
-                { "index": 1, "owner_pass": false, "others": [other], "digest": ds[1].0, "owner_score": ds[1].1 },
-                { "index": 2, "owner_pass": true, "others": [other], "digest": ds[2].0, "owner_score": ds[2].1 },
-                { "index": 3, "owner_pass": true, "others": [], "digest": ds[3].0, "owner_score": ds[3].1 },
-            ],
-        })
-    );
-    // 書き換えない (履歴にも端末の記録にも書かない)
-    assert!(repo.history.lock().unwrap().is_empty());
-    {
-        let devices = repo.device_records.lock().unwrap();
-        assert_eq!(devices.len(), 1);
-        assert_eq!(devices[0].record, served);
-    }
-
-    // 覚えの無い記録 (8156 バイトのまま) は 0 件
-    let plain = crate::refine::synthetic_study(&[1], &[]);
-    let (status, v) = study_check(&repo, id, Some(b"kiosk-9"), &plain).await;
-    assert_eq!(status, StatusCode::OK, "{v}");
-    assert_eq!(v, json!({ "learned": 0, "entries": [] }));
 }
 
 #[tokio::test]
@@ -3515,34 +3063,6 @@ async fn study_check_checks_the_input_and_errors() {
         (StatusCode::INTERNAL_SERVER_ERROR, json!("others_unchecked"))
     );
 }
-
-#[tokio::test]
-async fn rotate_db_errors_are_500() {
-    let repo = Arc::new(FakeRepo::default());
-    let id = approved_module(&repo, "山田", &template_of_seeds(&[1, 2, 3]), None);
-    let body = json!({ "record": template_of_seeds(&[11]) });
-    repo.fail_device_list.store(true, Ordering::SeqCst);
-    assert_eq!(
-        rotate(&repo, id, Some(b"kiosk-9"), body.clone()).await.0,
-        StatusCode::INTERNAL_SERVER_ERROR
-    );
-    repo.fail_device_list.store(false, Ordering::SeqCst);
-    repo.fail_device_upsert.store(true, Ordering::SeqCst);
-    assert_eq!(
-        rotate(&repo, id, Some(b"kiosk-9"), body.clone()).await.0,
-        StatusCode::INTERNAL_SERVER_ERROR
-    );
-    // 入れ替えられなかったら履歴も足さない
-    assert!(repo.history.lock().unwrap().is_empty());
-    repo.fail_device_upsert.store(false, Ordering::SeqCst);
-    repo.fail.store(true, Ordering::SeqCst);
-    assert_eq!(
-        rotate(&repo, id, Some(b"kiosk-9"), body).await.0,
-        StatusCode::INTERNAL_SERVER_ERROR
-    );
-}
-
-// ---- 認証ログ (POST /vein/auth-shots・rejudge・GET) ----
 
 const DEV: (&str, &[u8]) = ("x-user-developer", b"1");
 const KIOSK: (&str, &[u8]) = ("x-device-id", b"kiosk-1");
@@ -4365,13 +3885,13 @@ async fn list_returns_the_latest_judgment_of_each_method() {
 
 // ---- 判定し直しは撮影したときの記録で ----
 
-/// 乗務員の今の記録 (元の行) を種 `seed` のものに差し替える。
 fn replace_current_record(repo: &FakeRepo, id: Uuid, seed: u64) {
-    let mut rows = repo.rows.lock().unwrap();
-    rows.iter_mut()
-        .find(|r| r.employee_id == id)
+    let mut gens = repo.gens.lock().unwrap();
+    gens.iter_mut()
+        .filter(|g| g.employee_id == id)
+        .max_by_key(|g| g.generation)
         .unwrap()
-        .template = template_of_seeds(&[seed, seed, seed]);
+        .record = template_of_seeds(&[seed, seed, seed]);
 }
 
 fn judged_by(repo: &FakeRepo, method: &str) -> Judgment {
@@ -4466,10 +3986,10 @@ async fn rejudge_marks_rows_without_a_saved_record_as_judged_by_the_current_one(
     assert_eq!(t.result, "nomatch");
 
     // 保存した記録も今の記録も無い行は no_approved_record
-    repo.rows
+    repo.gens
         .lock()
         .unwrap()
-        .retain(|r| r.employee_id != ids[0]);
+        .retain(|g| g.employee_id != ids[0]);
     as_developer(&repo, "POST", "/vein/auth-shots/rejudge", json!({})).await;
     assert_eq!(
         judged_by(&repo, "self").error.as_deref(),
@@ -4562,22 +4082,42 @@ async fn register_on_another_device_auto_approves_when_4_of_the_entries_match() 
     assert_eq!(v["auto_approved"], true);
     assert_eq!(v["matched"], 6);
     assert_eq!(v["entries"], 6);
-    // 乗務員の記録は承認済みのまま (承認待ちにしない・上書きしない)
-    assert!(!repo.pending.lock().unwrap().contains(&id));
-    assert_eq!(repo.template_of(id), template_of_seeds(&[7, 7, 7]));
+    // 承認済みの世代 1 は動かさず、新しい世代 2 が自動承認 (承認待ちの一覧は空)
+    let gens = repo.gens_of(id);
+    assert_eq!(gens.len(), 2);
+    assert_eq!(
+        (
+            gens[0].generation,
+            gens[0].status.as_str(),
+            gens[0].record.clone()
+        ),
+        (1, "approved", template_of_seeds(&[7, 7, 7]))
+    );
+    assert_eq!(
+        (
+            gens[1].generation,
+            gens[1].approval_kind.as_deref(),
+            gens[1].origin.as_str()
+        ),
+        (2, Some("auto"), "register")
+    );
+    assert_eq!(v["generation"], 2);
+    assert_eq!(repo.enroll_events.lock().unwrap().len(), 1);
     let (_, pending) = call(&repo, "GET", "/vein/module-templates/pending", Value::Null).await;
     assert_eq!(
         pending["templates"].as_array().unwrap().len(),
         0,
         "{pending}"
     );
-    // その端末には、その端末の記録を選んで配る
-    let (_, served) = get_modules_query(&repo, b"bp-1", "pick=own").await;
-    assert_eq!(
-        served["templates"][0]["record"],
-        template_of_seeds(&[7, 7, 7, 7, 7, 7])
-    );
-    assert_eq!(served["templates"][0]["source"], "own");
+    // どの端末にも、新しい世代 (承認済みの一番新しい 1 つ) を配る
+    for device in [&b"bp-1"[..], b"kiosk-9"] {
+        let (_, served) = get_modules_query(&repo, device, "pick=own").await;
+        assert_eq!(
+            served["templates"][0]["record"],
+            template_of_seeds(&[7, 7, 7, 7, 7, 7])
+        );
+        assert_eq!(served["templates"][0]["generation"], 2);
+    }
 }
 
 #[tokio::test]
@@ -4605,7 +4145,7 @@ async fn register_on_another_device_that_does_not_match_waits_for_that_device_on
     // 承認待ちの間は、その端末にも承認済みの記録 (乗務員の記録) を配る
     let (_, served) = get_modules_query(&repo, b"bp-1", "pick=own").await;
     assert_eq!(
-        served["templates"][0]["record"],
+        item_of(&served, id)["record"],
         template_of_seeds(&[7, 7, 7])
     );
 
@@ -4619,7 +4159,7 @@ async fn register_on_another_device_that_does_not_match_waits_for_that_device_on
     let (_, pending) = call(&repo, "GET", "/vein/module-templates/pending", Value::Null).await;
     assert_eq!(pending["templates"].as_array().unwrap().len(), 0);
     let (_, served) = get_modules_query(&repo, b"bp-1", "pick=own").await;
-    assert_eq!(served["templates"][0]["record"], fresh);
+    assert_eq!(item_of(&served, id)["record"], fresh);
 }
 
 /// 端末ごとの記録の承認待ちを、管理者のログインで承認する (`device_id` つき)。運行管理者が席で承認できない人
@@ -4643,25 +4183,17 @@ async fn admin_approves_the_pending_record_of_one_device() {
     // 管理者でなければ承認できない
     let (status, _) = call_as(&repo, None, "POST", &uri, body("bp-1")).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    // 別の端末では承認できない (乗務員の記録は承認済みなので、device_id 無しも 409)
+    // 別の端末では承認できない
     let (status, _) = call_as(&repo, Some("admin"), "POST", &uri, body("kiosk-9")).await;
     assert_eq!(status, StatusCode::CONFLICT);
-    let (status, _) = call_as(
-        &repo,
-        Some("admin"),
-        "POST",
-        &uri,
-        json!({ "updated_at": at }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    // その端末を指すと承認され、その端末の記録を配る
+    // 登録した端末を指すと承認され、全端末にその世代を配る
     let (status, v) = call_as(&repo, Some("admin"), "POST", &uri, body("bp-1")).await;
     assert_eq!(status, StatusCode::NO_CONTENT, "{v}");
     let (_, pending) = call(&repo, "GET", "/vein/module-templates/pending", Value::Null).await;
     assert_eq!(pending["templates"].as_array().unwrap().len(), 0);
-    let (_, served) = get_modules_query(&repo, b"bp-1", "pick=own").await;
+    let (_, served) = get_modules_query(&repo, b"kiosk-9", "pick=own").await;
     assert_eq!(served["templates"][0]["record"], fresh);
+    assert_eq!(repo.latest_gen(id).approval_kind.as_deref(), Some("admin"));
     // 2 回目は承認待ちでないので 409
     let (status, _) = call_as(&repo, Some("admin"), "POST", &uri, body("bp-1")).await;
     assert_eq!(status, StatusCode::CONFLICT);
@@ -4687,7 +4219,8 @@ async fn register_without_an_approved_record_is_still_a_pending_employee_record(
     let (status, v) = register_from(&repo, id, b"bp-1", &template_of_seeds(&[7, 7, 7])).await;
     assert_eq!(status, StatusCode::OK, "{v}");
     assert!(v.get("device_record").is_none(), "{v}");
-    assert!(repo.pending.lock().unwrap().contains(&id));
+    assert_eq!(repo.latest_gen(id).status, "pending");
+    assert_eq!(v["approved"], false);
 }
 
 // --- 登録時の見比べ (near) と本人の 1:1 の照合 (verify-shot) ---
@@ -4729,7 +4262,7 @@ async fn first_registration_returns_the_other_people_who_match_without_changing_
     assert_eq!(near[0]["employee_id"], other.to_string());
     assert_eq!(near[0]["scores"].as_array().unwrap().len(), 3);
     assert!(near[0]["rule"].is_string() && near[0]["coarse"].is_number());
-    assert!(repo.pending.lock().unwrap().contains(&alone));
+    assert_eq!(repo.latest_gen(alone).status, "pending");
     // 自分自身は含めない
     assert!(!near.iter().any(|n| n["employee_id"] == alone.to_string()));
 }
@@ -5398,18 +4931,39 @@ async fn register_on_device_waits_for_approval_when_others_cannot_be_checked() {
     );
 }
 
+/// `templates` の一覧のうち、乗務員 `id` の 1 件。
+fn item_of(v: &Value, id: Uuid) -> &Value {
+    v["templates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["employee_id"] == id.to_string())
+        .unwrap()
+}
+
 const CHECK_URI: &str = "/vein/devices/approval-check";
+
+/// 点検の `since` (初めの世代 `approved_module` = 100 秒より後。足した世代は 150 秒から)。
+fn since_after_first_generations() -> String {
+    ts(120).format("%Y-%m-%dT%H:%M:%SZ").to_string()
+}
 
 /// 自動で承認された端末ごとの記録を、時刻を指定して直接置く。
 fn add_auto_approved(repo: &FakeRepo, id: Uuid, device: &str, record: &str, at: i64) {
-    add_device_record(repo, id, device, record, at);
-    repo.set_device_approval(id, device, DeviceApproval::AutoApproved);
+    add_gen_at(
+        repo,
+        id,
+        Some(device),
+        record,
+        GEN_APPROVED,
+        Some("auto"),
+        Some(at),
+    );
 }
 
-/// 承認待ちの端末ごとの記録を、時刻を指定して直接置く。
+/// 承認待ちの世代を、時刻を指定して直接置く。
 fn add_pending(repo: &FakeRepo, id: Uuid, device: &str, record: &str, at: i64) {
-    add_device_record(repo, id, device, record, at);
-    repo.set_device_approval(id, device, DeviceApproval::Pending);
+    add_gen_at(repo, id, Some(device), record, GEN_PENDING, None, Some(at));
 }
 
 /// 種 7 に `chara_verify` は通すが、粗い比較が上限を超える 6 件の記録。
@@ -5527,7 +5081,7 @@ async fn approval_check_lists_other_people_the_record_passes_against() {
     let gone = repo.add_employee("退職");
     add_auto_approved(&repo, gone, "bp-9", &template_of_seeds(&[9, 9, 9, 9]), 300);
 
-    let uri = format!("{CHECK_URI}?since=2020-01-01T00:00:00Z");
+    let uri = format!("{CHECK_URI}?since={}", since_after_first_generations());
     let (status, v) = as_developer(&repo, "GET", &uri, Value::Null).await;
     assert_eq!(status, StatusCode::OK, "{v}");
     let rows = v["records"].as_array().unwrap();
@@ -5581,7 +5135,7 @@ async fn approval_check_uses_the_same_rule_as_registration() {
     );
     add_pending(&repo, id, "seat-2", &template_of_seeds(&[7; 6]), 220);
     let other = approved_module(&repo, "佐藤", &template_of_seeds(&[8, 8, 8]), None);
-    let uri = format!("{CHECK_URI}?since=2020-01-01T00:00:00Z");
+    let uri = format!("{CHECK_URI}?since={}", since_after_first_generations());
     let (_, v) = as_developer(&repo, "GET", &uri, Value::Null).await;
     let row = &v["records"][0];
     assert_eq!(
@@ -5617,7 +5171,7 @@ async fn approval_check_uses_the_same_rule_as_registration() {
     assert_eq!(fine.get("auto_approve_blocked"), None);
 
     // 他の人の記録が読めないときは、見比べられなかった理由を出して止める側
-    repo.rows.lock().unwrap().retain(|r| r.employee_id != other);
+    repo.gens.lock().unwrap().retain(|g| g.employee_id != other);
     approved_module(&repo, "鈴木", "AAEC", None);
     let (_, v) = as_developer(&repo, "GET", &uri, Value::Null).await;
     let row = &v["records"][0];
@@ -5634,10 +5188,10 @@ async fn approval_check_uses_the_same_rule_as_registration() {
 #[tokio::test]
 async fn approval_check_stops_at_the_limit_and_says_where_to_continue() {
     let repo = Arc::new(FakeRepo::default());
-    let id = enrolled_7(&repo);
+    let id = repo.add_employee("山田");
     let record = template_of_seeds(&[7]);
     // 自動承認・承認待ち・それ以外の承認済みを混ぜても、預かった時刻の順に 1 本の列で送る
-    for n in 0..=super::APPROVAL_CHECK_LIMIT as i64 {
+    for n in 0..=crate::generations::APPROVAL_CHECK_LIMIT as i64 {
         let add = [add_auto_approved, add_pending, add_device_record][n as usize % 3];
         add(&repo, id, &format!("bp-{n}"), &record, 200 + n);
     }
@@ -5645,7 +5199,7 @@ async fn approval_check_stops_at_the_limit_and_says_where_to_continue() {
     let (_, v) = as_developer(&repo, "GET", &uri, Value::Null).await;
     assert_eq!(
         v["records"].as_array().unwrap().len(),
-        super::APPROVAL_CHECK_LIMIT
+        crate::generations::APPROVAL_CHECK_LIMIT
     );
     assert_eq!(v["more"], true);
     let statuses: Vec<&str> = v["records"]
@@ -5663,7 +5217,7 @@ async fn approval_check_stops_at_the_limit_and_says_where_to_continue() {
     assert_eq!(rows.len(), 1, "{v}");
     assert_eq!(
         rows[0]["device_id"],
-        format!("bp-{}", super::APPROVAL_CHECK_LIMIT)
+        format!("bp-{}", crate::generations::APPROVAL_CHECK_LIMIT)
     );
     assert_eq!(v.get("more"), None);
 }
@@ -6160,553 +5714,6 @@ fn error_of(r: (StatusCode, Value)) -> (StatusCode, Value) {
 }
 
 #[tokio::test]
-async fn record_trim_paths_are_admin_only() {
-    let repo = Arc::new(FakeRepo::default());
-    let id = Uuid::new_v4();
-    let revert = format!("/vein/record-trims/{id}/revert");
-    let query =
-        format!("/vein/record-trims/candidates?employee_id={id}&device_id=k&partner_id={id}");
-    let body = json!({ "employee_id": id, "device_id": "k", "remove_indexes": [0] });
-    for role in [None, Some("user")] {
-        for (method, uri, b) in [
-            ("GET", query.as_str(), Value::Null),
-            ("POST", "/vein/record-trims", body.clone()),
-            ("GET", "/vein/record-trims", Value::Null),
-            ("POST", revert.as_str(), Value::Null),
-        ] {
-            let (status, _) = call_as(&repo, role, method, uri, b).await;
-            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri} {role:?}");
-        }
-    }
-}
-
-#[tokio::test]
-async fn candidates_score_each_entry_against_the_others_and_the_partner() {
-    let repo = Arc::new(FakeRepo::default());
-    let (b_record, a_record) = mixed_b_and_a();
-    let b = approved_module(&repo, "鈴木", &b_record, Some("kiosk-1"));
-    let a = repo.add_employee("山田");
-    let q = format!("employee_id={b}&device_id=kiosk-1&partner_id={a}");
-
-    // A の材料が無い: 相手の点数は無く、候補も無い。B の他の本との点数はある
-    let (status, v) = candidates(&repo, &q).await;
-    assert_eq!(status, StatusCode::OK, "{v}");
-    assert_eq!(
-        (
-            &v["employee_id"],
-            &v["device_id"],
-            &v["record_kind"],
-            &v["partner_source"],
-            &v["active_trim"]
-        ),
-        (
-            &json!(b),
-            &json!("kiosk-1"),
-            &json!("own"),
-            &Value::Null,
-            &Value::Null
-        )
-    );
-    let entries = v["templates"].as_array().unwrap();
-    assert_eq!(entries.len(), 6, "{v}");
-    for (i, e) in entries.iter().enumerate() {
-        assert_eq!(
-            (&e["index"], &e["partner"], &e["suggested"]),
-            (&json!(i), &Value::Null, &json!(false))
-        );
-        assert_eq!(e["self"]["scores"].as_array().unwrap().len(), 3);
-    }
-    // 99 の 5 本は互いに合格し、紛れた 7 の本は B のどの本にも合格しない
-    let self_pass: Vec<&Value> = entries.iter().map(|e| &e["self"]["pass"]).collect();
-    assert_eq!(
-        self_pass,
-        vec![
-            &json!(true),
-            &json!(true),
-            &json!(false),
-            &json!(true),
-            &json!(true),
-            &json!(true)
-        ]
-    );
-
-    // 重複の通知で撮った A の 1 本 (別の端末の行でも使う)
-    *repo.mailer.lock().unwrap() = Some(Arc::new(FakeMailer::default()));
-    *repo.recipients.lock().unwrap() = vec!["a@example.com".into()];
-    let mut body = collision(a, b);
-    body["enrolling_capture"] = json!(template_of_seeds(&[7]));
-    assert_eq!(
-        post_collision(&repo, Some(b"kiosk-2"), body).await.0,
-        StatusCode::OK
-    );
-    let (status, v) = candidates(&repo, &q).await;
-    assert_eq!(status, StatusCode::OK, "{v}");
-    assert_eq!(v["partner_source"], "capture");
-    let partner_pass: Vec<&Value> = v["templates"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|e| &e["partner"]["pass"])
-        .collect();
-    assert_eq!(
-        partner_pass,
-        vec![
-            &json!(false),
-            &json!(false),
-            &json!(true),
-            &json!(false),
-            &json!(false),
-            &json!(false)
-        ]
-    );
-    let suggested: Vec<&Value> = v["templates"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|e| &e["suggested"])
-        .collect();
-    assert_eq!(
-        suggested,
-        vec![
-            &json!(false),
-            &json!(false),
-            &json!(true),
-            &json!(false),
-            &json!(false),
-            &json!(false)
-        ]
-    );
-    // 合否の内訳: 相手に合格した本は chara_verify が通り (規則あり)、粗い比較の点数が線の内側にある
-    let p = &v["templates"][2]["partner"];
-    assert_eq!(p["verified"], true, "{v}");
-    assert!(p["rule"].is_string(), "{v}");
-    assert!(p["coarse"].as_u64().unwrap() <= u64::from(auth_shots::STRICT_COARSE_MAX));
-    // 合格しない本は、規則が無い (null) か、線の外にある。点数・粗い比較・shift の形は固定
-    let p = &v["templates"][0]["partner"];
-    assert!(p["coarse"].is_u64() && p["verified"].is_boolean(), "{v}");
-    for e in v["templates"].as_array().unwrap() {
-        assert!(e["self"]["coarse"].is_u64(), "{v}");
-        assert!(e["self"]["verified"].is_boolean(), "{v}");
-        let shift = &e["self_shift"];
-        for k in ["entry", "dx", "dy", "overlap", "overlap0"] {
-            assert!(shift[k].is_i64() || shift[k].is_u64(), "{k} {v}");
-        }
-    }
-    assert!(
-        v["templates"][2]["self"]["rule"].is_null() || v["templates"][2]["self"]["pass"] == false
-    );
-
-    // A の承認済みの記録があれば、そちらを使う
-    repo.rows.lock().unwrap().push(VeinTemplateRow {
-        id: Uuid::new_v4(),
-        employee_id: a,
-        name: "山田".into(),
-        template: a_record,
-        updated_at: ts(100),
-        registered_device_id: None,
-    });
-    repo.modules.lock().unwrap().push(a);
-    let (_, v) = candidates(&repo, &q).await;
-    assert_eq!(v["partner_source"], "record");
-    assert_eq!(v["templates"][2]["suggested"], true, "{v}");
-    assert_eq!(v["templates"][0]["suggested"], false, "{v}");
-
-    // 1 本だけの記録: 比べる他の本が無い
-    let single = approved_module(&repo, "佐藤", &template_of_seeds(&[99]), None);
-    let (_, v) = candidates(
-        &repo,
-        &format!("employee_id={single}&device_id=kiosk-1&partner_id={a}"),
-    )
-    .await;
-    assert_eq!(v["templates"][0]["self"], Value::Null, "{v}");
-    assert_eq!(v["templates"][0]["self_shift"], Value::Null, "{v}");
-}
-
-#[tokio::test]
-async fn candidates_without_partner_score_only_against_own_entries() {
-    let repo = Arc::new(FakeRepo::default());
-    let (b_record, _) = mixed_b_and_a();
-    let b = approved_module(&repo, "鈴木", &b_record, Some("kiosk-1"));
-    // 相手の材料 (重複の通知で撮った 1 本) があっても、partner_id を省くと探さない
-    let a = repo.add_employee("山田");
-    *repo.mailer.lock().unwrap() = Some(Arc::new(FakeMailer::default()));
-    *repo.recipients.lock().unwrap() = vec!["a@example.com".into()];
-    let mut body = collision(a, b);
-    body["enrolling_capture"] = json!(template_of_seeds(&[7]));
-    assert_eq!(
-        post_collision(&repo, Some(b"kiosk-1"), body).await.0,
-        StatusCode::OK
-    );
-
-    let (status, v) = candidates(&repo, &format!("employee_id={b}&device_id=kiosk-1")).await;
-    assert_eq!(status, StatusCode::OK, "{v}");
-    assert_eq!(v["partner_source"], Value::Null, "{v}");
-    let entries = v["templates"].as_array().unwrap();
-    assert_eq!(entries.len(), 6, "{v}");
-    for (i, e) in entries.iter().enumerate() {
-        assert_eq!(
-            (&e["index"], &e["partner"], &e["suggested"]),
-            (&json!(i), &Value::Null, &json!(false))
-        );
-    }
-    // 他の本との点数は partner_id 指定のときと同じ (紛れた 7 の本だけ合格しない)
-    let self_pass: Vec<&Value> = entries.iter().map(|e| &e["self"]["pass"]).collect();
-    assert_eq!(
-        self_pass,
-        vec![
-            &json!(true),
-            &json!(true),
-            &json!(false),
-            &json!(true),
-            &json!(true),
-            &json!(true)
-        ]
-    );
-
-    // 相手が自分自身の 400 は partner_id を指定したときだけ
-    let (status, v) = candidates(
-        &repo,
-        &format!("employee_id={b}&device_id=kiosk-1&partner_id={b}"),
-    )
-    .await;
-    assert_eq!(error_of((status, v)).0, StatusCode::BAD_REQUEST);
-}
-
-#[tokio::test]
-async fn candidates_follow_the_way_the_device_is_served() {
-    let repo = Arc::new(FakeRepo::default());
-    let base = template_of_seeds(&[99, 99, 99]);
-    let b = approved_module(&repo, "鈴木", &base, Some("kiosk-1"));
-    add_device_record(
-        &repo,
-        b,
-        "kiosk-2",
-        &template_of_seeds(&[99, 7, 99, 99]),
-        200,
-    );
-    let a = repo.add_employee("山田");
-    let q = |device: &str, pick: &str| {
-        format!("employee_id={b}&device_id={device}&partner_id={a}{pick}")
-    };
-    // kiosk-1: 元の行がその端末のもの (混ぜない。3 本)
-    let (_, v) = candidates(&repo, &q("kiosk-1", "")).await;
-    assert_eq!(
-        (&v["record_kind"], v["templates"].as_array().unwrap().len()),
-        (&json!("own"), 3)
-    );
-    // kiosk-2: その端末で撮った記録 (4 本)。古いアプリの pick は読んで捨てる
-    for pick in ["", "&pick=own", "&pick=mixed"] {
-        let (status, v) = candidates(&repo, &q("kiosk-2", pick)).await;
-        assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            (&v["record_kind"], v["templates"].as_array().unwrap().len()),
-            (&json!("own"), 4)
-        );
-    }
-    // kiosk-3: 元の行より新しい kiosk-2 の記録の引き継ぎ
-    let (_, v) = candidates(&repo, &q("kiosk-3", "")).await;
-    assert_eq!(
-        (&v["record_kind"], v["templates"].as_array().unwrap().len()),
-        (&json!("other"), 4)
-    );
-}
-
-#[tokio::test]
-async fn candidates_reject_bad_input_and_report_db_errors() {
-    let repo = Arc::new(FakeRepo::default());
-    let b = approved_module(&repo, "鈴木", &template_of_seeds(&[99, 7]), Some("kiosk-1"));
-    let junk = approved_module(&repo, "読めない", &record(4), Some("kiosk-1"));
-    let a = repo.add_employee("山田");
-    let q = |e: Uuid, device: &str, p: Uuid| {
-        format!("employee_id={e}&device_id={device}&partner_id={p}")
-    };
-    assert_eq!(
-        error_of(candidates(&repo, &q(b, "a%20b", a)).await),
-        (StatusCode::UNPROCESSABLE_ENTITY, json!("invalid_device_id"))
-    );
-    assert_eq!(
-        error_of(candidates(&repo, &q(b, "kiosk-1", b)).await),
-        (StatusCode::BAD_REQUEST, json!("same_employee"))
-    );
-    assert_eq!(
-        error_of(candidates(&repo, &q(a, "kiosk-1", b)).await),
-        (StatusCode::NOT_FOUND, json!("no_approved_module_record"))
-    );
-    assert_eq!(
-        error_of(candidates(&repo, &q(junk, "kiosk-1", a)).await),
-        (StatusCode::UNPROCESSABLE_ENTITY, json!("unreadable_record"))
-    );
-    // DB エラー 500 (記録の一覧・端末ごとの記録・本を抜いた記録・撮った 1 本)
-    for method in ["record_trims_on_device", "enrolling_capture"] {
-        repo.fail_exclusion_methods.lock().unwrap().push(method);
-        assert_eq!(
-            candidates(&repo, &q(b, "kiosk-1", a)).await.0,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "{method}"
-        );
-        repo.fail_exclusion_methods.lock().unwrap().clear();
-    }
-    repo.fail_device_list.store(true, Ordering::SeqCst);
-    assert_eq!(
-        candidates(&repo, &q(b, "kiosk-1", a)).await.0,
-        StatusCode::INTERNAL_SERVER_ERROR
-    );
-    repo.fail.store(true, Ordering::SeqCst);
-    assert_eq!(
-        candidates(&repo, &q(b, "kiosk-1", a)).await.0,
-        StatusCode::INTERNAL_SERVER_ERROR
-    );
-}
-
-#[tokio::test]
-async fn trimming_serves_the_rest_to_that_device_only_and_can_be_reverted() {
-    let repo = Arc::new(FakeRepo::default());
-    let (b_record, a_record) = mixed_b_and_a();
-    let b = approved_module(&repo, "鈴木", &b_record, Some("kiosk-1"));
-    let a = approved_module(&repo, "山田", &a_record, Some("kiosk-1"));
-
-    // 紛れた本 (位置 2) を抜く (同じ位置を 2 回送っても 1 つ)
-    let (status, v) = trim(&repo, b, "kiosk-1", json!([2, 2])).await;
-    assert_eq!(status, StatusCode::OK, "{v}");
-    assert_eq!(
-        (
-            &v["employee_id"],
-            &v["device_id"],
-            &v["removed_indexes"],
-            &v["created_by_user_id"]
-        ),
-        (&json!(b), &json!("kiosk-1"), &json!([2]), &json!(ADMIN_ID))
-    );
-    assert!(v["created_at"].is_string() && v.get("trimmed_record").is_none());
-    let trim_id = v["id"].clone();
-    let trimmed = repo.trims.lock().unwrap()[0].trimmed_record.clone();
-    // 残りは B の 5 本: A の指は合わず、B の指は合う
-    assert_eq!(count_of(&trimmed), 5);
-    assert_eq!(
-        auth_shots::count_passing_entries(&a_record, &trimmed),
-        Some((0, 3))
-    );
-    assert_eq!(
-        auth_shots::count_passing_entries(&template_of_seeds(&[99]), &trimmed),
-        Some((1, 1))
-    );
-
-    // その端末へは混ぜ直さずに返し、再登録の警告の印を付ける
-    let (status, v) = get_modules_as(&repo, b"kiosk-1").await;
-    assert_eq!(status, StatusCode::OK);
-    let served = |v: &Value, id: Uuid| -> Value {
-        v["templates"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|t| t["employee_id"] == json!(id))
-            .cloned()
-            .unwrap()
-    };
-    let item = served(&v, b);
-    assert_eq!(
-        (&item["record"], &item["record_kind"], &item["composed"]),
-        (&json!(trimmed), &json!("trimmed"), &json!(false))
-    );
-    assert_eq!(served(&v, a).get("record_kind"), None);
-    assert_eq!(v["trimmed_employee_ids"], json!([b]));
-    // 古いアプリの pick は読んで捨てる
-    let (_, v) = get_modules_query(&repo, b"kiosk-1", "pick=own").await;
-    assert_eq!(served(&v, b)["record"], json!(trimmed));
-    for (who, flag) in [(b, true), (a, false)] {
-        let (_, v) = get_modules_query(&repo, b"kiosk-1", &format!("employee_id={who}")).await;
-        assert_eq!(
-            (&v["trimmed"], v.get("trimmed_employee_ids")),
-            (&json!(flag), None)
-        );
-    }
-    // 他の端末と、端末でない呼び出しは元のまま
-    let (_, v) = get_modules_as(&repo, b"kiosk-2").await;
-    assert_eq!(served(&v, b)["record"], json!(b_record));
-    assert_eq!(v["trimmed_employee_ids"], json!([]));
-    let (_, v) = call(&repo, "GET", "/vein/module-templates", Value::Null).await;
-    assert_eq!(served(&v, b)["record"], json!(b_record));
-    assert_eq!(v.get("trimmed_employee_ids"), None);
-
-    // 候補は抜く前の記録で出し、効いている行を返す
-    let (_, v) = candidates(
-        &repo,
-        &format!("employee_id={b}&device_id=kiosk-1&partner_id={a}"),
-    )
-    .await;
-    assert_eq!(v["templates"].as_array().unwrap().len(), 6);
-    assert_eq!(
-        (
-            &v["active_trim"]["id"],
-            &v["active_trim"]["removed_indexes"]
-        ),
-        (&trim_id, &json!([2]))
-    );
-    assert!(v["active_trim"]["created_at"].is_string());
-
-    // 一覧 (氏名つき。記録は返さない)
-    let (status, v) = call_as(
-        &repo,
-        Some("admin"),
-        "GET",
-        "/vein/record-trims",
-        Value::Null,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let list = v["trims"].as_array().unwrap();
-    assert_eq!(list.len(), 1, "{v}");
-    assert_eq!(
-        (
-            &list[0]["id"],
-            &list[0]["name"],
-            &list[0]["device_id"],
-            &list[0]["removed_indexes"]
-        ),
-        (&trim_id, &json!("鈴木"), &json!("kiosk-1"), &json!([2]))
-    );
-    assert_eq!(list[0].get("trimmed_record"), None);
-
-    // 抜き直すと前の行は外れ、効いているのは新しい 1 つ
-    let (status, v) = trim(&repo, b, "kiosk-1", json!([0])).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_ne!(v["id"], trim_id);
-    assert_eq!(repo.trims.lock().unwrap().len(), 1);
-    let trim_id = v["id"].as_str().unwrap().to_string();
-
-    // 元に戻す 204、もう一度は 404。戻したら元の記録を配る
-    let uri = format!("/vein/record-trims/{trim_id}/revert");
-    let (status, _) = call_as(&repo, Some("admin"), "POST", &uri, Value::Null).await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
-    assert_eq!(
-        error_of(call_as(&repo, Some("admin"), "POST", &uri, Value::Null).await),
-        (StatusCode::NOT_FOUND, json!("record_trim_not_found"))
-    );
-    let (_, v) = get_modules_as(&repo, b"kiosk-1").await;
-    assert_eq!(served(&v, b)["record"], json!(b_record));
-    assert_eq!(served(&v, b).get("record_kind"), None);
-    assert_eq!(v["trimmed_employee_ids"], json!([]));
-}
-
-#[tokio::test]
-async fn trimming_rejects_bad_input_and_reports_db_errors() {
-    let repo = Arc::new(FakeRepo::default());
-    let (b_record, _) = mixed_b_and_a();
-    let b = approved_module(&repo, "鈴木", &b_record, Some("kiosk-1"));
-    let junk = approved_module(&repo, "読めない", &record(4), Some("kiosk-1"));
-    let five = approved_module(
-        &repo,
-        "高橋",
-        &template_of_seeds(&[1, 2, 3, 4, 5]),
-        Some("kiosk-1"),
-    );
-    let nobody = Uuid::new_v4();
-    let cases = [
-        (
-            b,
-            "a b",
-            json!([0]),
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "invalid_device_id",
-        ),
-        (
-            nobody,
-            "kiosk-1",
-            json!([0]),
-            StatusCode::NOT_FOUND,
-            "no_approved_module_record",
-        ),
-        (
-            junk,
-            "kiosk-1",
-            json!([0]),
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "unreadable_record",
-        ),
-        (
-            b,
-            "kiosk-1",
-            json!([]),
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "invalid_remove_indexes",
-        ),
-        (
-            b,
-            "kiosk-1",
-            json!([6]),
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "invalid_remove_indexes",
-        ),
-        (
-            b,
-            "kiosk-1",
-            json!([0, 1, 2, 3, 4, 5]),
-            StatusCode::BAD_REQUEST,
-            "cannot_remove_all",
-        ),
-        // 基の記録と同じ上限: 3 本は抜けない (2 本まで)
-        (
-            b,
-            "kiosk-1",
-            json!([0, 1, 2]),
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "too_many_removed",
-        ),
-        // 5 本から 2 本抜くと残りが 4 本に満たない
-        (
-            five,
-            "kiosk-1",
-            json!([0, 1]),
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "too_few_remaining",
-        ),
-    ];
-    for (who, device, remove, status, code) in cases {
-        assert_eq!(
-            error_of(trim(&repo, who, device, remove.clone()).await),
-            (status, json!(code)),
-            "{device} {remove}"
-        );
-    }
-    let body =
-        json!({ "employee_id": b, "device_id": "kiosk-1", "remove_indexes": [2], "pick": "mixed" });
-    // 古いアプリの pick は読んで捨てる (どの値でも抜ける)
-    assert_eq!(
-        call_as(&repo, Some("admin"), "POST", "/vein/record-trims", body)
-            .await
-            .0,
-        StatusCode::OK
-    );
-    // pick=own でも同じ
-    let body =
-        json!({ "employee_id": b, "device_id": "kiosk-1", "remove_indexes": [2], "pick": "own" });
-    assert_eq!(
-        call_as(&repo, Some("admin"), "POST", "/vein/record-trims", body)
-            .await
-            .0,
-        StatusCode::OK
-    );
-    // 記録の後に社員でなくなった 404
-    repo.employees.lock().unwrap().retain(|(id, _)| *id != b);
-    assert_eq!(
-        error_of(trim(&repo, b, "kiosk-1", json!([2])).await),
-        (StatusCode::NOT_FOUND, json!("employee_not_found"))
-    );
-    // DB エラー 500
-    let revert = format!("/vein/record-trims/{}/revert", Uuid::new_v4());
-    for (method, uri, failing) in [
-        ("POST", "/vein/record-trims", "create_record_trim"),
-        ("GET", "/vein/record-trims", "list_record_trims"),
-        ("POST", revert.as_str(), "revert_record_trim"),
-    ] {
-        repo.fail_exclusion_methods.lock().unwrap().push(failing);
-        let body = json!({ "employee_id": b, "device_id": "kiosk-1", "remove_indexes": [2] });
-        let (status, _) = call_as(&repo, Some("admin"), method, uri, body).await;
-        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{failing}");
-    }
-}
-
-#[tokio::test]
 async fn collision_capture_is_checked_and_kept_newest() {
     let repo = Arc::new(FakeRepo::default());
     let a = repo.add_employee("山田");
@@ -6742,137 +5749,6 @@ async fn collision_capture_is_checked_and_kept_newest() {
         vec![((a, b, "kiosk-1".to_string()), "AAED".to_string())]
     );
 }
-
-#[tokio::test]
-async fn re_registering_on_that_device_reverts_the_trim() {
-    let repo = Arc::new(FakeRepo::default());
-    let (b_record, _) = mixed_b_and_a();
-    let b = approved_module(&repo, "鈴木", &b_record, Some("kiosk-1"));
-    for device in ["kiosk-1", "kiosk-2"] {
-        assert_eq!(trim(&repo, b, device, json!([2])).await.0, StatusCode::OK);
-    }
-    let trimmed_devices = |repo: &FakeRepo| -> Vec<String> {
-        repo.trims
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|t| t.device_id.clone())
-            .collect()
-    };
-    // 端末での登録 (端末ごとの記録) はその端末の分だけ戻す
-    let (status, v) = register_from(
-        &repo,
-        b,
-        b"kiosk-1",
-        &template_of_seeds(&[99, 99, 99, 99, 99, 99]),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{v}");
-    assert_eq!(trimmed_devices(&repo), vec!["kiosk-2"]);
-    // 端末の指を足す口も
-    let (status, _) = put_device(&repo, b, Some(b"kiosk-2"), &template_of_seeds(&[99; 6])).await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(trimmed_devices(&repo).is_empty());
-    // 戻せなければ 500
-    assert_eq!(
-        trim(&repo, b, "kiosk-3", json!([0])).await.0,
-        StatusCode::OK
-    );
-    repo.fail_exclusion_methods
-        .lock()
-        .unwrap()
-        .push("revert_active_record_trim");
-    let (status, _) = put_device(&repo, b, Some(b"kiosk-3"), &template_of_seeds(&[99; 6])).await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-}
-
-#[tokio::test]
-async fn rotate_keeps_the_trimmed_record_while_it_is_in_effect() {
-    let repo = Arc::new(FakeRepo::default());
-    let (b_record, _) = mixed_b_and_a();
-    let b = approved_module(&repo, "鈴木", &b_record, Some("kiosk-1"));
-    assert_eq!(
-        trim(&repo, b, "kiosk-1", json!([2])).await.0,
-        StatusCode::OK
-    );
-    let trimmed = repo.trims.lock().unwrap()[0].clone();
-    let (status, v) = rotate(
-        &repo,
-        b,
-        Some(b"kiosk-1"),
-        json!({ "record": template_of_seeds(&[99]) }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{v}");
-    assert_eq!(
-        (&v["employee_id"], &v["record"], &v["record_kind"]),
-        (&json!(b), &json!(trimmed.trimmed_record), &json!("trimmed"))
-    );
-    assert_eq!(v["updated_at"], json!(trimmed.created_at));
-    // 入れ替えも預かりも、履歴への書き込みもしない
-    assert!(repo.device_records.lock().unwrap().is_empty());
-    assert!(repo.history.lock().unwrap().is_empty());
-    // 他の端末は今までどおり入れ替える
-    let (status, v) = rotate(
-        &repo,
-        b,
-        Some(b"kiosk-2"),
-        json!({ "record": template_of_seeds(&[99]) }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(v.get("record_kind"), None);
-    assert_eq!(repo.device_records.lock().unwrap().len(), 1);
-    // 引けなければ 500
-    repo.fail_exclusion_methods
-        .lock()
-        .unwrap()
-        .push("record_trims_of_tenant");
-    let (status, _) = rotate(
-        &repo,
-        b,
-        Some(b"kiosk-1"),
-        json!({ "record": template_of_seeds(&[99]) }),
-    )
-    .await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-    let (status, _) = get_modules_as(&repo, b"kiosk-1").await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-}
-
-#[tokio::test]
-async fn auth_shot_is_judged_against_the_trimmed_record_of_that_device() {
-    let repo = Arc::new(FakeRepo::default());
-    let (b_record, _) = mixed_b_and_a();
-    let b = approved_module(&repo, "鈴木", &b_record, Some("kiosk-1"));
-    assert_eq!(
-        trim(&repo, b, "kiosk-1", json!([2])).await.0,
-        StatusCode::OK
-    );
-    let trimmed = repo.trims.lock().unwrap()[0].trimmed_record.clone();
-    // A の指 (7) は、抜いた記録の本人の判定に合わない
-    let (status, v) = post_shot(&repo, shot_body(b, &record_shot(7))).await;
-    assert_eq!(status, StatusCode::OK, "{v}");
-    assert_eq!(v["judgment"]["result"], "nomatch", "{v}");
-    let saved = repo.shots.lock().unwrap()[0]
-        .0
-        .enroll_encrypted
-        .clone()
-        .unwrap();
-    assert_eq!(
-        alc_worker_crypto::secret::decrypt_secret(&saved, TEST_KEY).unwrap(),
-        trimmed
-    );
-    // 引けなければ 500
-    repo.fail_exclusion_methods
-        .lock()
-        .unwrap()
-        .push("record_trims_of_tenant");
-    let (status, _) = post_shot(&repo, shot_body(b, &record_shot(99))).await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-}
-
-// ---- 照合 1 回ごとの記録 (`POST /vein/match-events`) と覚えの確かめの記録 (日報の分析用。Refs ippoan/alc-app#813) ----
 
 /// 端末の token つきで `POST /vein/match-events`。
 async fn post_match_event(
@@ -7638,11 +6514,6 @@ async fn enroll_report_counts_a_failed_send_and_ignores_unfindable_labels() {
 
 // --- 基の記録から本を抜く (Refs ippoan/alc-app#745) ---
 
-/// 6 本の module の記録: 山田の本 (種 7) の 4 本に、他の人 (種 8) の指が 2 本紛れている (位置 4・5)。
-fn contaminated_6() -> String {
-    template_of_seeds(&[7, 7, 7, 7, 8, 8])
-}
-
 /// 管理者として `POST /vein/templates/{id}/base-trim`。
 async fn base_trim(repo: &Arc<FakeRepo>, id: Uuid, remove: Value) -> (StatusCode, Value) {
     let uri = format!("/vein/templates/{id}/base-trim");
@@ -7668,336 +6539,6 @@ async fn base_revert(repo: &Arc<FakeRepo>, id: Uuid) -> (StatusCode, Value) {
     call_as(repo, Some("admin"), "POST", &uri, Value::Null).await
 }
 
-#[tokio::test]
-async fn base_trim_paths_are_admin_only() {
-    let repo = Arc::new(FakeRepo::default());
-    let id = Uuid::new_v4();
-    let (get, trim_uri, revert) = (
-        format!("/vein/templates/{id}/base-trim?partner_id={id}"),
-        format!("/vein/templates/{id}/base-trim"),
-        format!("/vein/templates/{id}/base-trim/revert"),
-    );
-    for role in [None, Some("user")] {
-        for (method, uri, b) in [
-            ("GET", get.as_str(), Value::Null),
-            ("POST", trim_uri.as_str(), json!({ "removed_indexes": [0] })),
-            ("POST", revert.as_str(), Value::Null),
-        ] {
-            let (status, _) = call_as(&repo, role, method, uri, b).await;
-            assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri} {role:?}");
-        }
-    }
-}
-
-#[tokio::test]
-async fn base_trim_rewrites_the_base_keeps_the_original_and_serves_every_device() {
-    let repo = Arc::new(FakeRepo::default());
-    let original = contaminated_6();
-    let id = approved_module(&repo, "山田", &original, Some("kiosk-1"));
-    let before = repo.rows.lock().unwrap()[0].updated_at;
-
-    // 他の人の指 (位置 4・5) を抜く (同じ位置を重ねても 1 つ)
-    let (status, v) = base_trim(&repo, id, json!([5, 4, 4])).await;
-    assert_eq!(status, StatusCode::OK, "{v}");
-    assert_eq!(
-        (&v["employee_id"], &v["removed_indexes"]),
-        (&json!(id), &json!([4, 5]))
-    );
-    assert!(v["base_trimmed_at"].is_string() && v["updated_at"].is_string());
-    let kept = template_of_seeds(&[7, 7, 7, 7]);
-    let row = repo.rows.lock().unwrap()[0].clone();
-    assert_eq!(count_of(&row.template), 4);
-    assert_eq!(
-        auth_shots::count_passing_entries(&template_of_seeds(&[8]), &row.template),
-        Some((0, 1))
-    );
-    assert_eq!(
-        auth_shots::count_passing_entries(&kept, &row.template),
-        Some((4, 4))
-    );
-    // updated_at を進める (端末の同期が書き直す)。元の記録は退避してある
-    assert!(row.updated_at > before);
-    {
-        let trims = repo.base_trims.lock().unwrap();
-        assert_eq!(trims[0].1, original);
-        assert_eq!(trims[0].2.removed_indexes, vec![4, 5]);
-        assert_eq!(trims[0].2.trimmed_by_user_id, Some(ADMIN_ID));
-    }
-
-    // 配信は基を読むので、どの端末にも (端末の指定が無くても) 抜いた後の記録が行く
-    for device in [&b"kiosk-1"[..], b"kiosk-2"] {
-        let (_, v) = get_modules_as(&repo, device).await;
-        assert_eq!(v["templates"][0]["record"], json!(row.template), "{v}");
-    }
-    let (_, v) = call(&repo, "GET", "/vein/module-templates", Value::Null).await;
-    assert_eq!(v["templates"][0]["record"], json!(row.template));
-
-    // 承認済みの一覧に、抜いている本と時刻が出る (記録は出ない)
-    let (_, v) = list_as_admin(&repo, "approved").await;
-    assert_eq!(v[0]["base_trim"]["removed_indexes"], json!([4, 5]));
-    assert!(v[0]["base_trim"]["trimmed_at"].is_string());
-    assert_eq!(v[0]["base_trim"]["trimmed_by_user_id"], json!(ADMIN_ID));
-    assert_eq!(v[0].get("template"), None);
-
-    // 抜き直すと、退避した元の記録から組み直す (二重に抜かない): 位置 0 だけなら 5 本、元は変わらない
-    let (status, v) = base_trim(&repo, id, json!([0])).await;
-    assert_eq!(status, StatusCode::OK, "{v}");
-    assert_eq!(v["removed_indexes"], json!([0]));
-    let row = repo.rows.lock().unwrap()[0].clone();
-    assert_eq!(count_of(&row.template), 5);
-    assert_eq!(repo.base_trims.lock().unwrap()[0].1, original);
-    let (_, v) = list_as_admin(&repo, "approved").await;
-    assert_eq!(v[0]["base_trim"]["removed_indexes"], json!([0]));
-
-    // 元に戻す: 退避した元の記録に戻り、updated_at が進み、跡が消える。もう一度は 404
-    let before = row.updated_at;
-    let (status, _) = base_revert(&repo, id).await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
-    let row = repo.rows.lock().unwrap()[0].clone();
-    assert_eq!(row.template, original);
-    assert!(row.updated_at > before);
-    assert!(repo.base_trims.lock().unwrap().is_empty());
-    assert_eq!(
-        error_of(base_revert(&repo, id).await),
-        (StatusCode::NOT_FOUND, json!("base_trim_not_found"))
-    );
-    let (_, v) = list_as_admin(&repo, "approved").await;
-    assert_eq!(v[0].get("base_trim"), None);
-}
-
-#[tokio::test]
-async fn base_trim_enforces_the_limits_and_reports_errors() {
-    let repo = Arc::new(FakeRepo::default());
-    let id = approved_module(&repo, "山田", &contaminated_6(), Some("kiosk-1"));
-    let five = approved_module(&repo, "鈴木", &template_of_seeds(&[1, 2, 3, 4, 5]), None);
-    let junk = approved_module(&repo, "読めない", &record(4), None);
-    let nobody = Uuid::new_v4();
-    let unprocessable = StatusCode::UNPROCESSABLE_ENTITY;
-    let cases = [
-        (id, json!([0, 1, 2]), unprocessable, "too_many_removed"),
-        (id, json!([]), unprocessable, "invalid_remove_indexes"),
-        (id, json!([6]), unprocessable, "invalid_remove_indexes"),
-        // 5 本から 2 本抜くと 3 本しか残らない
-        (five, json!([0, 1]), unprocessable, "too_few_remaining"),
-        (junk, json!([0]), unprocessable, "unreadable_record"),
-        (
-            nobody,
-            json!([0]),
-            StatusCode::NOT_FOUND,
-            "no_approved_module_record",
-        ),
-    ];
-    for (who, remove, status, code) in cases {
-        assert_eq!(
-            error_of(base_trim(&repo, who, remove.clone()).await),
-            (status, json!(code)),
-            "{remove}"
-        );
-    }
-    assert!(repo.base_trims.lock().unwrap().is_empty());
-    // 5 本から 1 本なら 4 本残るので通る
-    assert_eq!(base_trim(&repo, five, json!([0])).await.0, StatusCode::OK);
-    // 承認待ちの行は対象外
-    repo.pending.lock().unwrap().push(id);
-    assert_eq!(
-        error_of(base_trim(&repo, id, json!([4])).await),
-        (StatusCode::NOT_FOUND, json!("no_approved_module_record"))
-    );
-    repo.pending.lock().unwrap().clear();
-    // 読んだ後に登録し直された・他で抜かれた (版が変わった): 409 で何も書かない
-    let original = repo.template_of(id);
-    repo.conflict.store(true, Ordering::SeqCst);
-    assert_eq!(
-        error_of(base_trim(&repo, id, json!([4])).await),
-        (StatusCode::CONFLICT, json!("base_changed"))
-    );
-    repo.conflict.store(false, Ordering::SeqCst);
-    assert_eq!(repo.template_of(id), original);
-    // DB エラーは 500
-    for method in ["base_record", "base_trim"] {
-        repo.fail_exclusion_methods.lock().unwrap().push(method);
-        assert_eq!(
-            base_trim(&repo, id, json!([4])).await.0,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "{method}"
-        );
-        repo.fail_exclusion_methods.lock().unwrap().clear();
-    }
-    repo.fail_exclusion_methods
-        .lock()
-        .unwrap()
-        .push("base_trim_revert");
-    assert_eq!(
-        base_revert(&repo, id).await.0,
-        StatusCode::INTERNAL_SERVER_ERROR
-    );
-    repo.fail_exclusion_methods.lock().unwrap().clear();
-}
-
-#[tokio::test]
-async fn base_candidates_score_the_original_books_and_show_the_trim() {
-    let repo = Arc::new(FakeRepo::default());
-    let id = approved_module(&repo, "山田", &contaminated_6(), Some("kiosk-1"));
-    let partner = approved_module(&repo, "佐藤", &template_of_seeds(&[8, 8, 8]), None);
-
-    let (status, v) = base_candidates(&repo, id, "").await;
-    assert_eq!(status, StatusCode::OK, "{v}");
-    assert_eq!(
-        (&v["record_kind"], &v["base_trim"], &v["partner_source"]),
-        (&json!("base"), &Value::Null, &Value::Null)
-    );
-    assert_eq!(v["templates"].as_array().unwrap().len(), 6);
-    assert_eq!(v["templates"][4].get("partner"), Some(&Value::Null));
-
-    // 相手 (佐藤の基の記録) との点数: 他の人の指 (位置 4・5) だけが相手に合う
-    let (_, v) = base_candidates(&repo, id, &format!("partner_id={partner}")).await;
-    assert_eq!(v["partner_source"], "record");
-    let matches_partner: Vec<bool> = v["templates"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| t["partner"]["pass"].as_bool().unwrap())
-        .collect();
-    assert_eq!(
-        matches_partner,
-        [false, false, false, false, true, true],
-        "{v}"
-    );
-
-    // 抜いた後も、候補は退避した元の記録の 6 本 (位置は元の中での順) で、抜いている本が base_trim に出る
-    assert_eq!(base_trim(&repo, id, json!([4, 5])).await.0, StatusCode::OK);
-    let (_, v) = base_candidates(&repo, id, "").await;
-    assert_eq!(v["templates"].as_array().unwrap().len(), 6);
-    assert_eq!(v["base_trim"]["removed_indexes"], json!([4, 5]));
-    assert!(v["base_trim"]["trimmed_at"].is_string());
-    assert_eq!(v["base_trim"]["trimmed_by_user_id"], json!(ADMIN_ID));
-
-    // 相手の基の記録が無ければ、重複の通知で撮った 1 本
-    let nobody = Uuid::new_v4();
-    repo.captures
-        .lock()
-        .unwrap()
-        .push(((nobody, id, String::new()), template_of_seeds(&[8])));
-    let (_, v) = base_candidates(&repo, id, &format!("partner_id={nobody}")).await;
-    assert_eq!(v["partner_source"], "capture");
-
-    // 失敗
-    assert_eq!(
-        error_of(base_candidates(&repo, id, &format!("partner_id={id}")).await),
-        (StatusCode::BAD_REQUEST, json!("same_employee"))
-    );
-    assert_eq!(
-        error_of(base_candidates(&repo, nobody, "").await),
-        (StatusCode::NOT_FOUND, json!("no_approved_module_record"))
-    );
-    let junk = approved_module(&repo, "読めない", &record(4), None);
-    assert_eq!(
-        error_of(base_candidates(&repo, junk, "").await),
-        (StatusCode::UNPROCESSABLE_ENTITY, json!("unreadable_record"))
-    );
-    for method in ["base_record", "enrolling_capture"] {
-        repo.fail_exclusion_methods.lock().unwrap().push(method);
-        assert_eq!(
-            base_candidates(&repo, id, &format!("partner_id={nobody}"))
-                .await
-                .0,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "{method}"
-        );
-        repo.fail_exclusion_methods.lock().unwrap().clear();
-    }
-    repo.fail.store(true, Ordering::SeqCst);
-    assert_eq!(
-        base_candidates(&repo, id, "").await.0,
-        StatusCode::INTERNAL_SERVER_ERROR
-    );
-}
-
-/// 基を書き換えたときの影響 (1): 自動承認の「他の人」の見比べは、書き換え後の基の記録で照らす。
-#[tokio::test]
-async fn auto_approval_checks_others_against_their_rewritten_base() {
-    let repo = Arc::new(FakeRepo::default());
-    let id = enrolled_7(&repo);
-    // 佐藤の基の記録に、山田の指 (種 7) が 2 本紛れている
-    let other = approved_module(&repo, "佐藤", &template_of_seeds(&[8, 8, 8, 8, 7, 7]), None);
-    let own = template_of_seeds(&[7, 7, 7, 7, 7, 7]);
-    let (_, v) = register_from(&repo, id, b"bp-1", &own).await;
-    assert_eq!(
-        (&v["auto_approved"], &v["auto_approve_blocked"]),
-        (&json!(false), &json!("near_other")),
-        "{v}"
-    );
-    // 佐藤の基から紛れた指を抜くと、同じ登録が自動で承認される
-    assert_eq!(
-        base_trim(&repo, other, json!([4, 5])).await.0,
-        StatusCode::OK
-    );
-    let (_, v) = register_from(&repo, id, b"bp-2", &own).await;
-    assert_eq!(v["auto_approved"], true, "{v}");
-    assert_eq!(v.get("others_people"), None);
-}
-
-/// 基を書き換えたときの影響 (2): 本人の側 (承認済みの記録と合う件の数) も、書き換え後の基の記録で数える。
-#[tokio::test]
-async fn auto_approval_counts_the_owners_matches_against_the_rewritten_base() {
-    let repo = Arc::new(FakeRepo::default());
-    let id = approved_module(&repo, "山田", &template_of_seeds(&[8, 8, 7, 7, 7, 7]), None);
-    let own = template_of_seeds(&[8, 8, 8, 8, 7, 7]);
-    // 本人の基は 2 本が種 8・4 本が種 7。登録した記録 (種 8 が 4 本・種 7 が 2 本) は 6 件とも基のどれかに合う
-    let (_, v) = register_from(&repo, id, b"bp-1", &own).await;
-    assert_eq!(v["matched"], 6, "{v}");
-    // 基の種 8 の 2 本を抜くと、種 8 の 4 件は基に合わなくなる (合うのは種 7 の 2 件)。比べるのは書き換え後の基の記録
-    // (前の登録の端末ごとの記録は外して、基だけで数える)
-    repo.device_records.lock().unwrap().clear();
-    assert_eq!(base_trim(&repo, id, json!([0, 1])).await.0, StatusCode::OK);
-    let (_, v) = register_from(&repo, id, b"bp-2", &own).await;
-    assert_eq!(
-        (
-            &v["matched"],
-            &v["auto_approved"],
-            &v["auto_approve_blocked"]
-        ),
-        (&json!(2), &json!(false), &json!("too_few_matches")),
-        "{v}"
-    );
-}
-
-/// 基を書き換えたときの影響 (3): 端末ごとの本を抜いた記録が効いている端末では、そちらが優先 (今と同じ)。
-#[tokio::test]
-async fn a_per_device_trim_wins_over_the_trimmed_base_on_that_device() {
-    let repo = Arc::new(FakeRepo::default());
-    let id = approved_module(&repo, "山田", &contaminated_6(), Some("kiosk-1"));
-    assert_eq!(
-        trim(&repo, id, "kiosk-1", json!([5])).await.0,
-        StatusCode::OK
-    );
-    let per_device = repo.trims.lock().unwrap()[0].trimmed_record.clone();
-    assert_eq!(base_trim(&repo, id, json!([4, 5])).await.0, StatusCode::OK);
-    let base = repo.template_of(id);
-    assert_ne!(per_device, base);
-    let served = |v: &Value| v["templates"][0].clone();
-    let (_, v) = get_modules_as(&repo, b"kiosk-1").await;
-    assert_eq!(
-        (&served(&v)["record"], &served(&v)["record_kind"]),
-        (&json!(per_device), &json!("trimmed"))
-    );
-    let (_, v) = get_modules_as(&repo, b"kiosk-2").await;
-    assert_eq!(served(&v)["record"], json!(base));
-}
-
-/// 登録し直すと基の記録は新しい記録になり、抜いた跡と退避は消える。
-#[tokio::test]
-async fn re_registering_the_base_clears_the_base_trim() {
-    let repo = Arc::new(FakeRepo::default());
-    let id = approved_module(&repo, "山田", &contaminated_6(), Some("kiosk-1"));
-    assert_eq!(base_trim(&repo, id, json!([4, 5])).await.0, StatusCode::OK);
-    let (status, _) = put_module(&repo, id, &record(3)).await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(repo.base_trims.lock().unwrap().is_empty());
-}
-
-// --- 端末 ID の表記ゆれ (alarm-<16 進> → alarm:<16 進>) ---
-
 #[test]
 fn normalize_device_id_turns_the_hyphen_form_of_an_alarm_id_into_the_colon_form() {
     for (input, expected) in [
@@ -8012,61 +6553,6 @@ fn normalize_device_id_turns_the_hyphen_form_of_an_alarm_id_into_the_colon_form(
         assert_eq!(super::normalize_device_id(input), expected, "{input}");
     }
 }
-
-/// 新しく受け取る端末 ID だけをコロン形にそろえる: 本を抜く・外す印・候補・X-Device-Id。保存済みのハイフン形の行は、
-/// 完全一致のまま (正規化で急に効かない)。
-#[tokio::test]
-async fn new_device_ids_are_stored_in_the_colon_form_and_old_hyphen_rows_stay_inert() {
-    let repo = Arc::new(FakeRepo::default());
-    let (b_record, _) = mixed_b_and_a();
-    let b = approved_module(&repo, "鈴木", &b_record, Some("alarm:0123abcd"));
-    // 以前に保存されたハイフン形の行 (正規化しても、読む側は完全一致なので当たらない)
-    repo.trims.lock().unwrap().push(RecordTrimRow {
-        id: Uuid::new_v4(),
-        employee_id: b,
-        device_id: "alarm-0123abcd".into(),
-        removed_indexes: vec![0],
-        trimmed_record: template_of_seeds(&[99]),
-        created_at: ts(50),
-        created_by_user_id: None,
-    });
-    let (_, v) = get_modules_as(&repo, b"alarm:0123abcd").await;
-    assert_eq!(v["templates"][0]["record"], json!(b_record));
-    assert_eq!(v["trimmed_employee_ids"], json!([]));
-    // ハイフン形の X-Device-Id も、コロン形として読む (保存済みの行には当たらない)
-    let (_, v) = get_modules_as(&repo, b"alarm-0123abcd").await;
-    assert_eq!(v["templates"][0]["record"], json!(b_record));
-
-    // 管理者が送るハイフン形は、コロン形で保存される (本を抜く・候補・外す印)
-    let (status, v) = trim(&repo, b, "alarm-0123abcd", json!([2])).await;
-    assert_eq!(status, StatusCode::OK, "{v}");
-    assert_eq!(v["device_id"], "alarm:0123abcd");
-    let (_, v) = candidates(&repo, &format!("employee_id={b}&device_id=alarm-0123abcd")).await;
-    assert_eq!(v["device_id"], "alarm:0123abcd");
-    assert_eq!(v["active_trim"]["removed_indexes"], json!([2]));
-    let (_, v) = get_modules_as(&repo, b"alarm:0123abcd").await;
-    assert_eq!(v["trimmed_employee_ids"], json!([b]));
-    let body = json!({ "employee_id": b, "device_id": "alarm-0123abcd" });
-    let (status, v) = call_as(
-        &repo,
-        Some("admin"),
-        "POST",
-        "/vein/device-exclusions",
-        body,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{v}");
-    assert_eq!(v["device_id"], "alarm:0123abcd");
-    assert_eq!(
-        repo.exclusions.lock().unwrap()[0].device_id,
-        "alarm:0123abcd"
-    );
-    // 保存済みのハイフン形の行は、そのまま残る
-    let trims = repo.trims.lock().unwrap();
-    assert!(trims.iter().any(|t| t.device_id == "alarm-0123abcd"));
-}
-
-// --- 端末へ配っている記録と、端末が書き直した報告 (Refs ippoan/alc-app#745) ---
 
 /// 管理者として `GET /vein/templates/{id}/served-devices` (`query` は `?` の後ろ)。
 async fn served(repo: &Arc<FakeRepo>, id: Uuid, query: &str) -> (StatusCode, Value) {
@@ -8115,246 +6601,6 @@ fn device_of<'a>(v: &'a Value, id: &str) -> &'a Value {
 fn record_hash_is_the_first_six_bytes_of_sha256_in_hex() {
     // SHA-256("abc") = ba7816bf8f01cfea...
     assert_eq!(super::record_hash("abc"), "ba7816bf8f01");
-}
-
-#[tokio::test]
-async fn served_devices_is_admin_only_and_validates_the_query() {
-    let repo = Arc::new(FakeRepo::default());
-    let id = approved_module(
-        &repo,
-        "山田",
-        &template_of_seeds(&[7, 7, 7, 7]),
-        Some("kiosk-1"),
-    );
-    let uri = format!("/vein/templates/{id}/served-devices");
-    for role in [None, Some("user")] {
-        let (status, _) = call_as(&repo, role, "GET", &uri, Value::Null).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{role:?}");
-    }
-    // 古いアプリの pick は読んで捨てる
-    assert_eq!(served(&repo, id, "pick=mix").await.0, StatusCode::OK);
-    assert_eq!(
-        error_of(served(&repo, id, "device_ids=kiosk-2,bad%20id").await),
-        (StatusCode::UNPROCESSABLE_ENTITY, json!("invalid_device_id"))
-    );
-    // 承認済みの記録が無い乗務員
-    assert_eq!(
-        error_of(served(&repo, Uuid::new_v4(), "").await),
-        (StatusCode::NOT_FOUND, json!("no_approved_module_record"))
-    );
-}
-
-#[tokio::test]
-async fn served_devices_shows_what_each_device_gets_and_whether_the_base_trim_took_effect() {
-    let repo = Arc::new(FakeRepo::default());
-    let original = contaminated_6();
-    let id = approved_module(&repo, "山田", &original, Some("kiosk-1"));
-    let other = approved_module(&repo, "鈴木", &template_of_seeds(&[1, 2, 3, 4]), None);
-
-    // 基は抜いていない: 登録した端末と、一覧で渡した端末は基のまま (6 枚)。報告はまだ無い
-    let (status, v) = served(&repo, id, "device_ids=kiosk-2,,alarm-0123abcd").await;
-    assert_eq!(status, StatusCode::OK, "{v}");
-    assert_eq!(v["employee_id"], json!(id));
-    assert_eq!(v["base"]["record_count"], json!(6));
-    assert_eq!(v["base"]["base_trim"], Value::Null);
-    let ids: Vec<&str> = v["devices"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|d| d["device_id"].as_str().unwrap())
-        .collect();
-    assert_eq!(ids, ["alarm:0123abcd", "kiosk-1", "kiosk-2"]);
-    let d = device_of(&v, "kiosk-2");
-    assert_eq!(d["record_kind"], "base");
-    assert_eq!(d["record_count"], json!(6));
-    assert_eq!(d["removed_indexes"], json!([]));
-    assert_eq!(d["base_trim"], Value::Null);
-    assert_eq!(d["record_hash"], json!(super::record_hash(&original)));
-    assert_eq!(d["sync"]["state"], "none");
-    assert_eq!(d["sync"]["written_at"], Value::Null);
-
-    // kiosk-4: 端末ごとの印 (抜いた記録) が優先 = 効いていない (基を抜く前の 6 本から 1 本抜く)
-    let (status, v) = trim(&repo, id, "kiosk-4", json!([0])).await;
-    assert_eq!(status, StatusCode::OK, "{v}");
-    // 基から 5・6 本目 (位置 4・5) を抜く。端末ごとの記録・印が無い端末は基のまま効いている
-    let (status, _) = base_trim(&repo, id, json!([4, 5])).await;
-    assert_eq!(status, StatusCode::OK);
-    let trimmed_base = repo.template_of(id);
-    let base_updated = repo.rows.lock().unwrap()[0].updated_at;
-    // kiosk-5: この乗務員を一時的に外している = 何も配らない
-    let body = json!({ "employee_id": id, "device_id": "kiosk-5" });
-    let (status, v) = call_as(
-        &repo,
-        Some("admin"),
-        "POST",
-        "/vein/device-exclusions",
-        body,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK, "{v}");
-    // 他の乗務員の印は混ざらない
-    repo.exclusions.lock().unwrap().push(DeviceExclusionItem {
-        id: Uuid::new_v4(),
-        employee_id: other,
-        name: "鈴木".into(),
-        device_id: "kiosk-6".into(),
-        excluded_at: ts(1),
-        excluded_by_user_id: None,
-        reason: None,
-    });
-    // kiosk-2 は、基の版を書いたと報告済み。kiosk-1 は古い版の報告
-    let (status, _) = post_sync(
-        &repo,
-        Some(b"kiosk-2"),
-        sync_body(id, &super::record_hash(&trimmed_base), base_updated),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let (status, _) = post_sync(
-        &repo,
-        Some(b"kiosk-1"),
-        sync_body(id, "0123456789ab", ts(1)),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-
-    let (status, v) = served(&repo, id, "device_ids=kiosk-2,kiosk-4,kiosk-5,kiosk-6").await;
-    assert_eq!(status, StatusCode::OK, "{v}");
-    assert_eq!(v["base"]["record_count"], json!(4));
-    assert_eq!(v["base"]["base_trim"]["removed_indexes"], json!([4, 5]));
-    // 基のまま (抜いた後の 4 枚)。効いている。報告は配っている版と同じ
-    let d = device_of(&v, "kiosk-2");
-    assert_eq!(d["record_kind"], "base");
-    assert_eq!(d["record_count"], json!(4));
-    assert_eq!(d["removed_indexes"], json!([4, 5]));
-    assert_eq!(
-        d["base_trim"],
-        json!({ "removed_indexes": [4, 5], "effective": true })
-    );
-    assert_eq!(d["sync"]["state"], "synced");
-    assert_eq!(d["sync"]["slot"], json!(12));
-    assert_eq!(d["sync"]["written_at"], json!(ts(500)));
-    // 報告の hash が違う = 古い版
-    let d = device_of(&v, "kiosk-1");
-    assert_eq!(d["record_kind"], "base");
-    assert_eq!(d["sync"]["state"], "stale");
-    assert_eq!(d["sync"]["record_hash"], "0123456789ab");
-    // 端末ごとの印が優先
-    let d = device_of(&v, "kiosk-4");
-    assert_eq!(d["record_kind"], "trimmed");
-    assert_eq!(d["removed_indexes"], json!([0]));
-    assert_eq!(d["record_count"], json!(5));
-    assert_eq!(
-        d["base_trim"],
-        json!({ "removed_indexes": [4, 5], "effective": false, "overridden_by": "device_trim" })
-    );
-    // 外している端末は何も配らない
-    let d = device_of(&v, "kiosk-5");
-    assert_eq!(d["record_kind"], "excluded");
-    assert_eq!(d["record_count"], Value::Null);
-    assert_eq!(d["record_hash"], Value::Null);
-    assert_eq!(d["base_trim"]["effective"], Value::Null);
-    assert_eq!(d["sync"]["state"], "none");
-    // 他の乗務員の印は出ない (基のまま)
-    assert_eq!(device_of(&v, "kiosk-6")["record_kind"], "base");
-
-    // 端末ごとの記録 (kiosk-3 が基を抜く前に撮った 4 枚。基より新しい) が在ると、kiosk-3 はそれ (own)、
-    // 印の無い他の端末へはそれを引き継いで配る = 基の外しは効かない
-    add_device_record(
-        &repo,
-        id,
-        "kiosk-3",
-        &template_of_seeds(&[7, 7, 8, 8]),
-        200_000_000,
-    );
-    let (_, v) = served(&repo, id, "device_ids=kiosk-3").await;
-    let d = device_of(&v, "kiosk-3");
-    assert_eq!(d["record_kind"], "own");
-    assert_eq!(d["source_device_id"], Value::Null);
-    let d = device_of(&v, "kiosk-2");
-    assert_eq!(d["record_kind"], "other");
-    assert_eq!(d["source_device_id"], "kiosk-3");
-    assert_eq!(d["record_count"], json!(4));
-    for kiosk in ["kiosk-2", "kiosk-3"] {
-        let d = device_of(&v, kiosk);
-        assert_eq!(d["removed_indexes"], json!([]));
-        assert_eq!(
-            d["base_trim"],
-            json!({ "removed_indexes": [4, 5], "effective": false, "overridden_by": "device_record" }),
-            "{kiosk}"
-        );
-    }
-    // kiosk-1 は基を撮った端末 = 自分の記録 (基) をそのまま配る (他の端末の記録は引き継がない)
-    let d = device_of(&v, "kiosk-1");
-    assert_eq!(d["record_kind"], "base");
-    assert_eq!(d["source_device_id"], Value::Null);
-    // 印の端末は変わらない
-    assert_eq!(device_of(&v, "kiosk-4")["record_kind"], "trimmed");
-}
-
-#[tokio::test]
-async fn served_devices_names_the_device_the_record_is_inherited_from() {
-    let repo = Arc::new(FakeRepo::default());
-    let id = approved_module(
-        &repo,
-        "山田",
-        &template_of_seeds(&[7, 7, 7, 7]),
-        Some("kiosk-1"),
-    );
-    // kiosk-2 の端末ごとの記録 (自分のもの) と、kiosk-3 が撮った新しい記録 (kiosk-4 から見れば他の端末の最新)
-    add_device_record(&repo, id, "kiosk-2", &template_of_seeds(&[7, 7, 7]), 150);
-    add_device_record(&repo, id, "kiosk-3", &template_of_seeds(&[7, 7]), 200);
-    let (_, v) = served(&repo, id, "device_ids=kiosk-4").await;
-    assert_eq!(device_of(&v, "kiosk-1")["record_kind"], "base");
-    assert_eq!(device_of(&v, "kiosk-2")["record_kind"], "own");
-    assert_eq!(device_of(&v, "kiosk-2")["record_count"], json!(3));
-    assert_eq!(device_of(&v, "kiosk-4")["record_kind"], "other");
-    assert_eq!(device_of(&v, "kiosk-4")["record_count"], json!(2));
-    // 引き継ぎのときだけ、撮った端末を返す
-    assert_eq!(device_of(&v, "kiosk-4")["source_device_id"], "kiosk-3");
-    assert!(device_of(&v, "kiosk-2").get("source_device_id").is_none());
-    assert!(device_of(&v, "kiosk-1").get("source_device_id").is_none());
-    // 古いアプリの pick は読んで捨てる
-    let (_, with_pick) = served(&repo, id, "pick=own&device_ids=kiosk-4").await;
-    assert_eq!(with_pick, v);
-    // 基を抜いていなければ base_trim は null
-    assert_eq!(device_of(&v, "kiosk-4")["base_trim"], Value::Null);
-}
-
-#[tokio::test]
-async fn served_devices_db_errors_are_500() {
-    let repo = Arc::new(FakeRepo::default());
-    let id = approved_module(
-        &repo,
-        "山田",
-        &template_of_seeds(&[7, 7, 7, 7]),
-        Some("kiosk-1"),
-    );
-    assert_eq!(served(&repo, id, "").await.0, StatusCode::OK);
-    for method in [
-        "base_record",
-        "record_trims_of_employee",
-        "list_device_exclusions",
-        "sync_reports_of_employee",
-    ] {
-        repo.fail_exclusion_methods.lock().unwrap().push(method);
-        assert_eq!(
-            served(&repo, id, "").await.0,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "{method}"
-        );
-        repo.fail_exclusion_methods.lock().unwrap().clear();
-    }
-    for what in ["list", "list_device_records"] {
-        repo.fail_device_list
-            .store(what == "list_device_records", Ordering::SeqCst);
-        repo.fail.store(what == "list", Ordering::SeqCst);
-        assert_eq!(
-            served(&repo, id, "").await.0,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "{what}"
-        );
-    }
 }
 
 #[tokio::test]
@@ -8443,93 +6689,1587 @@ async fn sync_report_checks_the_input() {
     );
 }
 
-/// 引き継ぎ元の端末の印 (本を抜いた記録) は、引き継いでいる端末にも抜いた後の形で配る。
-/// 印が revert されれば元の記録に戻り、引き継ぎ先自身の印はそちらが優先
+// ============================================================================================
+// 世代 (generations): 指を足す・rotate (止めてある)・覚えの確かめ・承認・取り消し・戻す・印・備考・端末の見え方
+// ============================================================================================
+
+/// 管理者として世代の一覧 (`GET /vein/templates/{id}/generations`)。
+async fn generations_of(repo: &Arc<FakeRepo>, id: Uuid) -> (StatusCode, Value) {
+    let uri = format!("/vein/templates/{id}/generations");
+    call_as(repo, Some("admin"), "GET", &uri, Value::Null).await
+}
+
+/// 管理者として世代に `POST` (`action` は承認・取り消し・印など。`body` は本文)。
+async fn gen_post(
+    repo: &Arc<FakeRepo>,
+    role: Option<&str>,
+    generation_id: Uuid,
+    action: &str,
+    body: Value,
+) -> (StatusCode, Value) {
+    let uri = format!("/vein/generations/{generation_id}/{action}");
+    call_as(repo, role, "POST", &uri, body).await
+}
+
 #[tokio::test]
-async fn an_inherited_record_follows_the_trim_of_the_source_device() {
+async fn add_finger_makes_an_approved_generation_without_the_approval_check() {
+    let repo = Arc::new(FakeRepo::default());
+    let id = enrolled_7(&repo);
+    // 厳しい線を通っている枚を足す: 本人の記録と合わなくても (判定は通さない) 承認済みの新しい世代にする
+    let fresh = template_of_seeds(&[99, 99, 99, 99]);
+    let (status, v) = put_device(&repo, id, Some(b"kiosk-2"), &fresh).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["generation"], 2);
+    assert!(v["near"].is_array() && v["updated_at"].is_string());
+    let g = repo.latest_gen(id);
+    assert_eq!(
+        (
+            g.status.as_str(),
+            g.approval_kind.as_deref(),
+            g.origin.as_str()
+        ),
+        ("approved", Some("strict_line"), "add_finger")
+    );
+    assert_eq!(g.registered_device_id.as_deref(), Some("kiosk-2"));
+    // 登録の履歴 (拠点カメラ用) には足さない
+    assert!(repo.enroll_events.lock().unwrap().is_empty());
+    // 全端末に配る
+    for device in [&b"kiosk-1"[..], b"kiosk-2", b"kiosk-9"] {
+        let (_, v) = get_modules_as(&repo, device).await;
+        assert_eq!(item_of(&v, id)["generation"], 2);
+        assert_eq!(item_of(&v, id)["record"], fresh);
+    }
+    // この端末で外していた印は、足すと消える
+    let uri = "/vein/device-exclusions";
+    let body = json!({ "employee_id": id, "device_id": "kiosk-2" });
+    assert_eq!(
+        call_as(&repo, Some("admin"), "POST", uri, body).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(repo.exclusions.lock().unwrap().len(), 1);
+    assert_eq!(
+        put_device(&repo, id, Some(b"kiosk-2"), &fresh).await.0,
+        StatusCode::OK
+    );
+    assert!(repo.exclusions.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn add_finger_checks_the_input_and_the_approved_generation_and_reports_errors() {
+    let repo = Arc::new(FakeRepo::default());
+    let id = enrolled_7(&repo);
+    let rec = template_of_seeds(&[7, 7, 7, 7]);
+    // X-Device-Id 無し・読めない記録
+    assert_eq!(
+        error_of(put_device(&repo, id, None, &rec).await),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!("device_id_required")
+        )
+    );
+    assert_eq!(
+        error_of(put_device(&repo, id, Some(b"kiosk-2"), "not base64!").await),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!("invalid_module_record")
+        )
+    );
+    // 承認済みの世代が無い人 (承認待ちだけ・世代なし) には足せない
+    let waiting = repo.add_employee("待ち");
+    add_gen(&repo, waiting, None, &rec, GEN_PENDING);
+    let none = repo.add_employee("未登録");
+    for who in [waiting, none] {
+        assert_eq!(
+            error_of(put_device(&repo, who, Some(b"kiosk-2"), &rec).await),
+            (StatusCode::CONFLICT, json!("no_approved_module_record"))
+        );
+    }
+    assert_eq!(repo.gens_of(none).len(), 0);
+    // 世代を作る間に乗務員が消えた
+    repo.create_none.store(true, Ordering::SeqCst);
+    assert_eq!(
+        error_of(put_device(&repo, id, Some(b"kiosk-2"), &rec).await),
+        (StatusCode::NOT_FOUND, json!("employee_not_found"))
+    );
+    repo.create_none.store(false, Ordering::SeqCst);
+    // DB エラー: 承認済みの世代の読み出し・世代を作る
+    repo.fail_device_list.store(true, Ordering::SeqCst);
+    assert_eq!(
+        put_device(&repo, id, Some(b"kiosk-2"), &rec).await.0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    repo.fail_device_list.store(false, Ordering::SeqCst);
+    repo.fail_device_upsert.store(true, Ordering::SeqCst);
+    assert_eq!(
+        put_device(&repo, id, Some(b"kiosk-2"), &rec).await.0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(repo.gens_of(id).len(), 1);
+}
+
+#[tokio::test]
+async fn rotate_is_stopped_and_only_returns_the_record_being_served() {
+    let repo = Arc::new(FakeRepo::default());
+    let id = enrolled_7(&repo);
+    let g1 = repo.latest_gen(id);
+    let fresh = template_of_seeds(&[7, 7, 7, 7, 7, 7]);
+    // 入力の検査は今までどおり
+    assert_eq!(
+        error_of(rotate(&repo, id, None, json!({ "record": fresh })).await),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!("device_id_required")
+        )
+    );
+    assert_eq!(
+        error_of(rotate(&repo, id, Some(b"kiosk-2"), json!({})).await),
+        (StatusCode::BAD_REQUEST, json!("record_required"))
+    );
+    assert_eq!(
+        error_of(
+            rotate(
+                &repo,
+                id,
+                Some(b"kiosk-2"),
+                json!({ "record": "not base64!" })
+            )
+            .await
+        ),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!("invalid_module_record")
+        )
+    );
+    assert_eq!(
+        error_of(
+            rotate(
+                &repo,
+                id,
+                Some(b"kiosk-2"),
+                json!({ "study_record": "not base64!" })
+            )
+            .await
+        ),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!("invalid_module_record")
+        )
+    );
+    // 承認済みの世代が無い乗務員
+    let none = repo.add_employee("未登録");
+    assert_eq!(
+        error_of(rotate(&repo, none, Some(b"kiosk-2"), json!({ "record": fresh })).await),
+        (StatusCode::CONFLICT, json!("no_approved_module_record"))
+    );
+    // 記録は書き換えない。配っている世代をそのまま返す (record でも study_record でも)
+    for body in [json!({ "record": fresh }), json!({ "study_record": fresh })] {
+        let (status, v) = rotate(&repo, id, Some(b"kiosk-2"), body).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        assert_eq!(
+            (
+                &v["record"],
+                &v["generation"],
+                &v["rotated"],
+                &v["updated_at"]
+            ),
+            (
+                &json!(g1.record),
+                &json!(1),
+                &json!(false),
+                &json!(g1.content_version)
+            )
+        );
+    }
+    assert_eq!(repo.gens_of(id).len(), 1);
+    assert!(repo.history.lock().unwrap().is_empty());
+    // この端末で登録した承認待ちの世代があれば、それを返す
+    register_from(&repo, id, b"bp-1", &template_of_seeds(&[7, 7, 7, 8, 9, 10])).await;
+    let (_, v) = rotate(&repo, id, Some(b"bp-1"), json!({ "record": fresh })).await;
+    assert_eq!(v["generation"], 2);
+    // DB エラー
+    repo.fail_device_list.store(true, Ordering::SeqCst);
+    assert_eq!(
+        rotate(&repo, id, Some(b"kiosk-2"), json!({ "record": fresh }))
+            .await
+            .0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+}
+
+#[tokio::test]
+async fn study_check_reports_and_keeps_against_the_generation_being_served() {
     let repo = Arc::new(FakeRepo::default());
     let id = approved_module(
         &repo,
         "山田",
-        &template_of_seeds(&[7, 7, 7, 7, 7, 7]),
+        &template_of_seeds(&[8, 8, 8]),
         Some("kiosk-1"),
     );
-    // kiosk-3 が撮った新しい記録 (6 本) を、kiosk-9 は引き継ぐ。kiosk-2 の古い記録は引き継ぎ元にならない
+    let served = template_of_seeds(&[1, 1, 1, 1, 1, 9]);
+    add_device_record(&repo, id, "kiosk-9", &served, 200);
+    let other = approved_module(
+        &repo,
+        "鈴木",
+        &template_of_seeds(&[8, 8, 7]),
+        Some("kiosk-1"),
+    );
+    // 覚え: 本人 (1)・他の人だけ (7)・本人にも他の人にも合う (8)・ずれた位置の本人 (1)・空
+    let study = crate::refine::synthetic_study(&[1], &[Some(1), Some(7), Some(8), Some(1), None]);
+
+    // 照らすだけ: 本人の承認済みの世代 (1 と 2) の本に当てた点数。何も書かない
+    let (status, plain) = study_check(&repo, id, Some(b"kiosk-9"), &study).await;
+    assert_eq!(status, StatusCode::OK, "{plain}");
+    let base = template_of_seeds(&[8, 8, 8]);
+    let ds = digests_and_scores(&study, &[&base, &served]);
+    assert!(ds.iter().all(|(_, score)| score.is_some()), "{ds:?}");
+    assert_eq!(ds[0], ds[3]);
+    assert_eq!(
+        plain,
+        json!({
+            "learned": 5,
+            "entries": [
+                { "index": 0, "owner_pass": true, "others": [], "digest": ds[0].0, "owner_score": ds[0].1 },
+                { "index": 1, "owner_pass": false, "others": [other], "digest": ds[1].0, "owner_score": ds[1].1 },
+                { "index": 2, "owner_pass": true, "others": [other], "digest": ds[2].0, "owner_score": ds[2].1 },
+                { "index": 3, "owner_pass": true, "others": [], "digest": ds[3].0, "owner_score": ds[3].1 },
+            ],
+        })
+    );
+    assert!(repo.history.lock().unwrap().is_empty());
+    assert_eq!(repo.gens_of(id).len(), 2);
+    // 覚えの無い記録は 0 件
+    let empty = crate::refine::synthetic_study(&[1], &[]);
+    let (_, v) = study_check(&repo, id, Some(b"kiosk-9"), &empty).await;
+    assert_eq!(v, json!({ "learned": 0, "entries": [] }));
+
+    // keep: 越えたのは 0 と 3 (同じ件) → 足すのは 1 行。登録部は配っている世代 (2) のまま
+    let (status, v) = study_keep(&repo, id, b"kiosk-9", &study).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["kept"], 1);
+    let kept = v["kept_study"].as_str().unwrap();
+    let (hdr, _) = vein_match_search::parse_template(&STANDARD.decode(kept).unwrap()).unwrap();
+    assert_eq!(hdr.mode, 0);
+    assert_eq!(crate::refine::kept_charas(kept), vec![chara_of_seed(1)]);
+    assert_eq!(charas_of(kept), charas_of(&served));
+    assert_eq!(
+        history_charas(&repo),
+        vec![("kiosk-9".to_string(), "accepted", vec![chara_of_seed(1)])]
+    );
+    // 同じ件をもう一度送っても足さない。世代は変えない
+    let (_, again) = study_keep(&repo, id, b"kiosk-9", &study).await;
+    assert_eq!(again["kept_study"], v["kept_study"]);
+    assert_eq!(repo.history.lock().unwrap().len(), 1);
+    assert_eq!(repo.gens_of(id).len(), 2);
+    // 別の端末の覚えは別に足す。配っている世代は同じ
+    let (_, v3) = study_keep(&repo, id, b"kiosk-3", &study).await;
+    assert_eq!(v3["kept"], 1);
+    assert_eq!(
+        charas_of(v3["kept_study"].as_str().unwrap()),
+        charas_of(&served)
+    );
+    assert_eq!(repo.history.lock().unwrap().len(), 2);
+    // 越えた件が無ければ null・0。承認済みの世代が無い人は 409
+    let none = crate::refine::synthetic_study(&[1], &[Some(7), Some(8)]);
+    assert_eq!(
+        study_keep(&repo, Uuid::new_v4(), b"kiosk-9", &none).await.0,
+        StatusCode::CONFLICT
+    );
+    let (status, v) = study_keep(&repo, id, b"kiosk-5", &none).await;
+    assert_eq!(
+        (status, &v["kept_study"], &v["kept"]),
+        (StatusCode::OK, &Value::Null, &json!(0))
+    );
+    // 承認済みの世代があっても、keep で配る世代が選べなければ 409 (読み出しの間に取り消された)
+    repo.servable_empty.store(true, Ordering::SeqCst);
+    assert_eq!(
+        study_keep(&repo, id, b"kiosk-9", &study).await.0,
+        StatusCode::CONFLICT
+    );
+}
+
+#[tokio::test]
+async fn approving_by_generation_id_switches_every_device_and_can_be_redone_after_a_rollback() {
+    let repo = Arc::new(FakeRepo::default());
+    let id = enrolled_7(&repo);
+    let g1 = repo.latest_gen(id);
+    // 合わない登録 → 承認待ち (登録した端末だけ)
+    let fresh = template_of_seeds(&[7, 7, 7, 8, 9, 10]);
+    register_from(&repo, id, b"bp-1", &fresh).await;
+    let g2 = repo.latest_gen(id);
+    assert_eq!(g2.status, "pending");
+    // 管理者でなければ承認できない・無い世代・承認済みの世代は 409
+    assert_eq!(
+        gen_post(&repo, None, g2.id, "approve", Value::Null).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        error_of(gen_post(&repo, Some("admin"), Uuid::new_v4(), "approve", Value::Null).await),
+        (StatusCode::CONFLICT, json!("approve_conflict"))
+    );
+    assert_eq!(
+        gen_post(&repo, Some("admin"), g1.id, "approve", Value::Null)
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    approve_gen(&repo, g2.id).await;
+    let g = repo.latest_gen(id);
+    assert_eq!(
+        (g.status.as_str(), g.approval_kind.as_deref()),
+        ("approved", Some("admin"))
+    );
+    // 承認では版を変えない (登録した端末が書き直さない)
+    assert_eq!(g.content_version, g2.content_version);
+    for device in [&b"bp-1"[..], b"kiosk-1"] {
+        let (_, v) = get_modules_as(&repo, device).await;
+        assert_eq!(item_of(&v, id)["generation"], 2);
+    }
+    // 1 つ前に戻す: 最新の承認済み (2) を取り消し (rollback)、1 を配る
+    let uri = format!("/vein/templates/{id}/rollback");
+    assert_eq!(
+        call(&repo, "POST", &uri, Value::Null).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, v) = call_as(&repo, Some("admin"), "POST", &uri, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(
+        (&v["revoked_generation"], &v["serving_generation"]),
+        (&json!(2), &json!(1))
+    );
+    let g2 = repo.gens_of(id).remove(1);
+    assert_eq!(
+        (g2.status.as_str(), g2.revoke_reason.as_deref()),
+        ("revoked", Some("rollback"))
+    );
+    for device in [&b"bp-1"[..], b"kiosk-1"] {
+        let (_, v) = get_modules_query(&repo, device, "generations=1").await;
+        assert_eq!(item_of(&v, id)["generation"], 1);
+    }
+    // 戻す先が無いときは 409
+    let (status, v) = call_as(&repo, Some("admin"), "POST", &uri, Value::Null).await;
+    assert_eq!(
+        (status, &v["error"]),
+        (StatusCode::CONFLICT, &json!("no_previous_generation"))
+    );
+    // 取り消した世代は承認し直せる (戻したことを取り消す)
+    approve_gen(&repo, g2.id).await;
+    let (_, v) = get_modules_as(&repo, b"kiosk-1").await;
+    assert_eq!(item_of(&v, id)["generation"], 2);
+    let again = repo.gens_of(id).remove(1);
+    assert_eq!((again.revoked_at, again.revoke_reason), (None, None));
+    // DB エラー
+    repo.fail_gen
+        .lock()
+        .unwrap()
+        .push("generations_of_employee");
+    let (status, _) = call_as(&repo, Some("admin"), "POST", &uri, Value::Null).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    repo.fail_gen.lock().unwrap().clear();
+    repo.fail_gen.lock().unwrap().push("revoke_generation");
+    let (status, _) = call_as(&repo, Some("admin"), "POST", &uri, Value::Null).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    repo.fail_gen.lock().unwrap().clear();
+    repo.fail_gen.lock().unwrap().push("approve_generation");
+    let (status, _) = gen_post(&repo, Some("admin"), g1.id, "approve", Value::Null).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+#[tokio::test]
+async fn approving_a_generation_by_a_manager_checks_the_approver() {
+    let repo = Arc::new(FakeRepo::default());
+    let manager = approved_manager(&repo, "運行管理者").await;
+    let target = repo.add_employee("山田");
+    pending_module(&repo, target).await;
+    let g = repo.latest_gen(target);
+    let post = |approver: Uuid| {
+        let repo = repo.clone();
+        async move {
+            let uri = format!("/vein/generations/{}/approve-by-employee", g.id);
+            call(
+                &repo,
+                "POST",
+                &uri,
+                json!({ "approver_employee_id": approver }),
+            )
+            .await
+        }
+    };
+    // 無い世代 (404)・自己承認・運行管理者でない・自分の記録が承認済みでない
+    let (status, _) = call(
+        &repo,
+        "POST",
+        &format!("/vein/generations/{}/approve-by-employee", Uuid::new_v4()),
+        json!({ "approver_employee_id": manager }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        error_of(post(target).await),
+        (StatusCode::FORBIDDEN, json!("self_approval"))
+    );
+    let driver = approved_module(&repo, "乗務員", &record(8), None);
+    assert_eq!(
+        error_of(post(driver).await),
+        (StatusCode::FORBIDDEN, json!("approver_not_manager"))
+    );
+    let waiting = repo.add_employee("待ち");
+    repo.managers.lock().unwrap().push(waiting);
+    assert_eq!(
+        error_of(post(waiting).await),
+        (StatusCode::FORBIDDEN, json!("approver_not_enrolled"))
+    );
+    assert_eq!(post(manager).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(
+        repo.latest_gen(target).approval_kind.as_deref(),
+        Some("manager")
+    );
+    assert_eq!(repo.approved_by_employee.lock().unwrap().len(), 1);
+    // もう承認済み
+    assert_eq!(
+        error_of(post(manager).await),
+        (StatusCode::CONFLICT, json!("approve_conflict"))
+    );
+    // DB エラー
+    repo.fail_gen.lock().unwrap().push("generation_by_id");
+    assert_eq!(post(manager).await.0, StatusCode::INTERNAL_SERVER_ERROR);
+    repo.fail_gen.lock().unwrap().clear();
+    repo.fail_gen.lock().unwrap().push("approve_generation");
+    assert_eq!(post(manager).await.0, StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+#[tokio::test]
+async fn revoking_a_generation_keeps_the_last_approved_one_unless_told_to() {
+    let repo = Arc::new(FakeRepo::default());
+    let id = enrolled_7(&repo);
+    let g1 = repo.latest_gen(id);
+    // 最後の承認済みは取り消せない (全端末がその人の枠を消すため)
+    assert_eq!(
+        gen_post(&repo, None, g1.id, "revoke", json!({})).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, v) = gen_post(&repo, Some("admin"), g1.id, "revoke", json!({})).await;
+    assert_eq!(
+        (status, &v["error"]),
+        (
+            StatusCode::CONFLICT,
+            &json!("would_leave_no_approved_generation")
+        )
+    );
+    assert_eq!(repo.latest_gen(id).status, "approved");
+    // 無い世代は 404
+    assert_eq!(
+        error_of(gen_post(&repo, Some("admin"), Uuid::new_v4(), "revoke", json!({})).await),
+        (StatusCode::NOT_FOUND, json!("generation_not_found"))
+    );
+    // 承認待ちは取り消せる。承認済みも、もう 1 つあれば取り消せて、前の世代が配られる
+    register_from(&repo, id, b"bp-1", &template_of_seeds(&[7, 7, 7, 8, 9, 10])).await;
+    let pending = repo.latest_gen(id);
+    assert_eq!(
+        gen_post(&repo, Some("admin"), pending.id, "revoke", json!({}))
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(repo.latest_gen(id).revoke_reason.as_deref(), Some("manual"));
+    // もう取り消してある
+    assert_eq!(
+        gen_post(&repo, Some("admin"), pending.id, "revoke", json!({}))
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
     add_device_record(
         &repo,
         id,
         "kiosk-2",
-        &template_of_seeds(&[7, 7, 7, 7, 7]),
-        150,
+        &template_of_seeds(&[7, 7, 7, 7]),
+        5000,
     );
+    let g3 = repo.latest_gen(id);
+    assert_eq!(
+        gen_post(
+            &repo,
+            Some("admin"),
+            g3.id,
+            "revoke",
+            json!({ "allow_empty": false })
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    let (_, v) = get_modules_as(&repo, b"kiosk-9").await;
+    assert_eq!(item_of(&v, id)["generation"], 1);
+    // allow_empty なら最後の 1 つも取り消せる: その人は一覧から消える
+    assert_eq!(
+        gen_post(
+            &repo,
+            Some("admin"),
+            g1.id,
+            "revoke",
+            json!({ "allow_empty": true })
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    let (_, v) = get_modules_as(&repo, b"kiosk-9").await;
+    assert_eq!(v["templates"], json!([]));
+    // DB エラー
+    repo.fail_gen.lock().unwrap().push("revoke_generation");
+    assert_eq!(
+        gen_post(&repo, Some("admin"), g1.id, "revoke", json!({}))
+            .await
+            .0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+}
+
+#[tokio::test]
+async fn generations_are_listed_newest_first_with_note_counts_for_admins_only() {
+    let repo = Arc::new(FakeRepo::default());
+    let id = enrolled_7(&repo);
+    register_from(&repo, id, b"bp-1", &template_of_seeds(&[7, 7, 7, 8, 9, 10])).await;
+    let (g1, g2) = (repo.gens_of(id).remove(0), repo.latest_gen(id));
+    assert_eq!(
+        call(
+            &repo,
+            "GET",
+            &format!("/vein/templates/{id}/generations"),
+            Value::Null
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    // 備考を 2 件書き、1 件取り下げる
+    let uri = format!("/vein/generations/{}/notes", g1.id);
+    for text in ["中指は写らないので薬指", "光が通りにくい指"] {
+        let (status, _) =
+            call_as(&repo, Some("admin"), "POST", &uri, json!({ "body": text })).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let notes = repo.notes.lock().unwrap().clone();
+    let retract = format!("/vein/generation-notes/{}/retract", notes[0].id);
+    assert_eq!(
+        call_as(&repo, Some("admin"), "POST", &retract, Value::Null)
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    let (status, v) = generations_of(&repo, id).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let list = v["generations"].as_array().unwrap();
+    assert_eq!(list.len(), 2);
+    // 新しい順。配っているのは承認済みの 1 (2 は承認待ちで、登録した端末だけが使う)
+    assert_eq!(
+        (
+            &list[0]["generation"],
+            &list[0]["status"],
+            &list[0]["serving"]
+        ),
+        (&json!(2), &json!("pending"), &json!(false))
+    );
+    assert_eq!(
+        (
+            &list[1]["generation"],
+            &list[1]["status"],
+            &list[1]["serving"]
+        ),
+        (&json!(1), &json!("approved"), &json!(true))
+    );
+    assert_eq!(list[1]["note_count"], 1);
+    assert_eq!(list[0]["note_count"], 0);
+    assert_eq!(list[0]["id"], g2.id.to_string());
+    assert_eq!(list[0]["registered_device_id"], "bp-1");
+    assert_eq!(list[1]["served_count"], 3);
+    assert_eq!(
+        list[1]["record_hash"],
+        crate::routes::record_hash(&g1.record)
+    );
+    assert_eq!(list[1]["trim"], Value::Null);
+    // 記録そのものは返さない
+    assert!(!v.to_string().contains(&g1.record));
+    // DB エラー
+    for method in ["generations_of_employee", "generation_note_counts"] {
+        repo.fail_gen.lock().unwrap().push(method);
+        assert_eq!(
+            generations_of(&repo, id).await.0,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{method}"
+        );
+        repo.fail_gen.lock().unwrap().clear();
+    }
+}
+
+/// 管理者として `POST /vein/generations/{id}/trim`。
+async fn gen_trim(repo: &Arc<FakeRepo>, generation_id: Uuid, remove: Value) -> (StatusCode, Value) {
+    let body = json!({ "removed_indexes": remove });
+    gen_post(repo, Some("admin"), generation_id, "trim", body).await
+}
+
+#[tokio::test]
+async fn trimming_a_generation_serves_the_rest_to_every_device_and_can_be_reverted() {
+    let repo = Arc::new(FakeRepo::default());
+    let (b_record, _) = mixed_b_and_a();
+    let b = approved_module(&repo, "鈴木", &b_record, Some("kiosk-1"));
+    let g = repo.latest_gen(b);
+    // 管理者だけ。無い世代・読めない記録・外す位置・上限
+    assert_eq!(
+        gen_post(&repo, None, g.id, "trim", json!({ "removed_indexes": [2] }))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        error_of(gen_trim(&repo, Uuid::new_v4(), json!([2])).await),
+        (StatusCode::NOT_FOUND, json!("generation_not_found"))
+    );
+    assert_eq!(
+        error_of(gen_trim(&repo, g.id, json!([])).await),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!("invalid_remove_indexes")
+        )
+    );
+    assert_eq!(
+        error_of(gen_trim(&repo, g.id, json!([9])).await),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!("invalid_remove_indexes")
+        )
+    );
+    assert_eq!(
+        error_of(gen_trim(&repo, g.id, json!([0, 1, 2])).await),
+        (StatusCode::UNPROCESSABLE_ENTITY, json!("too_many_removed"))
+    );
+    assert_eq!(
+        error_of(gen_trim(&repo, g.id, json!([0, 1, 2, 3, 4, 5])).await),
+        (StatusCode::BAD_REQUEST, json!("cannot_remove_all"))
+    );
+    let short = approved_module(&repo, "短い", &template_of_seeds(&[1, 1, 1, 1, 1]), None);
+    let short_gen = repo.latest_gen(short);
+    assert_eq!(
+        error_of(gen_trim(&repo, short_gen.id, json!([0, 1])).await),
+        (StatusCode::UNPROCESSABLE_ENTITY, json!("too_few_remaining"))
+    );
+    let broken = approved_module(&repo, "壊れた", "AAEC", None);
+    assert_eq!(
+        error_of(gen_trim(&repo, repo.latest_gen(broken).id, json!([0])).await),
+        (StatusCode::UNPROCESSABLE_ENTITY, json!("unreadable_record"))
+    );
+    assert!(repo.latest_gen(b).trim.is_none());
+
+    // 位置 2 (A の指) を外す: 世代の版が進み、全端末が抜いた記録 (印つき) を配られる
+    let (status, v) = gen_trim(&repo, g.id, json!([2, 2])).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(
+        (&v["generation"], &v["trim"]["removed_indexes"]),
+        (&json!(1), &json!([2]))
+    );
+    let after = repo.latest_gen(b);
+    assert_eq!(after.record, b_record);
+    assert_ne!(after.content_version, g.content_version);
+    let trim = after.trim.clone().unwrap();
+    assert_eq!(count_of(&trim.trimmed_record), 5);
+    for device in [&b"kiosk-1"[..], b"kiosk-2"] {
+        let (_, v) = get_modules_as(&repo, device).await;
+        let item = item_of(&v, b);
+        assert_eq!(item["record"], trim.trimmed_record);
+        assert_eq!(item["record_kind"], "trimmed");
+        assert_eq!(item["updated_at"], json!(after.content_version));
+        assert_eq!(
+            v["trimmed_employee_ids"],
+            json!([b,]).as_array().map(|a| json!(a)).unwrap()
+        );
+        let (_, one) = get_modules_query(&repo, device, &format!("employee_id={b}")).await;
+        assert_eq!(one["trimmed"], true);
+    }
+    // 付け直すと前の印は戻る (効いているのは 1 つ)
+    let (status, _) = gen_trim(&repo, g.id, json!([2, 0])).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(repo.latest_gen(b).trim.unwrap().removed_indexes, vec![0, 2]);
+    // 印の一覧 (古い口)
+    let (status, v) = call_as(
+        &repo,
+        Some("admin"),
+        "GET",
+        "/vein/record-trims",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let trims = v["trims"].as_array().unwrap();
+    assert_eq!(trims.len(), 1);
+    assert_eq!(
+        (
+            &trims[0]["employee_id"],
+            &trims[0]["name"],
+            &trims[0]["generation"],
+            &trims[0]["device_id"],
+            &trims[0]["removed_indexes"]
+        ),
+        (
+            &json!(b),
+            &json!("鈴木"),
+            &json!(1),
+            &json!("kiosk-1"),
+            &json!([0, 2])
+        )
+    );
+    assert!(!v
+        .to_string()
+        .contains(&repo.latest_gen(b).trim.unwrap().trimmed_record));
+    assert_eq!(
+        call(&repo, "GET", "/vein/record-trims", Value::Null)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    // 戻す: 印が無ければ 404、あれば 204 で版がまた進み、元の記録に戻る
+    let before_revert = repo.latest_gen(b).content_version;
+    assert_eq!(
+        gen_post(&repo, None, g.id, "trim/revert", Value::Null)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        gen_post(&repo, Some("admin"), g.id, "trim/revert", Value::Null)
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_ne!(repo.latest_gen(b).content_version, before_revert);
+    assert_eq!(
+        error_of(gen_post(&repo, Some("admin"), g.id, "trim/revert", Value::Null).await),
+        (StatusCode::NOT_FOUND, json!("trim_not_found"))
+    );
+    assert_eq!(
+        error_of(
+            gen_post(
+                &repo,
+                Some("admin"),
+                Uuid::new_v4(),
+                "trim/revert",
+                Value::Null
+            )
+            .await
+        ),
+        (StatusCode::NOT_FOUND, json!("generation_not_found"))
+    );
+    let (_, v) = get_modules_as(&repo, b"kiosk-2").await;
+    assert_eq!(item_of(&v, b)["record"], b_record);
+    assert!(item_of(&v, b).get("record_kind").is_none());
+    // 取り消した世代には印を付けられない
     add_device_record(
         &repo,
-        id,
-        "kiosk-3",
-        &template_of_seeds(&[7, 7, 7, 7, 7, 8]),
-        200,
+        b,
+        "kiosk-2",
+        &template_of_seeds(&[99, 99, 99, 99, 99, 99]),
+        5000,
     );
-    let raw = template_of_seeds(&[7, 7, 7, 7, 7, 8]);
-    let record_of = |v: &Value| v["templates"][0]["record"].clone();
-
-    // 印が無い間は元の記録のまま引き継ぐ。served-devices の欄は出さない
-    let (_, v) = get_modules_as(&repo, b"kiosk-9").await;
-    assert_eq!(record_of(&v), json!(raw));
-    let (_, sv) = served(&repo, id, "device_ids=kiosk-9").await;
-    assert!(device_of(&sv, "kiosk-9").get("source_trimmed").is_none());
-
-    // kiosk-3 で 6 本目を抜く。引き継ぎ元が印を持つので、kiosk-9 にも抜いた後の記録が配られる
-    let (status, t) = trim(&repo, id, "kiosk-3", json!([5])).await;
-    assert_eq!(status, StatusCode::OK, "{t}");
-    let trimmed = repo.trims.lock().unwrap()[0].trimmed_record.clone();
-    assert_eq!(count_of(&trimmed), 5);
-    let (_, v) = get_modules_as(&repo, b"kiosk-9").await;
-    assert_eq!(record_of(&v), json!(trimmed));
-    // 引き継ぎ (other) のまま。印の端末のように trimmed とは言わない
-    assert_eq!(v["templates"][0]["source"], "other");
-    assert_eq!(v["templates"][0]["source_device_id"], "kiosk-3");
-    assert_eq!(v["templates"][0].get("record_kind"), None);
-    // その端末で抜いた記録にしている一覧には、引き継ぎ先は入れない
-    assert_eq!(v["trimmed_employee_ids"], json!([]));
-    let (_, one) = get_modules_query(&repo, b"kiosk-9", &format!("employee_id={id}")).await;
-    assert_eq!(one["trimmed"], json!(false));
-    // 印を持つ端末自身は印 (trimmed)
-    let (_, v3) = get_modules_as(&repo, b"kiosk-3").await;
-    assert_eq!(v3["templates"][0]["record_kind"], "trimmed");
-    // 印の無い自分の記録を持つ端末 (kiosk-2) は影響を受けない
-    let (_, v2) = get_modules_as(&repo, b"kiosk-2").await;
-    assert_eq!(v2["templates"][0]["source"], "own");
     assert_eq!(
-        v2["templates"][0]["record"],
-        template_of_seeds(&[7, 7, 7, 7, 7])
+        gen_post(&repo, Some("admin"), g.id, "revoke", json!({}))
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        error_of(gen_trim(&repo, g.id, json!([2])).await),
+        (StatusCode::NOT_FOUND, json!("generation_not_found"))
+    );
+    // DB エラー (印を付ける・戻す・一覧)
+    let g2 = repo.latest_gen(b);
+    for method in ["set_generation_trim", "generation_by_id"] {
+        repo.fail_gen.lock().unwrap().push(method);
+        assert_eq!(
+            gen_trim(&repo, g2.id, json!([0])).await.0,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{method}"
+        );
+        repo.fail_gen.lock().unwrap().clear();
+    }
+    assert_eq!(gen_trim(&repo, g2.id, json!([0])).await.0, StatusCode::OK);
+    repo.fail_gen.lock().unwrap().push("revert_generation_trim");
+    assert_eq!(
+        gen_post(&repo, Some("admin"), g2.id, "trim/revert", Value::Null)
+            .await
+            .0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    repo.fail_gen.lock().unwrap().clear();
+    repo.fail_gen.lock().unwrap().push("list_generation_trims");
+    assert_eq!(
+        call_as(
+            &repo,
+            Some("admin"),
+            "GET",
+            "/vein/record-trims",
+            Value::Null
+        )
+        .await
+        .0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+}
+
+#[tokio::test]
+async fn the_old_trim_paths_are_pointed_at_generations() {
+    let repo = Arc::new(FakeRepo::default());
+    let (b_record, a_record) = mixed_b_and_a();
+    let b = approved_module(&repo, "鈴木", &b_record, Some("kiosk-1"));
+    let a = approved_module(&repo, "山田", &a_record, Some("kiosk-1"));
+    // 管理者だけ
+    assert_eq!(
+        candidates(&repo, &format!("employee_id={b}&device_id=kiosk-1"))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    let (status, _) = call(
+        &repo,
+        "GET",
+        &format!("/vein/record-trims/candidates?employee_id={b}&device_id=kiosk-1"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // 候補: 本ごとの点数。A の記録を相手にすると、位置 2 が A の指に近い
+    let (status, v) = candidates(
+        &repo,
+        &format!("employee_id={b}&device_id=kiosk-1&partner_id={a}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(
+        (&v["partner_source"], &v["record_kind"], &v["generation"]),
+        (&json!("record"), &json!("generation"), &json!(1))
+    );
+    assert_eq!(v["templates"].as_array().unwrap().len(), 6);
+    assert_eq!(v["active_trim"], Value::Null);
+    // 相手を付けなければ自分の本どうしだけ
+    let (_, v) = candidates(&repo, &format!("employee_id={b}&device_id=kiosk-1")).await;
+    assert_eq!(v["partner_source"], Value::Null);
+    // 相手の記録が無ければ、重複の通知で撮った 1 本・無ければ null
+    let nobody = repo.add_employee("新人");
+    let (_, v) = candidates(
+        &repo,
+        &format!("employee_id={b}&device_id=kiosk-1&partner_id={nobody}"),
+    )
+    .await;
+    assert_eq!(v["partner_source"], Value::Null);
+    repo.captures
+        .lock()
+        .unwrap()
+        .push(((nobody, b, "kiosk-1".into()), a_record.clone()));
+    let (_, v) = candidates(
+        &repo,
+        &format!("employee_id={b}&device_id=kiosk-1&partner_id={nobody}"),
+    )
+    .await;
+    assert_eq!(v["partner_source"], "capture");
+    // 入力の検査・無い世代・DB エラー
+    assert_eq!(
+        error_of(candidates(&repo, &format!("employee_id={b}&device_id=a%20b")).await),
+        (StatusCode::UNPROCESSABLE_ENTITY, json!("invalid_device_id"))
+    );
+    assert_eq!(
+        error_of(
+            candidates(
+                &repo,
+                &format!("employee_id={b}&device_id=kiosk-1&partner_id={b}")
+            )
+            .await
+        ),
+        (StatusCode::BAD_REQUEST, json!("same_employee"))
+    );
+    assert_eq!(
+        error_of(candidates(&repo, &format!("employee_id={nobody}&device_id=kiosk-1")).await),
+        (StatusCode::NOT_FOUND, json!("no_approved_module_record"))
+    );
+    let broken = approved_module(&repo, "壊れた", "AAEC", None);
+    assert_eq!(
+        error_of(candidates(&repo, &format!("employee_id={broken}&device_id=kiosk-1")).await),
+        (StatusCode::UNPROCESSABLE_ENTITY, json!("unreadable_record"))
+    );
+    repo.fail_gen.lock().unwrap().push("approved_generations");
+    assert_eq!(
+        candidates(
+            &repo,
+            &format!("employee_id={b}&device_id=kiosk-1&partner_id={a}")
+        )
+        .await
+        .0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    repo.fail_gen.lock().unwrap().clear();
+    repo.fail_exclusion_methods
+        .lock()
+        .unwrap()
+        .push("enrolling_capture");
+    // enrolling_capture は repo の別の口 (fake は fail_exclusion_methods で落とす)
+    let (status, _) = candidates(
+        &repo,
+        &format!("employee_id={b}&device_id=kiosk-1&partner_id={nobody}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    repo.fail_exclusion_methods.lock().unwrap().clear();
+
+    // 本を抜く: その端末へ配っている世代に印が付く (全端末に効く)。A の指 (位置 2) を外す
+    assert_eq!(
+        error_of(trim(&repo, b, "a b", json!([2])).await),
+        (StatusCode::UNPROCESSABLE_ENTITY, json!("invalid_device_id"))
+    );
+    assert_eq!(
+        error_of(trim(&repo, nobody, "kiosk-1", json!([2])).await),
+        (StatusCode::NOT_FOUND, json!("no_approved_module_record"))
+    );
+    let (status, v) = trim(&repo, b, "alarm-0123abcd", json!([2])).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(
+        (
+            &v["employee_id"],
+            &v["device_id"],
+            &v["generation"],
+            &v["removed_indexes"]
+        ),
+        (&json!(b), &json!("alarm:0123abcd"), &json!(1), &json!([2]))
+    );
+    let trim_id = v["id"].as_str().unwrap().to_owned();
+    let (_, listed) = get_modules_as(&repo, b"kiosk-9").await;
+    assert_eq!(listed["trimmed_employee_ids"], json!([b]));
+    // 候補には効いている印が出る
+    let (_, v) = candidates(&repo, &format!("employee_id={b}&device_id=kiosk-1")).await;
+    assert_eq!(v["active_trim"]["removed_indexes"], json!([2]));
+    // 戻す (古い口): 無い印は 404
+    let uri = format!("/vein/record-trims/{trim_id}/revert");
+    assert_eq!(
+        call(&repo, "POST", &uri, Value::Null).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call_as(&repo, Some("admin"), "POST", &uri, Value::Null)
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        error_of(call_as(&repo, Some("admin"), "POST", &uri, Value::Null).await),
+        (StatusCode::NOT_FOUND, json!("record_trim_not_found"))
     );
 
-    // served-devices: 引き継ぎ先は other のまま、引き継ぎ元の印が効いていると分かる (外した本・枚数)
-    let (_, sv) = served(&repo, id, "device_ids=kiosk-9").await;
-    let d = device_of(&sv, "kiosk-9");
-    assert_eq!(d["record_kind"], "other");
-    assert_eq!(d["source_device_id"], "kiosk-3");
-    assert_eq!(d["source_trimmed"], json!(true));
-    assert_eq!(d["removed_indexes"], json!([5]));
-    assert_eq!(d["record_count"], json!(5));
-    assert_eq!(device_of(&sv, "kiosk-3")["record_kind"], "trimmed");
-    assert!(device_of(&sv, "kiosk-3").get("source_trimmed").is_none());
+    // 基の記録の口 (承認済みの一番新しい世代)
+    let base_uri = format!("/vein/templates/{b}/base-trim");
+    assert_eq!(
+        call(&repo, "GET", &base_uri, Value::Null).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(&repo, "POST", &format!("{base_uri}/revert"), Value::Null)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, v) = base_candidates(&repo, b, &format!("partner_id={a}")).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["base_trim"], Value::Null);
+    assert_eq!(
+        error_of(base_candidates(&repo, b, &format!("partner_id={b}")).await),
+        (StatusCode::BAD_REQUEST, json!("same_employee"))
+    );
+    assert_eq!(
+        error_of(base_candidates(&repo, nobody, "").await),
+        (StatusCode::NOT_FOUND, json!("no_approved_module_record"))
+    );
+    assert_eq!(
+        error_of(base_revert(&repo, nobody).await),
+        (StatusCode::NOT_FOUND, json!("no_approved_module_record"))
+    );
+    assert_eq!(
+        error_of(base_revert(&repo, b).await),
+        (StatusCode::NOT_FOUND, json!("base_trim_not_found"))
+    );
+    let (status, v) = base_trim(&repo, b, json!([2])).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(
+        (&v["removed_indexes"], &v["generation"]),
+        (&json!([2]), &json!(1))
+    );
+    assert!(v["base_trimmed_at"].is_string() && v["updated_at"].is_string());
+    let (_, v) = base_candidates(&repo, b, "").await;
+    assert_eq!(v["base_trim"]["removed_indexes"], json!([2]));
+    assert_eq!(
+        error_of(base_trim(&repo, b, json!([0, 1, 2])).await),
+        (StatusCode::UNPROCESSABLE_ENTITY, json!("too_many_removed"))
+    );
+    assert_eq!(base_revert(&repo, b).await.0, StatusCode::NO_CONTENT);
+    assert!(repo.latest_gen(b).trim.is_none());
+    assert_eq!(
+        call_as(
+            &repo,
+            Some("admin"),
+            "POST",
+            &base_uri,
+            json!({ "removed_indexes": [2] })
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call(&repo, "POST", &base_uri, json!({ "removed_indexes": [2] }))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    repo.fail_gen.lock().unwrap().push("servable_generations");
+    assert_eq!(
+        base_candidates(&repo, b, "").await.0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+}
 
-    // 引き継ぎ先自身の印が優先 (kiosk-9 で 1 本目を抜く。元は引き継ぎ元の元の記録 6 本)
-    let (status, t) = trim(&repo, id, "kiosk-9", json!([0])).await;
-    assert_eq!(status, StatusCode::OK, "{t}");
-    let (_, v) = get_modules_as(&repo, b"kiosk-9").await;
-    assert_eq!(v["templates"][0]["record_kind"], "trimmed");
-    assert_ne!(record_of(&v), json!(trimmed));
-    let (_, sv) = served(&repo, id, "device_ids=kiosk-9").await;
-    assert_eq!(device_of(&sv, "kiosk-9")["record_kind"], "trimmed");
-    assert!(device_of(&sv, "kiosk-9").get("source_trimmed").is_none());
+#[tokio::test]
+async fn served_devices_shows_the_generation_each_device_gets_and_whether_it_synced() {
+    let repo = Arc::new(FakeRepo::default());
+    // 管理者だけ・形の悪い端末・世代が 1 つも無い人
+    let nobody = repo.add_employee("未登録");
+    assert_eq!(
+        call(
+            &repo,
+            "GET",
+            &format!("/vein/templates/{nobody}/served-devices"),
+            Value::Null
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        error_of(served(&repo, nobody, "").await),
+        (StatusCode::NOT_FOUND, json!("no_approved_module_record"))
+    );
+    let (b_record, _) = mixed_b_and_a();
+    let id = approved_module(&repo, "鈴木", &b_record, Some("kiosk-1"));
+    assert_eq!(
+        error_of(served(&repo, id, "device_ids=a%20b").await),
+        (StatusCode::UNPROCESSABLE_ENTITY, json!("invalid_device_id"))
+    );
+    let g1 = repo.latest_gen(id);
 
-    // 印を戻す (revert) と元の記録に戻る
-    repo.trims.lock().unwrap().clear();
-    let (_, v) = get_modules_as(&repo, b"kiosk-9").await;
-    assert_eq!(record_of(&v), json!(raw));
-    let (_, sv) = served(&repo, id, "device_ids=kiosk-9").await;
-    assert!(device_of(&sv, "kiosk-9").get("source_trimmed").is_none());
-    assert_eq!(device_of(&sv, "kiosk-9")["removed_indexes"], json!([]));
+    // 登録した端末だけが使う承認待ちの世代 2。端末を一時的に外す・報告のある端末
+    register_from(&repo, id, b"bp-1", &template_of_seeds(&[7, 7, 7, 8, 9, 10])).await;
+    let body = json!({ "employee_id": id, "device_id": "kiosk-2" });
+    assert_eq!(
+        call_as(
+            &repo,
+            Some("admin"),
+            "POST",
+            "/vein/device-exclusions",
+            body
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let h1 = crate::routes::record_hash(&g1.record);
+    assert_eq!(
+        post_sync(
+            &repo,
+            Some(b"kiosk-1"),
+            sync_body(id, &h1, g1.content_version)
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        post_sync(
+            &repo,
+            Some(b"kiosk-3"),
+            sync_body(id, "ffffffffffff", ts(1))
+        )
+        .await
+        .0,
+        StatusCode::CREATED
+    );
+    // 一覧に無い端末 (alarm-形はコロン形にそろう) も device_ids で足せる
+    let (status, v) = served(&repo, id, "device_ids=kiosk-9,,alarm-0123abcd").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["base"]["generation"], 1);
+    assert_eq!(v["base"]["record_hash"], h1);
+    assert_eq!(v["base"]["base_trim"], Value::Null);
+    let waiting = v["pending"].as_array().unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(
+        (
+            &waiting[0]["generation"],
+            &waiting[0]["registered_device_id"],
+            &waiting[0]["newer_than_serving"]
+        ),
+        (&json!(2), &json!("bp-1"), &json!(true))
+    );
+    let kiosk1 = device_of(&v, "kiosk-1");
+    assert_eq!(
+        (
+            &kiosk1["record_kind"],
+            &kiosk1["generation"],
+            &kiosk1["generation_state"],
+            &kiosk1["sync"]["state"]
+        ),
+        (
+            &json!("base"),
+            &json!(1),
+            &json!("approved"),
+            &json!("synced")
+        )
+    );
+    assert_eq!(kiosk1["record_count"], 6);
+    assert_eq!(kiosk1["record_hash"], h1);
+    let bp1 = device_of(&v, "bp-1");
+    assert_eq!(
+        (
+            &bp1["record_kind"],
+            &bp1["generation"],
+            &bp1["generation_state"],
+            &bp1["sync"]["state"]
+        ),
+        (
+            &json!("own"),
+            &json!(2),
+            &json!("pending_own"),
+            &json!("none")
+        )
+    );
+    assert_eq!(device_of(&v, "kiosk-2")["record_kind"], "excluded");
+    assert_eq!(device_of(&v, "kiosk-2")["generation"], Value::Null);
+    assert_eq!(device_of(&v, "kiosk-3")["sync"]["state"], "stale");
+    assert_eq!(device_of(&v, "kiosk-9")["generation"], 1);
+    assert_eq!(device_of(&v, "alarm:0123abcd")["generation"], 1);
+    // 印が効いていれば trimmed と外した位置
+    assert_eq!(gen_trim(&repo, g1.id, json!([2])).await.0, StatusCode::OK);
+    let (_, v) = served(&repo, id, "").await;
+    assert_eq!(v["base"]["base_trim"]["removed_indexes"], json!([2]));
+    let kiosk1 = device_of(&v, "kiosk-1");
+    assert_eq!(
+        (
+            &kiosk1["record_kind"],
+            &kiosk1["removed_indexes"],
+            &kiosk1["record_count"]
+        ),
+        (&json!("trimmed"), &json!([2]), &json!(5))
+    );
+    assert_eq!(kiosk1["sync"]["state"], "stale");
+    // 承認済みの世代が 1 つも無く、承認待ちだけの人: 登録した端末にだけ配る
+    let alone = repo.add_employee("新人");
+    register_from(&repo, alone, b"bp-5", &record(8)).await;
+    let (status, v) = served(&repo, alone, "device_ids=kiosk-9").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["base"], Value::Null);
+    assert_eq!(device_of(&v, "bp-5")["generation"], 1);
+    assert_eq!(device_of(&v, "kiosk-9")["record_kind"], "none");
+    assert_eq!(device_of(&v, "bp-5")["record_count"], Value::Null);
+    // DB エラー
+    for method in ["servable_generations"] {
+        repo.fail_gen.lock().unwrap().push(method);
+        assert_eq!(
+            served(&repo, id, "").await.0,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{method}"
+        );
+        repo.fail_gen.lock().unwrap().clear();
+    }
+    for method in ["list_device_exclusions", "sync_reports_of_employee"] {
+        repo.fail_exclusion_methods.lock().unwrap().push(method);
+        assert_eq!(
+            served(&repo, id, "").await.0,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{method}"
+        );
+        repo.fail_exclusion_methods.lock().unwrap().clear();
+    }
+}
+
+/// 管理者として世代 `generation_id` に備考を書く。
+async fn add_note(repo: &Arc<FakeRepo>, generation_id: Uuid, body: Value) -> (StatusCode, Value) {
+    let uri = format!("/vein/generations/{generation_id}/notes");
+    call_as(repo, Some("admin"), "POST", &uri, body).await
+}
+
+#[tokio::test]
+async fn notes_are_written_only_by_admins_searched_and_retracted_never_deleted() {
+    let repo = Arc::new(FakeRepo::default());
+    let id = enrolled_7(&repo);
+    let other = approved_module(&repo, "鈴木", &record(8), None);
+    let (g1, g_other) = (repo.latest_gen(id), repo.latest_gen(other));
+    let uri = format!("/vein/generations/{}/notes", g1.id);
+    // 管理者だけ (端末の鍵では書けない・読めない)
+    assert_eq!(
+        call(&repo, "POST", &uri, json!({ "body": "x" })).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(&repo, "GET", &uri, Value::Null).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        call(&repo, "GET", "/vein/generation-notes", Value::Null)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let retract_uri = format!("/vein/generation-notes/{}/retract", Uuid::new_v4());
+    assert_eq!(
+        call(&repo, "POST", &retract_uri, Value::Null).await.0,
+        StatusCode::FORBIDDEN
+    );
+    // 入力の検査: 空・長すぎる本文・タグの数と長さ・空のタグ
+    let bad = [
+        json!({ "body": "   " }),
+        json!({ "body": "あ".repeat(1001) }),
+        json!({ "body": "x", "tags": (0..11).map(|n| format!("t{n}")).collect::<Vec<_>>() }),
+        json!({ "body": "x", "tags": ["あ".repeat(33)] }),
+        json!({ "body": "x", "tags": [" "] }),
+    ];
+    for body in bad {
+        assert_eq!(
+            error_of(add_note(&repo, g1.id, body).await),
+            (StatusCode::UNPROCESSABLE_ENTITY, json!("invalid_note"))
+        );
+    }
+    assert!(repo.notes.lock().unwrap().is_empty());
+    assert_eq!(
+        error_of(add_note(&repo, Uuid::new_v4(), json!({ "body": "x" })).await),
+        (StatusCode::NOT_FOUND, json!("generation_not_found"))
+    );
+    // 書く: 前後の空白は除く。書いた人はログインした管理者
+    let (status, v) = add_note(
+        &repo,
+        g1.id,
+        json!({ "body": " 中指は写らないので薬指で登録 ", "tags": ["指", " 光 "] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(
+        (
+            &v["body"],
+            &v["tags"],
+            &v["author_user_id"],
+            &v["generation"],
+            &v["retracted_at"]
+        ),
+        (
+            &json!("中指は写らないので薬指で登録"),
+            &json!(["指", "光"]),
+            &json!(ADMIN_ID),
+            &json!(1),
+            &Value::Null
+        )
+    );
+    let first = v["id"].as_str().unwrap().to_owned();
+    add_note(
+        &repo,
+        g1.id,
+        json!({ "body": "16:46 は 0A で 3 回止まった" }),
+    )
+    .await;
+    add_note(
+        &repo,
+        g_other.id,
+        json!({ "body": "光が通りにくい指", "tags": ["光"] }),
+    )
+    .await;
+    // 一覧 (世代ごと。古い順)
+    let (status, v) = call_as(&repo, Some("admin"), "GET", &uri, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    let bodies: Vec<&str> = v["notes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["body"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        bodies,
+        [
+            "中指は写らないので薬指で登録",
+            "16:46 は 0A で 3 回止まった"
+        ]
+    );
+    // 検索: 本文の部分一致・タグ・乗務員・件数 (新しい順)
+    let search = |q: &str| {
+        let repo = repo.clone();
+        let uri = format!("/vein/generation-notes?{q}");
+        async move {
+            call_as(&repo, Some("admin"), "GET", &uri, Value::Null)
+                .await
+                .1
+        }
+    };
+    assert_eq!(search("").await["notes"].as_array().unwrap().len(), 3);
+    assert_eq!(
+        search("query=0A").await["notes"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(search("tag=光").await["notes"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        search(&format!("employee_id={other}")).await["notes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        search("query=&tag=%20").await["notes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    let limited = search("limit=1").await;
+    assert_eq!(limited["notes"].as_array().unwrap().len(), 1);
+    assert_eq!(limited["notes"][0]["body"], "光が通りにくい指");
+    assert_eq!(
+        search("limit=0").await["notes"].as_array().unwrap().len(),
+        1
+    );
+    // 取り下げ: 消さず、取り下げた印と人が付く。検索からは外れ、世代の一覧には残る。2 回目は 404
+    let retract = format!("/vein/generation-notes/{first}/retract");
+    assert_eq!(
+        call_as(&repo, Some("admin"), "POST", &retract, Value::Null)
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        error_of(call_as(&repo, Some("admin"), "POST", &retract, Value::Null).await),
+        (StatusCode::NOT_FOUND, json!("note_not_found"))
+    );
+    assert_eq!(search("").await["notes"].as_array().unwrap().len(), 2);
+    let (_, v) = call_as(&repo, Some("admin"), "GET", &uri, Value::Null).await;
+    assert_eq!(v["notes"].as_array().unwrap().len(), 2);
+    assert!(v["notes"][0]["retracted_at"].is_string());
+    assert_eq!(v["notes"][0]["retracted_by_user_id"], json!(ADMIN_ID));
+    // 乗務員の登録を消すと、世代も備考も消える
+    assert_eq!(
+        call_as(
+            &repo,
+            Some("admin"),
+            "DELETE",
+            &format!("/vein/templates/{id}"),
+            Value::Null
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    assert!(repo.gens_of(id).is_empty());
+    assert_eq!(repo.notes.lock().unwrap().len(), 1);
+    // DB エラー
+    for (method, status) in [(
+        "add_generation_note",
+        add_note(&repo, g_other.id, json!({ "body": "x" })).await.0,
+    )] {
+        let _ = (method, status);
+    }
+    for method in [
+        "add_generation_note",
+        "generation_notes",
+        "search_generation_notes",
+        "retract_generation_note",
+    ] {
+        repo.fail_gen.lock().unwrap().push(method);
+        let uri_other = format!("/vein/generations/{}/notes", g_other.id);
+        let status = match method {
+            "add_generation_note" => add_note(&repo, g_other.id, json!({ "body": "x" })).await.0,
+            "generation_notes" => {
+                call_as(&repo, Some("admin"), "GET", &uri_other, Value::Null)
+                    .await
+                    .0
+            }
+            "search_generation_notes" => {
+                call_as(
+                    &repo,
+                    Some("admin"),
+                    "GET",
+                    "/vein/generation-notes",
+                    Value::Null,
+                )
+                .await
+                .0
+            }
+            _ => {
+                call_as(&repo, Some("admin"), "POST", &retract, Value::Null)
+                    .await
+                    .0
+            }
+        };
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{method}");
+        repo.fail_gen.lock().unwrap().clear();
+    }
+}
+
+#[tokio::test]
+async fn the_approval_lists_cover_generations_and_the_old_approve_route_picks_them_by_version() {
+    let repo = Arc::new(FakeRepo::default());
+    let id = approved_module(&repo, "山田", &template_of_seeds(&[7; 6]), Some("kiosk-1"));
+    let g1 = repo.latest_gen(id);
+    let (chara, chara_at) = enroll_pending(&repo, "chara", 3).await;
+    register_from(&repo, id, b"bp-1", &template_of_seeds(&[7, 7, 7, 8, 9, 10])).await;
+    let g2 = repo.latest_gen(id);
+    let pending = call_as(
+        &repo,
+        Some("admin"),
+        "GET",
+        "/vein/templates/pending",
+        Value::Null,
+    )
+    .await
+    .1;
+    let ids = |v: &Value| -> Vec<String> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["employee_id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    // 承認待ち: chara の行と、承認待ちの世代 (版 = その世代の版)
+    assert_eq!(pending.as_array().unwrap().len(), 2, "{pending}");
+    assert!(ids(&pending).contains(&chara.to_string()) && ids(&pending).contains(&id.to_string()));
+    let item = pending
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["employee_id"] == id.to_string())
+        .unwrap();
+    assert_eq!(item["updated_at"], json!(g2.content_version));
+    // 承認済み: 人ごとに配る世代 1 つ (印が効いていれば base_trim つき)
+    assert_eq!(gen_trim(&repo, g1.id, json!([0])).await.0, StatusCode::OK);
+    let approved = call_as(
+        &repo,
+        Some("admin"),
+        "GET",
+        "/vein/templates/approved",
+        Value::Null,
+    )
+    .await
+    .1;
+    assert_eq!(approved.as_array().unwrap().len(), 1, "{approved}");
+    assert_eq!(approved[0]["base_trim"]["removed_indexes"], json!([0]));
+    // 古い承認の口: 人と版・端末で承認待ちの世代を選ぶ。無ければ chara の行
+    let uri = format!("/vein/templates/{id}/approve");
+    let stale = json!({ "updated_at": g1.content_version });
+    assert_eq!(
+        call_as(&repo, Some("admin"), "POST", &uri, stale).await.0,
+        StatusCode::CONFLICT
+    );
+    let ok = json!({ "updated_at": g2.content_version, "device_id": "bp-1" });
+    assert_eq!(
+        call_as(&repo, Some("admin"), "POST", &uri, ok).await.0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        approve(&repo, chara, &chara_at).await,
+        StatusCode::NO_CONTENT
+    );
+    // DB エラー
+    repo.fail_gen.lock().unwrap().push("approve_generation");
+    let (status, _) = call_as(
+        &repo,
+        Some("admin"),
+        "POST",
+        &uri,
+        json!({ "updated_at": g2.content_version }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+#[tokio::test]
+async fn module_list_reports_excluded_and_trimmed_people_and_the_approval_check_names_revoked_ones()
+{
+    let repo = Arc::new(FakeRepo::default());
+    let id = enrolled_7(&repo);
+    let other = approved_module(&repo, "鈴木", &template_of_seeds(&[9, 9, 9, 9, 9, 9]), None);
+    let body = json!({ "employee_id": id, "device_id": "kiosk-2" });
+    assert_eq!(
+        call_as(
+            &repo,
+            Some("admin"),
+            "POST",
+            "/vein/device-exclusions",
+            body
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    // 外している端末には配らない。employee_id を付けると excluded が付く
+    let (_, v) = get_modules_as(&repo, b"kiosk-2").await;
+    assert_eq!(v["excluded_employee_ids"], json!([id]));
+    assert_eq!(v["templates"].as_array().unwrap().len(), 1);
+    let (_, v) = get_modules_query(&repo, b"kiosk-2", &format!("employee_id={id}")).await;
+    assert_eq!(
+        (&v["excluded"], &v["trimmed"], &v["templates"]),
+        (&json!(true), &json!(false), &json!([]))
+    );
+    let (_, v) = get_modules_query(&repo, b"kiosk-1", &format!("employee_id={other}")).await;
+    assert_eq!(
+        (&v["excluded"], v["templates"].as_array().unwrap().len()),
+        (&json!(false), 1)
+    );
+    // 取り消した世代は点検に revoked と出る
+    register_from(&repo, id, b"bp-1", &template_of_seeds(&[7, 7, 7, 8, 9, 10])).await;
+    let waiting = repo.latest_gen(id);
+    assert_eq!(
+        gen_post(&repo, Some("admin"), waiting.id, "revoke", json!({}))
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    let (_, v) = as_developer(&repo, "GET", CHECK_URI, Value::Null).await;
+    assert_eq!(v["records"][0]["status"], "revoked", "{v}");
+    // db エラー
+    repo.fail_gen.lock().unwrap().push("excluded_on_device");
+    repo.fail_exclusion_methods
+        .lock()
+        .unwrap()
+        .push("excluded_on_device");
+    assert_eq!(
+        get_modules_as(&repo, b"kiosk-1").await.0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    repo.fail_exclusion_methods.lock().unwrap().clear();
+    repo.fail_gen.lock().unwrap().clear();
+    repo.fail_gen.lock().unwrap().push("servable_generations");
+    assert_eq!(
+        get_modules_as(&repo, b"kiosk-1").await.0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+}
+
+#[tokio::test]
+async fn rejudge_uses_the_saved_record_even_when_the_person_has_no_generation_now() {
+    let repo = Arc::new(FakeRepo::default());
+    let ids = enrolled_seeds(&repo, &[7, 21]);
+    post_shot(&repo, shot_body(ids[0], &chara_shot(7))).await;
+    // 承認済みの世代が今は無い人 (取り消された) と、ほかの端末で登録した承認待ちだけの人は、配る記録に入らない
+    repo.gens
+        .lock()
+        .unwrap()
+        .retain(|g| g.employee_id != ids[0]);
+    let waiting = repo.add_employee("待ち");
+    add_gen(
+        &repo,
+        waiting,
+        Some("other-device"),
+        &template_of_seeds(&[5, 5, 5]),
+        GEN_PENDING,
+    );
+    let (status, v) = as_developer(&repo, "POST", "/vein/auth-shots/rejudge", json!({})).await;
+    assert_eq!((status, &v["judged"]), (StatusCode::OK, &json!(1)), "{v}");
+    // 撮影したときの本人の記録 (保存してある) で判定するので、通る
+    assert_eq!(judged_by(&repo, "self").result, "match");
+    assert_eq!(judged_by(&repo, "top10").result, "match");
 }
