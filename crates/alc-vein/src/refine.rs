@@ -281,18 +281,24 @@ pub struct Kept {
 /// 越えた件 (本人と合い、他の人と見比べられて誰とも合わない件。[`refine`] の「いい件」と同じ線) を、その端末の覚えに足す。
 /// `served` は端末に配っている記録 (base64)、`history` はその端末の kind = accepted の履歴 (新しい順、base64)。
 /// 件の同じ・違うは件 ([`ENTRY`] バイト) で比べる (履歴の記録は見出しが記録ごとに違うため、記録全体では比べない)。
-/// 読めない履歴の行は飛ばす。`served` が読めなければ `None`。
-pub fn keep(served: &str, judged: &StudyJudge, history: &[String]) -> Option<Kept> {
+/// 読めない履歴の行は飛ばす。`served` が読めなければ `None`。`skip` の件 (本へ移した件 [`grow`]) は覚えに入れない。
+pub fn keep(
+    served: &str,
+    judged: &StudyJudge,
+    history: &[String],
+    skip: &[[u8; ENTRY]],
+) -> Option<Kept> {
     let registered = parse_template(&STANDARD.decode(served).ok()?).ok()?.1;
     let served = record_entries(served)?;
     let old: Vec<[u8; ENTRY]> = history
         .iter()
         .filter_map(|r| record_entries(r)?.entries.into_iter().next())
+        .filter(|e| !skip.contains(e))
         .collect();
     let mut new: Vec<[u8; ENTRY]> = Vec::new();
     for (j, e) in &judged.entries {
         let passed = j.owner_pass && j.others.is_empty() && judged.others_checked;
-        if passed && !old.contains(e) && !new.contains(e) {
+        if passed && !skip.contains(e) && !old.contains(e) && !new.contains(e) {
             new.push(*e);
         }
     }
@@ -317,6 +323,48 @@ pub fn keep(served: &str, judged: &StudyJudge, history: &[String]) -> Option<Kep
         append,
         study,
         kept: newest.len(),
+    })
+}
+
+/// 育てた結果 ([`grow`])。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Grown {
+    /// 本へ足した後の記録 (base64)
+    pub record: String,
+    /// 本へ移した件 (覚えから消す。同じ件が覚えに 2 つあれば両方)
+    pub moved: Vec<[u8; ENTRY]>,
+    /// 本へ移した件の覚えの中の位置 ([`EntryJudge::index`]。端末が覚えから消す)
+    pub moved_indexes: Vec<usize>,
+}
+
+/// 越えた件 (本人と合い、他の人と見比べられて誰とも合わない件。[`keep`] と同じ線) を、配っている記録 `served` の本へ足す。
+/// 本が [`MAXREG`] 件に満たないときだけ、足りない数だけ足す (満杯なら `None` = 覚えに残す)。本に同じ件が既に在れば足さない。
+/// 足す件が無ければ・`served` が読めなければ `None`。
+pub fn grow(served: &str, judged: &StudyJudge) -> Option<Grown> {
+    let book = record_entries(served)?;
+    let room = MAXREG.saturating_sub(book.entries.len());
+    let mut added: Vec<[u8; ENTRY]> = Vec::new();
+    for (j, e) in &judged.entries {
+        let passed = j.owner_pass && j.others.is_empty() && judged.others_checked;
+        if passed && added.len() < room && !book.entries.contains(e) && !added.contains(e) {
+            added.push(*e);
+        }
+    }
+    if added.is_empty() {
+        return None;
+    }
+    let entries: Vec<[u8; ENTRY]> = book.entries.iter().chain(&added).copied().collect();
+    let record = assemble(&book.head, &entries)?;
+    let moved_indexes = judged
+        .entries
+        .iter()
+        .filter(|(_, e)| added.contains(e))
+        .map(|(j, _)| j.index)
+        .collect();
+    Some(Grown {
+        record,
+        moved: added,
+        moved_indexes,
     })
 }
 
@@ -555,6 +603,59 @@ mod tests {
     }
 
     #[test]
+    fn grow_moves_only_passed_entries_into_a_book_that_has_room() {
+        let served = record(&[1, 2, 3]);
+        let older = record(&[4, 5, 6]);
+        let own = [served.as_str(), older.as_str()];
+        let other = [(Uuid::new_v4(), record(&[8, 8, 8]))];
+        // 越えるのは本人の 4・5 (4 は 2 回。位置 0・1・2)。他の人 (8)・どちらでもない (9) は移さない
+        let study = synthetic_study(&[1], &[Some(4), Some(5), Some(4), Some(8), Some(9)]);
+        let j = judged(&study, &own, &other);
+        let g = grow(&served, &j).unwrap();
+        // 本は 3 件 → 2 件足して 5 件。同じ件は 1 つ。覚えの中の位置は、同じ件も両方
+        let (hdr, plain) = parse_template(&STANDARD.decode(&g.record).unwrap()).unwrap();
+        assert_eq!(hdr.mode, 1);
+        assert_eq!(plain[0xd], 5);
+        assert_eq!(g.moved.len(), 2);
+        assert_eq!(g.moved_indexes, vec![0, 1, 2]);
+        // 移した件は、次の keep で覚えに入れない
+        let k = keep(&g.record, &j, &[], &g.moved).unwrap();
+        assert!(k.append.is_empty() && k.study.is_none() && k.kept == 0);
+        // skip を渡さなければ覚えに入る
+        assert_eq!(keep(&g.record, &j, &[], &[]).unwrap().kept, 2);
+
+        // 空きが 1 件なら 1 件だけ。本に同じ件 (5) が在れば足さない
+        let five = record(&[1, 2, 3, 5, 6]);
+        let g = grow(
+            &five,
+            &judged(&study, &[five.as_str(), older.as_str()], &other),
+        )
+        .unwrap();
+        assert_eq!(g.moved.len(), 1);
+        assert_eq!(g.moved_indexes, vec![0, 2]);
+    }
+
+    #[test]
+    fn grow_does_nothing_without_room_or_passed_entries_or_a_readable_book() {
+        let full = record(&[1, 2, 3, 4, 5, 6]);
+        let study = synthetic_study(&[1], &[Some(1)]);
+        assert_eq!(grow(&full, &judged(&study, &[full.as_str()], &[])), None);
+        let three = record(&[1, 2, 3]);
+        // 越えた件が無い (他の人だけ・本人でない)
+        let none = synthetic_study(&[1], &[Some(9)]);
+        assert_eq!(grow(&three, &judged(&none, &[three.as_str()], &[])), None);
+        // 本に同じ件が在れば足さない (その件は本人に合う = 越えている)
+        let head = record_entries(&three).unwrap().head;
+        let same = assemble(&head, &[synthetic_entry(2)]).unwrap();
+        let own_entry = synthetic_study(&[1], &[Some(2)]);
+        let j = judged(&own_entry, &[three.as_str(), same.as_str()], &[]);
+        assert!(j.entries[0].0.owner_pass);
+        assert_eq!(grow(&same, &j), None);
+        // 読めない本
+        assert_eq!(grow("AAEC", &j), None);
+    }
+
+    #[test]
     fn keep_adds_new_passed_entries_and_keeps_the_newest_six() {
         let served = record(&[1, 2, 3, 4, 5, 6]);
         let own = [served.as_str()];
@@ -564,7 +665,7 @@ mod tests {
             &[1],
             &[Some(1), Some(8), Some(2), Some(1), Some(9), Some(3)],
         );
-        let k = keep(&served, &judged(&study, &own, &other), &[]).unwrap();
+        let k = keep(&served, &judged(&study, &own, &other), &[], &[]).unwrap();
         assert_eq!(k.append.len(), 3);
         for (a, s) in k.append.iter().zip([1, 2, 3]) {
             assert_eq!(seeds_of(a), seeds_of(&record(&[s])));
@@ -593,7 +694,7 @@ mod tests {
             .chain(["AAEC".to_owned()])
             .collect();
         let study = synthetic_study(&[1], &[Some(3), Some(4), Some(5), Some(6)]);
-        let k = keep(&served, &judged(&study, &own, &other), &history).unwrap();
+        let k = keep(&served, &judged(&study, &own, &other), &history, &[]).unwrap();
         assert_eq!(k.append.len(), 3);
         assert_eq!(k.kept, 6);
         let want: Vec<Vec<u8>> = [1, 2, 3, 4, 5, 6]
@@ -612,7 +713,7 @@ mod tests {
         let served7 = record(&[1, 2, 3, 4, 5, 7]);
         let own7 = [served7.as_str(), served.as_str()];
         let study = synthetic_study(&[1], &[Some(7)]);
-        let k = keep(&served, &judged(&study, &own7, &other), &history).unwrap();
+        let k = keep(&served, &judged(&study, &own7, &other), &history, &[]).unwrap();
         assert_eq!((k.append.len(), k.kept), (1, 6));
         let want: Vec<Vec<u8>> = [2, 3, 4, 5, 6, 7]
             .iter()
@@ -625,7 +726,7 @@ mod tests {
     fn keep_without_passed_entries_composes_nothing() {
         let served = record(&[1, 2]);
         let study = synthetic_study(&[1], &[Some(9)]);
-        let k = keep(&served, &judged(&study, &[&served], &[]), &[]).unwrap();
+        let k = keep(&served, &judged(&study, &[&served], &[]), &[], &[]).unwrap();
         assert_eq!(
             k,
             Kept {
@@ -637,11 +738,11 @@ mod tests {
         // 他の人と見比べられなければ越えない
         let study = synthetic_study(&[1], &[Some(1)]);
         let broken = [(Uuid::new_v4(), "AAEC".to_owned())];
-        let k = keep(&served, &judged(&study, &[&served], &broken), &[]).unwrap();
+        let k = keep(&served, &judged(&study, &[&served], &broken), &[], &[]).unwrap();
         assert_eq!(k.kept, 0);
         // 配っている記録が読めなければ組まない
         let j = judged(&study, &[&served], &[]);
-        assert_eq!(keep("AAEC", &j, &[]), None);
-        assert_eq!(keep("***", &j, &[]), None);
+        assert_eq!(keep("AAEC", &j, &[], &[]), None);
+        assert_eq!(keep("***", &j, &[], &[]), None);
     }
 }

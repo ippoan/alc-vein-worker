@@ -37,7 +37,7 @@ use crate::repo::{
     ApproveByEmployee, Approver, GenApproval, GenSelector, GenerationRow, GenerationTrim,
     ModuleRecordItem, NewGeneration, NewStudyCheckEvent, NoteSearch, RevokeOutcome, SyncReportRow,
     APPROVAL_AUTO, APPROVAL_STRICT_LINE, GEN_PENDING, GEN_REVOKED, HISTORY_ACCEPTED,
-    KEPT_HISTORY_LIMIT, ORIGIN_ADD_FINGER, ORIGIN_REGISTER,
+    KEPT_HISTORY_LIMIT, ORIGIN_ADD_FINGER, ORIGIN_GROW, ORIGIN_REGISTER,
 };
 use crate::routes::{
     bad_request, check_device_id, forbidden, record_consent, record_count, record_hash,
@@ -642,6 +642,12 @@ struct StudyCheckBody {
 /// (`vein_device_record_history`、kind = accepted) に同じ件が無いものを 1 件だけの記録で足す。そのうえで、その端末に
 /// 配っている登録部と、その端末で越えた覚えの件 (同じ件を除いて新しい方から 6 件、古い順) で組んだ記録を `kept_study`
 /// (base64、mode 0 = 層なし。件が無ければ null) と `kept` (件数) で返す。Refs ippoan/alc-app#817
+///
+/// **育てる** (`keep: true` のとき。Refs ippoan/alc-app#745): 越えた件のうち、承認済みの世代の本が 6 件に満たない分だけを本へ移し、
+/// 判定なしで承認済みの新しい世代 (`origin = grow`、`approval_kind = strict_line`) にして全端末へ配る。応答の `grown` に
+/// 新しい本 (`record`・`updated_at` = 世代の版・`generation`・`generation_id`) と、覚えから消す件の位置 (`moved`)。
+/// `kept_study` は新しい本の登録部で組み、移した件を含めない。1 回の確かめで 1 世代まで。この端末だけの承認待ちの世代・
+/// 本が満杯のときは育てない (今までどおり覚えに残す)。
 async fn study_check(
     State(state): State<VeinState>,
     Extension(TenantId(tenant_id)): Extension<TenantId>,
@@ -723,7 +729,43 @@ async fn study_check(
             )
             .await
             .map_err(|e| internal_error("vein study-check list_device_record_history", e))?;
-        let kept = crate::refine::keep(&served.record, &judged, &history)
+        // 育てる: 越えた件を本へ移し、判定なしで承認済みの新しい世代にする (1 回の確かめで 1 世代まで)。
+        // 元にするのは、承認済みの世代の配る記録 (印が効いていれば抜いた後の記録。新しい世代に印は引き継がない)。
+        // この端末だけの承認待ちの世代 (`pending_own`) は育てない。本が満杯なら覚えに残す
+        let grown = if served.generation_state == "approved" {
+            crate::refine::grow(&served.record, &judged)
+        } else {
+            None
+        };
+        let mut book = served.record.clone();
+        let mut skip: Vec<[u8; vein_match_search::ENTRY]> = Vec::new();
+        if let Some(grown) = grown {
+            let created = state
+                .templates
+                .create_generation(
+                    tenant_id,
+                    &NewGeneration {
+                        employee_id,
+                        device_id: Some(requester.clone()),
+                        record: grown.record.clone(),
+                        origin: ORIGIN_GROW,
+                        approval: GenApproval::Approved(APPROVAL_STRICT_LINE),
+                    },
+                )
+                .await
+                .map_err(|e| internal_error("vein study-check create_generation", e))?
+                .ok_or_else(|| not_found("employee_not_found"))?;
+            out["grown"] = json!({
+                "record": grown.record,
+                "updated_at": created.content_version,
+                "generation": created.generation,
+                "generation_id": created.id,
+                "moved": grown.moved_indexes,
+            });
+            book = grown.record;
+            skip = grown.moved;
+        }
+        let kept = crate::refine::keep(&book, &judged, &history, &skip)
             .ok_or_else(|| unprocessable("invalid_module_record", "記録を組めません"))?;
         if !kept.append.is_empty() {
             let rows = kept
