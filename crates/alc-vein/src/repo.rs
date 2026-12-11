@@ -862,6 +862,13 @@ pub trait VeinTemplatesRepository: Send + Sync {
         now: DateTime<Utc>,
     ) -> Result<crate::mismatch_alert::Decision, DbError>;
 
+    /// 登録の結果のメール ([`crate::enroll_report`]) の材料: `ids` のうち生きている社員の氏名と、日報と同じ宛先。
+    async fn enroll_report_context(
+        &self,
+        tenant_id: Uuid,
+        ids: &[Uuid],
+    ) -> Result<crate::enroll_report::Context, DbError>;
+
     /// 覚えの確かめ 1 回を 1 行足す。
     async fn insert_study_check_event(
         &self,

@@ -44,6 +44,7 @@ impl TxOutput for StoredShot {}
 impl TxOutput for AuthShotStatus {}
 impl TxOutput for CollisionNotice {}
 impl TxOutput for crate::mismatch_alert::Decision {}
+impl TxOutput for crate::enroll_report::Context {}
 impl TxOutput for DeviceExclusionItem {}
 impl TxOutput for BiometricConsentItem {}
 impl TxOutput for ConsentExclusionItem {}
@@ -769,6 +770,26 @@ pub async fn recipients(
     emails.sort();
     emails.dedup();
     Ok(emails)
+}
+
+/// 登録の結果のメールの材料: [`sql::EMPLOYEE_NAMES`] で氏名 → [`recipients`] ([`crate::enroll_report`])。
+pub async fn enroll_report_context(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    ids: &[Uuid],
+) -> Result<crate::enroll_report::Context, tokio_postgres::Error> {
+    let ids = ids.to_vec();
+    let names: Vec<(Uuid, String)> = tx
+        .query_typed(
+            sql::EMPLOYEE_NAMES,
+            &[(&tenant_id, Type::UUID), (&ids, Type::UUID_ARRAY)],
+        )
+        .await?
+        .iter()
+        .map(|r| (r.get(0), r.get(1)))
+        .collect();
+    let emails = recipients(tx, tenant_id).await?;
+    Ok(crate::enroll_report::Context { names, emails })
 }
 
 /// 重複の通知を送ってよいか: [`sql::EMPLOYEE_NAMES`] で 2 人の氏名 → [`recipients`] → [`sql::CLAIM_COLLISION_NOTICE`] の印
@@ -1734,6 +1755,21 @@ impl VeinTemplatesRepository for PgVeinTemplates {
                     crate::mismatch_alert::lookup(tx, tenant_id, source, &device_id, anchor, now)
                         .await
                 })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn enroll_report_context(
+        &self,
+        tenant_id: Uuid,
+        ids: &[Uuid],
+    ) -> Result<crate::enroll_report::Context, DbError> {
+        let ids = ids.to_vec();
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move { enroll_report_context(tx, tenant_id, &ids).await })
             })
             .await
             .map_err(db_err)

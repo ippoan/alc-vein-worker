@@ -2507,6 +2507,17 @@ async fn collision_notices_and_device_exclusions() {
             .unwrap(),
         send
     );
+    // 登録の結果のメールの材料: 生きている社員の氏名 (削除済み・別のテナントは引かない) と宛先
+    let ctx = r
+        .enroll_report_context(t, &[yamada, suzuki, gone, stranger])
+        .await
+        .unwrap();
+    let mut names = ctx.names;
+    names.sort();
+    let mut want = vec![(yamada, "山田".to_owned()), (suzuki, "鈴木".to_owned())];
+    want.sort();
+    assert_eq!(names, want);
+    assert_eq!(ctx.emails, vec!["a@example.com".to_owned()]);
     // 24 時間以内の同じ組と端末は送らない。端末か向きが違えば送る
     assert_eq!(
         r.claim_collision_notice(t, yamada, suzuki, "kiosk-1", None)
