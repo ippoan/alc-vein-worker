@@ -968,6 +968,7 @@ fn pick_for_device(
     base: VeinTemplateRow,
     devices: &[&DeviceRecordRow],
     requester: &str,
+    trims: &[&RecordTrimRow],
 ) -> ModuleRecordItem {
     let own = devices
         .iter()
@@ -985,11 +986,16 @@ fn pick_for_device(
             None => (None, None),
         },
     };
+    // 引き継ぎ (`other`) は、引き継ぎ元の端末でその人の記録に本を抜いた印が効いていれば、元の記録ではなく印の記録を配る
+    // (印が revert されて無くなれば元の記録に戻る)。自分の記録 (`own`) には印を見ない (自分の印は `serve_for_device` が先に返す)
+    let source_trim = chosen
+        .filter(|_| source == Some("other"))
+        .and_then(|d| trims.iter().find(|t| t.device_id == d.device_id));
     let mut item: ModuleRecordItem = match chosen {
         Some(d) => ModuleRecordItem {
             employee_id: base.employee_id,
-            record: d.record.clone(),
-            updated_at: d.updated_at,
+            record: source_trim.map_or_else(|| d.record.clone(), |t| t.trimmed_record.clone()),
+            updated_at: source_trim.map_or(d.updated_at, |t| t.created_at),
             registered_device_id: base.registered_device_id,
             composed: false,
             source: None,
@@ -1048,9 +1054,9 @@ async fn list_module_templates(
     rows.retain(|r| !excluded.contains(&r.employee_id));
     let trims = state
         .templates
-        .record_trims_on_device(tenant_id, &requester)
+        .record_trims_of_tenant(tenant_id)
         .await
-        .map_err(|e| internal_error("vein record_trims_on_device", e))?;
+        .map_err(|e| internal_error("vein record_trims_of_tenant", e))?;
     let devices = state
         .templates
         .list_device_records(tenant_id)
@@ -1063,10 +1069,16 @@ async fn list_module_templates(
                 .iter()
                 .filter(|d| d.employee_id == base.employee_id)
                 .collect();
-            let trim = trims.iter().find(|t| t.employee_id == base.employee_id);
-            serve_for_device(base, &own, &requester, trim)
+            // その人の印 (引き継ぎ元の端末の印も配る記録を選ぶのに使う)
+            let mine: Vec<&RecordTrimRow> = trims
+                .iter()
+                .filter(|t| t.employee_id == base.employee_id)
+                .collect();
+            serve_for_device(base, &own, &requester, &mine)
         })
         .collect();
+    // 「この端末で抜いた記録にしている」人 (引き継ぎ元の印で配っている人は含めない)
+    let trims: Vec<&RecordTrimRow> = trims.iter().filter(|t| t.device_id == requester).collect();
     let mut out = json!({ "templates": templates });
     match query.employee_id {
         Some(employee_id) => {
@@ -1082,16 +1094,16 @@ async fn list_module_templates(
     Ok(Json(out))
 }
 
-/// 端末 `requester` へ配る 1 件 ([`pick_for_device`])。
-/// その端末で本を抜いた記録 `trim` が効いていれば、それをそのまま返す (`record_kind: "trimmed"`。
-/// Refs ippoan/alc-app#745)
+/// 端末 `requester` へ配る 1 件 ([`pick_for_device`])。`trims` はその乗務員の効いている印 (どの端末のものでもよい)。
+/// その端末で本を抜いた記録が効いていれば、それをそのまま返す (`record_kind: "trimmed"`。Refs ippoan/alc-app#745)。
+/// 無ければ [`pick_for_device`] で選び、引き継ぎなら引き継ぎ元の端末の印を使う
 pub(crate) fn serve_for_device(
     base: VeinTemplateRow,
     devices: &[&DeviceRecordRow],
     requester: &str,
-    trim: Option<&RecordTrimRow>,
+    trims: &[&RecordTrimRow],
 ) -> ModuleRecordItem {
-    if let Some(t) = trim {
+    if let Some(t) = trims.iter().find(|t| t.device_id == requester) {
         return ModuleRecordItem {
             employee_id: base.employee_id,
             record: t.trimmed_record.clone(),
@@ -1103,7 +1115,7 @@ pub(crate) fn serve_for_device(
             record_kind: Some("trimmed"),
         };
     }
-    pick_for_device(base, devices, requester)
+    pick_for_device(base, devices, requester, trims)
 }
 
 /// 照合が通った端末の 1 本で、その端末へ配っている記録の一番古い 1 本を入れ替え、その端末の記録として預かる
@@ -1144,10 +1156,14 @@ async fn rotate_device_record(
     // 配っている記録 (抜いた記録) をそのまま返す (Refs ippoan/alc-app#745)
     let trims = state
         .templates
-        .record_trims_on_device(tenant_id, &requester)
+        .record_trims_of_tenant(tenant_id)
         .await
-        .map_err(|e| internal_error("vein rotate record_trims_on_device", e))?;
-    if let Some(t) = trims.iter().find(|t| t.employee_id == employee_id) {
+        .map_err(|e| internal_error("vein rotate record_trims_of_tenant", e))?;
+    let mine: Vec<&RecordTrimRow> = trims
+        .iter()
+        .filter(|t| t.employee_id == employee_id)
+        .collect();
+    if let Some(t) = mine.iter().find(|t| t.device_id == requester) {
         return Ok(Json(json!({
             "employee_id": employee_id,
             "record": t.trimmed_record,
@@ -1184,7 +1200,7 @@ async fn rotate_device_record(
         .filter(|d| d.employee_id == employee_id)
         .collect();
     let base_record = base.template.clone();
-    let served = serve_for_device(base, &own, &requester, None);
+    let served = serve_for_device(base, &own, &requester, &mine);
     if let Some(study) = body.study_record {
         let approved: Vec<&str> =
             approved_records(&base_record, devices.iter(), employee_id).collect();
@@ -1342,15 +1358,18 @@ async fn study_check(
         // 端末に配っている記録 (GET /vein/module-templates と同じ組み方。本を抜いた記録が効いていればそれ)
         let trims = state
             .templates
-            .record_trims_on_device(tenant_id, &requester)
+            .record_trims_of_tenant(tenant_id)
             .await
-            .map_err(|e| internal_error("vein study-check record_trims_on_device", e))?;
+            .map_err(|e| internal_error("vein study-check record_trims_of_tenant", e))?;
         let own: Vec<&DeviceRecordRow> = devices
             .iter()
             .filter(|d| d.employee_id == employee_id)
             .collect();
-        let trim = trims.iter().find(|t| t.employee_id == employee_id);
-        let served = serve_for_device(base.clone(), &own, &requester, trim);
+        let mine: Vec<&RecordTrimRow> = trims
+            .iter()
+            .filter(|t| t.employee_id == employee_id)
+            .collect();
+        let served = serve_for_device(base.clone(), &own, &requester, &mine);
         let history = state
             .templates
             .list_device_record_history(
@@ -1949,7 +1968,7 @@ async fn untrimmed_record(
         .iter()
         .filter(|d| d.employee_id == employee_id)
         .collect();
-    let served = serve_for_device(base, &own, device_id, None);
+    let served = serve_for_device(base, &own, device_id, &[]);
     Ok((bases, served))
 }
 
@@ -2303,6 +2322,10 @@ struct ServedDevice {
     /// `record_kind` が `other` (引き継ぎ) のとき、その記録を撮った端末
     #[serde(skip_serializing_if = "Option::is_none")]
     source_device_id: Option<String>,
+    /// `record_kind` が `other` で、引き継ぎ元の端末の印 (本を抜いた記録) を配っているとき true (そうでなければ出さない)。
+    /// このとき `removed_indexes` は引き継ぎ元の印で外した本
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    source_trimmed: bool,
     /// 配っている記録の件数 (本。読めなければ・配らなければ null)
     record_count: Option<usize>,
     /// 配っている記録の版 (配らなければ null)
@@ -2351,7 +2374,7 @@ struct ServedBasis<'a> {
 fn served_device(
     basis: &ServedBasis<'_>,
     device_id: &str,
-    trim: Option<&RecordTrimRow>,
+    trims: &[&RecordTrimRow],
     excluded: bool,
     report: Option<&SyncReportRow>,
 ) -> ServedDevice {
@@ -2360,7 +2383,7 @@ fn served_device(
         base_trim,
         own,
     } = *basis;
-    let served = (!excluded).then(|| serve_for_device(base.clone(), own, device_id, trim));
+    let served = (!excluded).then(|| serve_for_device(base.clone(), own, device_id, trims));
     let record_kind = match &served {
         None => "excluded",
         Some(s) if s.record_kind == Some("trimmed") => "trimmed",
@@ -2368,9 +2391,18 @@ fn served_device(
         Some(s) if s.source == Some("other") => "other",
         Some(_) => "own",
     };
-    let removed_indexes = match (record_kind, trim, base_trim) {
-        ("trimmed", Some(t), _) => t.removed_indexes.clone(),
-        ("base", _, Some(b)) => b.removed_indexes.clone(),
+    let source_id = served
+        .as_ref()
+        .filter(|_| record_kind == "other")
+        .and_then(|s| s.source_device_id.clone());
+    // 引き継ぎ (`other`) で、引き継ぎ元の端末の印が効いているとき、その印で外してある本 (`pick_for_device` と同じ選び方)
+    let source_trim = source_id
+        .as_deref()
+        .and_then(|id| trims.iter().find(|t| t.device_id == id));
+    let own_trim = trims.iter().find(|t| t.device_id == device_id);
+    let removed_indexes = match (record_kind, own_trim, source_trim, base_trim) {
+        ("trimmed", Some(t), _, _) | ("other", _, Some(t), _) => t.removed_indexes.clone(),
+        ("base", _, _, Some(b)) => b.removed_indexes.clone(),
         _ => Vec::new(),
     };
     let hash = served.as_ref().map(|s| record_hash(&s.record));
@@ -2382,10 +2414,8 @@ fn served_device(
     ServedDevice {
         device_id: device_id.to_owned(),
         record_kind,
-        source_device_id: served
-            .as_ref()
-            .filter(|_| record_kind == "other")
-            .and_then(|s| s.source_device_id.clone()),
+        source_device_id: source_id,
+        source_trimmed: source_trim.is_some(),
         record_count: served.as_ref().and_then(|s| record_count(&s.record)),
         updated_at: served.as_ref().map(|s| s.updated_at),
         record_hash: hash,
@@ -2506,7 +2536,7 @@ async fn served_devices(
             served_device(
                 &basis,
                 id,
-                trims.iter().find(|t| &t.device_id == id),
+                &trims.iter().collect::<Vec<_>>(),
                 exclusions
                     .iter()
                     .any(|x| x.employee_id == employee_id && &x.device_id == id),

@@ -1216,6 +1216,14 @@ impl VeinTemplatesRepository for FakeRepo {
             .collect())
     }
 
+    async fn record_trims_of_tenant(
+        &self,
+        _tenant_id: Uuid,
+    ) -> Result<Vec<RecordTrimRow>, DbError> {
+        self.check_exclusion("record_trims_of_tenant")?;
+        Ok(self.trims.lock().unwrap().clone())
+    }
+
     async fn record_trims_of_employee(
         &self,
         _tenant_id: Uuid,
@@ -3357,7 +3365,7 @@ async fn study_check_keep_checks_the_input_and_errors() {
     repo.history.lock().unwrap().clear();
     // DB エラーは 500 (読めなければ足さない)
     for method in [
-        "record_trims_on_device",
+        "record_trims_of_tenant",
         "list_device_record_history",
         "append_device_record_history",
     ] {
@@ -6819,7 +6827,7 @@ async fn rotate_keeps_the_trimmed_record_while_it_is_in_effect() {
     repo.fail_exclusion_methods
         .lock()
         .unwrap()
-        .push("record_trims_on_device");
+        .push("record_trims_of_tenant");
     let (status, _) = rotate(
         &repo,
         b,
@@ -6859,7 +6867,7 @@ async fn auth_shot_is_judged_against_the_trimmed_record_of_that_device() {
     repo.fail_exclusion_methods
         .lock()
         .unwrap()
-        .push("record_trims_on_device");
+        .push("record_trims_of_tenant");
     let (status, _) = post_shot(&repo, shot_body(b, &record_shot(99))).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
 }
@@ -8433,4 +8441,95 @@ async fn sync_report_checks_the_input() {
             .0,
         StatusCode::INTERNAL_SERVER_ERROR
     );
+}
+
+/// 引き継ぎ元の端末の印 (本を抜いた記録) は、引き継いでいる端末にも抜いた後の形で配る。
+/// 印が revert されれば元の記録に戻り、引き継ぎ先自身の印はそちらが優先
+#[tokio::test]
+async fn an_inherited_record_follows_the_trim_of_the_source_device() {
+    let repo = Arc::new(FakeRepo::default());
+    let id = approved_module(
+        &repo,
+        "山田",
+        &template_of_seeds(&[7, 7, 7, 7, 7, 7]),
+        Some("kiosk-1"),
+    );
+    // kiosk-3 が撮った新しい記録 (6 本) を、kiosk-9 は引き継ぐ。kiosk-2 の古い記録は引き継ぎ元にならない
+    add_device_record(
+        &repo,
+        id,
+        "kiosk-2",
+        &template_of_seeds(&[7, 7, 7, 7, 7]),
+        150,
+    );
+    add_device_record(
+        &repo,
+        id,
+        "kiosk-3",
+        &template_of_seeds(&[7, 7, 7, 7, 7, 8]),
+        200,
+    );
+    let raw = template_of_seeds(&[7, 7, 7, 7, 7, 8]);
+    let record_of = |v: &Value| v["templates"][0]["record"].clone();
+
+    // 印が無い間は元の記録のまま引き継ぐ。served-devices の欄は出さない
+    let (_, v) = get_modules_as(&repo, b"kiosk-9").await;
+    assert_eq!(record_of(&v), json!(raw));
+    let (_, sv) = served(&repo, id, "device_ids=kiosk-9").await;
+    assert!(device_of(&sv, "kiosk-9").get("source_trimmed").is_none());
+
+    // kiosk-3 で 6 本目を抜く。引き継ぎ元が印を持つので、kiosk-9 にも抜いた後の記録が配られる
+    let (status, t) = trim(&repo, id, "kiosk-3", json!([5])).await;
+    assert_eq!(status, StatusCode::OK, "{t}");
+    let trimmed = repo.trims.lock().unwrap()[0].trimmed_record.clone();
+    assert_eq!(count_of(&trimmed), 5);
+    let (_, v) = get_modules_as(&repo, b"kiosk-9").await;
+    assert_eq!(record_of(&v), json!(trimmed));
+    // 引き継ぎ (other) のまま。印の端末のように trimmed とは言わない
+    assert_eq!(v["templates"][0]["source"], "other");
+    assert_eq!(v["templates"][0]["source_device_id"], "kiosk-3");
+    assert_eq!(v["templates"][0].get("record_kind"), None);
+    // その端末で抜いた記録にしている一覧には、引き継ぎ先は入れない
+    assert_eq!(v["trimmed_employee_ids"], json!([]));
+    let (_, one) = get_modules_query(&repo, b"kiosk-9", &format!("employee_id={id}")).await;
+    assert_eq!(one["trimmed"], json!(false));
+    // 印を持つ端末自身は印 (trimmed)
+    let (_, v3) = get_modules_as(&repo, b"kiosk-3").await;
+    assert_eq!(v3["templates"][0]["record_kind"], "trimmed");
+    // 印の無い自分の記録を持つ端末 (kiosk-2) は影響を受けない
+    let (_, v2) = get_modules_as(&repo, b"kiosk-2").await;
+    assert_eq!(v2["templates"][0]["source"], "own");
+    assert_eq!(
+        v2["templates"][0]["record"],
+        template_of_seeds(&[7, 7, 7, 7, 7])
+    );
+
+    // served-devices: 引き継ぎ先は other のまま、引き継ぎ元の印が効いていると分かる (外した本・枚数)
+    let (_, sv) = served(&repo, id, "device_ids=kiosk-9").await;
+    let d = device_of(&sv, "kiosk-9");
+    assert_eq!(d["record_kind"], "other");
+    assert_eq!(d["source_device_id"], "kiosk-3");
+    assert_eq!(d["source_trimmed"], json!(true));
+    assert_eq!(d["removed_indexes"], json!([5]));
+    assert_eq!(d["record_count"], json!(5));
+    assert_eq!(device_of(&sv, "kiosk-3")["record_kind"], "trimmed");
+    assert!(device_of(&sv, "kiosk-3").get("source_trimmed").is_none());
+
+    // 引き継ぎ先自身の印が優先 (kiosk-9 で 1 本目を抜く。元は引き継ぎ元の元の記録 6 本)
+    let (status, t) = trim(&repo, id, "kiosk-9", json!([0])).await;
+    assert_eq!(status, StatusCode::OK, "{t}");
+    let (_, v) = get_modules_as(&repo, b"kiosk-9").await;
+    assert_eq!(v["templates"][0]["record_kind"], "trimmed");
+    assert_ne!(record_of(&v), json!(trimmed));
+    let (_, sv) = served(&repo, id, "device_ids=kiosk-9").await;
+    assert_eq!(device_of(&sv, "kiosk-9")["record_kind"], "trimmed");
+    assert!(device_of(&sv, "kiosk-9").get("source_trimmed").is_none());
+
+    // 印を戻す (revert) と元の記録に戻る
+    repo.trims.lock().unwrap().clear();
+    let (_, v) = get_modules_as(&repo, b"kiosk-9").await;
+    assert_eq!(record_of(&v), json!(raw));
+    let (_, sv) = served(&repo, id, "device_ids=kiosk-9").await;
+    assert!(device_of(&sv, "kiosk-9").get("source_trimmed").is_none());
+    assert_eq!(device_of(&sv, "kiosk-9")["removed_indexes"], json!([]));
 }

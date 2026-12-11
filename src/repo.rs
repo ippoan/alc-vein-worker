@@ -621,6 +621,11 @@ impl VeinTemplatesRepository for WorkerVeinTemplatesRepository {
         self.timed(self.inner.list_record_trims(tenant_id)).await
     }
 
+    async fn record_trims_of_tenant(&self, tenant_id: Uuid) -> Result<Vec<RecordTrimRow>, DbError> {
+        self.timed(self.inner.record_trims_of_tenant(tenant_id))
+            .await
+    }
+
     async fn record_trims_of_employee(
         &self,
         tenant_id: Uuid,
