@@ -100,12 +100,13 @@ pub fn logic_version_top10() -> String {
 
 /// 撮影の暗号化・復号の鍵が要る口か (worker が Secrets Store から鍵を取るかどうかの判定)。
 /// 他の口の待ち時間を増やさないよう、撮影を書く・判定し直す口と、登録の報告 (失敗の撮影を暗号化して R2 に置く。
-/// [`crate::enroll_trail`]) のときだけ取る。
+/// [`crate::enroll_trail`]) と、診断の結果 (置くときに暗号化し、読むときに復号する。[`crate::diagnosis_trail`]) のときだけ取る。
 pub fn needs_key(method: &str, path: &str) -> bool {
-    method == "POST"
+    (method == "POST"
         && (path.ends_with("/vein/auth-shots")
             || path.ends_with("/vein/auth-shots/rejudge")
-            || path.ends_with("/vein/enroll-reports"))
+            || path.ends_with("/vein/enroll-reports")))
+        || (matches!(method, "POST" | "GET") && path.ends_with("/vein/diagnosis-reports"))
 }
 
 pub fn router() -> Router<VeinState> {
