@@ -12,7 +12,11 @@
 //!   `other_device`)。テナントは呼び出し元のもの。診断が無い 404・24 時間より古い 410・鍵か置き場が無い 503 ([`find_run`])
 //! - 置き換え前の記録 = 診断を送った端末に配っている記録 (`POST /vein/verify-shot` の `detail` と同じ選び方)。無ければ 409
 //!   `no_approved_module_record`
-//! - 計算は [`propose`]。提案が無ければ dry run は 200 `{proposal: null, reason}`、実行は 409 `no_proposal`
+//! - 計算は [`propose`]。dry run は 200 `{proposal, reason?, weak_index?, weak_stats?, entries?}`: 提案が無ければ `proposal: null` と
+//!   `reason`。弱い枚 (`weak_index`・`weak_stats`) と 6 枚それぞれの数 (`entries` = `[{index, passes, coarse_median}]`、弱い枚を
+//!   選んだ数そのもの) は、**提案の有無にかかわらず**、弱い枚を選べたとき (`too_few_shots` 以外) に付ける (「弱い 1 枚を調べる」で
+//!   入れられる撮影が無くても、どの枚が弱いかは見せるため)。`proposal` の中の `weak_index`・`weak_stats` は互換のため残す。
+//!   実行は提案が無ければ 409 `no_proposal`
 //! - 実行 (`dry_run: false`) は計算をもう一度して、組んだ記録を登録と同じ判定にかけ、新しい世代 (端末 = 診断を送った端末) を作る。
 //!   200 `{generation_state: approved|pending, generation, generation_id, weak_index, pick_shot_n, before, after, auto_approve_blocked?}`
 //!
@@ -69,6 +73,29 @@ pub struct WeakStats {
     pub coarse_median: Option<u32>,
 }
 
+/// 記録の 1 枚の数 (弱い枚を選ぶのに使った数そのもの)。`index` は記録の中の位置 (0 始まり)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct EntryStats {
+    pub index: usize,
+    pub passes: usize,
+    pub coarse_median: Option<u32>,
+}
+
+/// 弱い枚と、それを選んだ各枚の数。提案の有無にかかわらず dry run の応答に付ける
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Weakness {
+    pub weak_index: usize,
+    pub weak_stats: WeakStats,
+    pub entries: Vec<EntryStats>,
+}
+
+/// [`propose`] の結果: 弱い枚 (必ず在る) と、置き換えの提案 (無ければその理由)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Assessment {
+    pub weakness: Weakness,
+    pub proposal: Result<Proposal, &'static str>,
+}
+
 /// 1 回ごとの、記録の全体との照合の前後 (入れる撮影の回は除く)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct ShotChange {
@@ -119,8 +146,9 @@ fn passed(score: Option<EntryScore>) -> bool {
 ///    記録の全体と照合し直す (`POST /vein/verify-shot` の判定と同じ)。合格した回が最多、同数なら粗い比較の中央値が最小の撮影
 /// 4. 3 の撮影で、置き換え前の記録 (同じ回) より合格が増えなければ `no_improvement`
 ///
-/// 撮れた回が 2 本未満なら `too_few_shots`、記録が読めなければ `unreadable_record`。
-pub fn propose(record: &str, shots: &[Shot]) -> Result<Proposal, &'static str> {
+/// 撮れた回が 2 本未満なら `too_few_shots`、記録が読めなければ `unreadable_record` (この 2 つだけは弱い枚も選ばない)。
+/// 2・4 で提案が無くても、1 の弱い枚 ([`Assessment::weakness`]) は返す。
+pub fn propose(record: &str, shots: &[Shot]) -> Result<Assessment, &'static str> {
     let charas = STANDARD
         .decode(record)
         .ok()
@@ -150,9 +178,35 @@ pub fn propose(record: &str, shots: &[Shot]) -> Result<Proposal, &'static str> {
             (s.passes, Reverse(s.coarse_median.unwrap_or(u32::MAX)))
         })
         .unwrap_or_default();
+    let weakness = Weakness {
+        weak_index,
+        weak_stats: stats[weak_index],
+        entries: stats
+            .iter()
+            .enumerate()
+            .map(|(index, s)| EntryStats {
+                index,
+                passes: s.passes,
+                coarse_median: s.coarse_median,
+            })
+            .collect(),
+    };
+    let proposal = replacement(record, shots, &charas, &singles, &stats, weak_index);
+    Ok(Assessment { weakness, proposal })
+}
+
+/// [`propose`] の 2〜4 (弱い枚 `weak_index` を選んだ後の、入れてよい撮影・入れる撮影・前後の比べ)
+fn replacement(
+    record: &str,
+    shots: &[Shot],
+    charas: &[impl AsRef<[u8]>],
+    singles: &[Option<String>],
+    stats: &[WeakStats],
+    weak_index: usize,
+) -> Result<Proposal, &'static str> {
     let kept: Vec<Vec<u8>> = (0..charas.len())
         .filter(|&i| i != weak_index)
-        .map(|i| charas[i].to_vec())
+        .map(|i| charas[i].as_ref().to_vec())
         .collect();
     let kept_singles: Vec<Option<&str>> = (0..singles.len())
         .filter(|&i| i != weak_index)
@@ -273,17 +327,28 @@ pub(crate) async fn replace(
         .ok_or_else(|| {
             no_approved_module_record("配っている記録が在る乗務員だけ、記録を置き換えられます")
         })?;
-    let proposal = match propose(&record, &shots) {
+    let assessment = match propose(&record, &shots) {
         Err(UNREADABLE_RECORD) => return Err(unreadable_record()),
         other => other,
     };
     if body.dry_run {
-        return Ok(Json(match proposal {
-            Ok(p) => json!({ "proposal": p }),
+        return Ok(Json(match assessment {
+            Ok(Assessment { weakness, proposal }) => {
+                let mut out = json!({
+                    "proposal": proposal.as_ref().ok(),
+                    "weak_index": weakness.weak_index,
+                    "weak_stats": weakness.weak_stats,
+                    "entries": weakness.entries,
+                });
+                if let Err(reason) = proposal {
+                    out["reason"] = json!(reason);
+                }
+                out
+            }
             Err(reason) => json!({ "proposal": null, "reason": reason }),
         }));
     }
-    let p = proposal.map_err(|reason| {
+    let p = assessment.and_then(|a| a.proposal).map_err(|reason| {
         (
             StatusCode::CONFLICT,
             Json(json!({ "error": "no_proposal", "reason": reason })),
