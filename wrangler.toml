@@ -71,6 +71,14 @@ binding = "AUTH_DEVICE_LABELS"
 service = "auth-worker"
 entrypoint = "DeviceLabelsEntrypoint"
 
+# 登録の失敗の跡 (crates/alc-vein/src/enroll_trail.rs、binding の包みは src/trail.rs。Refs ippoan/alc-app-s3#390)。
+# 失敗の報告を撮影 (SSO_ENCRYPTION_KEY で暗号化) ごと prefix vein-enroll-trail/ に置き、bucket の lifecycle が 1 日で消す。
+# bucket は cf-alc-recorder の crash_log と共用 (prefix とテナントで分かれる)。binding は env に継承されないので staging にも下で書く
+# ★ この表は [build] より後・[env.staging] より前に置く (scripts/check-exposure-test.sh の陰性対照)
+[[r2_buckets]]
+binding = "ENROLL_TRAIL"
+bucket_name = "alc-crash-logs"
+
 # staging: DB は一時的に (ippoan/rust-alc-api#695) 運用者の Linux 機の docker (container/ の image、127.0.0.1:6432) に置き、
 # Workers VPC の binding VEIN_DB_VPC (VPC Service 型) から既存の Tunnel 経由で繋ぐ (src/db.rs)。
 # VEIN_DB_VPC を外して deploy すると、下の Container 経路 (fallback) に戻る:
@@ -133,6 +141,11 @@ class_name = "VeinDb"
 [[env.staging.migrations]]
 tag = "v1"
 new_sqlite_classes = ["VeinDb"]
+
+# 登録の失敗の跡 (トップレベルの [[r2_buckets]] と同じ。recorder の staging と同じく本番と同じ bucket を共用する。テナントで分かれる)
+[[env.staging.r2_buckets]]
+binding = "ENROLL_TRAIL"
+bucket_name = "alc-crash-logs"
 
 # ローカル (tests/run-local.sh・tests/bench-local.sh の `wrangler dev --env local`) 専用。deploy しない。
 # Hyperdrive の binding を持たない (binding は env に継承されない) ので、src/db.rs は文字列 DATABASE_URL の段で繋ぐ。

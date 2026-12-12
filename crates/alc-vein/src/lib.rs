@@ -15,12 +15,14 @@
 //! - 覚えから選ぶ入れ替え ([`refine`]): モジュールの覚えから本人の件を選び、端末に配る記録の弱い本と入れ替える
 //! - 日報メール ([`report`]): 毎朝の「指静脈の日報」(定時実行とテスト送信の口)
 //! - 登録の結果のメール ([`enroll_report`]): 登録が終わった端末が送る結果 (`POST /vein/enroll-reports`) を管理者へ 1 通 (`vein_enroll_reports` にも保存し、認証の一覧 [`auth_log`] に出す)
+//! - 登録の失敗の跡 ([`enroll_trail`]): 失敗の報告を撮影 (暗号化) ごと R2 に 24 時間置き、`GET /vein/enroll-reports` で読む
 //! - 日報の照合・覚えの確かめの節 ([`report_events`]): 端末が送る照合 1 回ごとの記録 (`POST /vein/match-events`) の集計と文面
 
 pub mod auth_log;
 pub mod auth_shots;
 pub mod capture_mark_alert;
 pub mod enroll_report;
+pub mod enroll_trail;
 pub mod generations;
 pub mod matcher;
 pub mod mismatch_alert;
@@ -48,4 +50,6 @@ pub struct VeinState {
     /// 日報・重複の知らせに出す端末名の引き手 (Worker では auth-worker の `DeviceLabelsEntrypoint` の RPC。本番だけ)。
     /// 無ければ代わりの名 ([`report::device_name`])
     pub labels: Option<report::SharedDeviceLabels>,
+    /// 登録の失敗の跡の置き場 (Worker では R2 の binding `ENROLL_TRAIL`)。無ければ置かず、`GET /vein/enroll-reports` は 503
+    pub enroll_trail: Option<enroll_trail::SharedTrailStore>,
 }

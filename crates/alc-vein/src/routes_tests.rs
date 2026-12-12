@@ -114,6 +114,8 @@ struct FakeRepo {
     consents: Mutex<Vec<(Uuid, String, Option<String>)>>,
     /// 「同意がまだの人」から外した社員 (乗務員, 外した管理者)。外した順
     consent_exclusions: Mutex<Vec<(Uuid, Uuid)>>,
+    /// 登録の失敗の跡の置き場 (R2 の偽物。無ければ置かない)
+    trail: Mutex<Option<crate::enroll_trail::SharedTrailStore>>,
 }
 
 /// 保存した登録の結果の行 (テナント, 端末, 報告, 保存時刻)
@@ -1618,6 +1620,7 @@ async fn call_full(
         auth_shot_key: (!repo.no_key.load(Ordering::SeqCst)).then(|| TEST_KEY.to_string()),
         mailer: repo.mailer.lock().unwrap().clone(),
         labels: repo.labels.lock().unwrap().clone(),
+        enroll_trail: repo.trail.lock().unwrap().clone(),
     };
     let mut app = tenant_router()
         .with_state(state)
@@ -3659,6 +3662,9 @@ fn needs_key_only_for_the_shot_writing_paths() {
         ("GET", "/vein/auth-shots/rejudge", false),
         ("POST", "/vein/identify", false),
         ("POST", "/vein/templates/x/module/devices/rotate", false),
+        ("POST", "/vein/enroll-reports", true),
+        ("POST", "/api/vein/enroll-reports", true),
+        ("GET", "/api/vein/enroll-reports", false),
     ] {
         assert_eq!(auth_shots::needs_key(method, path), want, "{method} {path}");
     }
@@ -5431,6 +5437,7 @@ async fn daily_report_send_marks_the_subject_and_counts() {
         auth_shot_key: None,
         mailer: repo.mailer.lock().unwrap().clone(),
         labels: repo.labels.lock().unwrap().clone(),
+        enroll_trail: repo.trail.lock().unwrap().clone(),
     };
     let app = tenant_router()
         .with_state(state)
@@ -9559,4 +9566,477 @@ async fn growing_starts_from_the_generation_served_to_that_device() {
     // kiosk-2 の照合: 本が満杯なので育たない
     let (_, v) = study_keep(&repo, id, b"kiosk-2", &study).await;
     assert!(v.get("grown").is_none(), "{v}");
+}
+
+// ---- 登録の失敗の跡 (R2 に 24 時間。crate::enroll_trail、Refs ippoan/alc-app-s3#390) ----
+
+/// R2 の偽物。`fail` に段の名前 (`put` / `list` / `get`) を入れるとその段が失敗する
+#[derive(Default)]
+struct FakeTrail {
+    objects: Mutex<std::collections::BTreeMap<String, String>>,
+    fail: Mutex<Vec<&'static str>>,
+    /// list には出すが get では無い key (list と get の間に消えた)
+    vanished: Mutex<Vec<String>>,
+}
+
+impl FakeTrail {
+    fn check(&self, step: &'static str) -> Result<(), crate::enroll_trail::TrailError> {
+        if self.fail.lock().unwrap().contains(&step) {
+            Err(crate::enroll_trail::TrailError(step))
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl crate::enroll_trail::TrailStore for FakeTrail {
+    fn put(
+        &self,
+        key: String,
+        body: String,
+    ) -> futures_util::future::BoxFuture<'_, Result<(), crate::enroll_trail::TrailError>> {
+        Box::pin(async move {
+            self.check("put")?;
+            self.objects.lock().unwrap().insert(key, body);
+            Ok(())
+        })
+    }
+
+    fn list(
+        &self,
+        prefix: String,
+    ) -> futures_util::future::BoxFuture<'_, Result<Vec<String>, crate::enroll_trail::TrailError>>
+    {
+        Box::pin(async move {
+            self.check("list")?;
+            let mut keys: Vec<String> = self
+                .objects
+                .lock()
+                .unwrap()
+                .keys()
+                .filter(|k| k.starts_with(&prefix))
+                .cloned()
+                .collect();
+            keys.extend(
+                self.vanished
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|k| k.starts_with(&prefix))
+                    .cloned(),
+            );
+            Ok(keys)
+        })
+    }
+
+    fn get(
+        &self,
+        key: String,
+    ) -> futures_util::future::BoxFuture<'_, Result<Option<String>, crate::enroll_trail::TrailError>>
+    {
+        Box::pin(async move {
+            self.check("get")?;
+            Ok(self.objects.lock().unwrap().get(&key).cloned())
+        })
+    }
+}
+
+fn trail_repo() -> (Arc<FakeRepo>, Arc<FakeTrail>) {
+    let (repo, _) = alert_repo();
+    let trail = Arc::new(FakeTrail::default());
+    let shared: crate::enroll_trail::SharedTrailStore = trail.clone();
+    *repo.trail.lock().unwrap() = Some(shared);
+    (repo, trail)
+}
+
+/// 置いた跡 (key, 中身)。古い順
+fn trails(trail: &FakeTrail) -> Vec<(String, Value)> {
+    trail
+        .objects
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(k, v)| (k.clone(), serde_json::from_str(v).unwrap()))
+        .collect()
+}
+
+fn failure_report(me: Uuid) -> Value {
+    json!({
+        "result": "failure", "employee_id": me, "reason": "not_enough", "shots": 10, "kept": 4,
+        "line": "A",
+        "shot_results": [
+            { "n": 1, "verdict": "self" },
+            { "n": 2, "verdict": "other", "rival": rival(me, [1, 2, 3], Some(4)) },
+        ],
+        "near": [{ "shot": 3, "employee_id": me, "scores": [5, 6, 7], "coarse": null }],
+    })
+}
+
+#[tokio::test]
+async fn enroll_report_failure_puts_one_encrypted_trail_in_r2() {
+    let (repo, trail) = trail_repo();
+    let me = repo.add_employee("山田");
+    let run = Uuid::from_u128(0x5eed);
+    let mut body = failure_report(me);
+    body["run_id"] = json!(run);
+    body["shot_images"] = json!([
+        { "n": 1, "shot": record_shot(1) },
+        { "n": 2, "shot": chara_shot(2) },
+    ]);
+    let before = Utc::now().timestamp_millis();
+    let (status, v) = post_enroll_report(&repo, Some(b"alarm-0a1b"), body).await;
+    assert_eq!((status, v["sent"].as_bool()), (StatusCode::OK, Some(true)));
+    // DB とメールは今までどおり
+    assert_eq!(repo.enroll_reports.lock().unwrap().len(), 1);
+    let saved = trails(&trail);
+    assert_eq!(saved.len(), 1);
+    let (key, t) = &saved[0];
+    let prefix = format!("vein-enroll-trail/{}/{me}/", Uuid::nil());
+    let name = key.strip_prefix(&prefix).unwrap();
+    assert_eq!(name.len(), 13 + 1 + 36 + 5, "{name}");
+    assert!(name.ends_with(&format!("-{run}.json")), "{name}");
+    let ms: i64 = name[..13].parse().unwrap();
+    assert!(ms >= before && ms <= Utc::now().timestamp_millis());
+    assert_eq!(t["created_at_ms"], json!(ms));
+    assert_eq!(t["run_id"], json!(run));
+    // 端末の id は保存する形 (alarm:) にそろえる
+    assert_eq!(t["device_id"], json!("alarm:0a1b"));
+    assert_eq!(
+        (
+            &t["reason"],
+            &t["shots"],
+            &t["kept"],
+            &t["line"],
+            &t["outcome"]
+        ),
+        (
+            &json!("not_enough"),
+            &json!(10),
+            &json!(4),
+            &json!("A"),
+            &Value::Null
+        )
+    );
+    assert_eq!(t["shot_results"][1]["rival"]["scores"], json!([1, 2, 3]));
+    assert_eq!(t["near"][0]["shot"], json!(3));
+    assert_eq!(t["near"][0]["employee_id"], json!(me));
+    // 撮影は暗号文だけ。平文は R2 のどこにも無い
+    let raw = trail
+        .objects
+        .lock()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()
+        .clone();
+    assert!(!raw.contains(&record_shot(1)) && !raw.contains(&chara_shot(2)));
+    let enc = t["shot_images_encrypted"].as_str().unwrap();
+    let plain = alc_worker_crypto::secret::decrypt_secret(enc, TEST_KEY).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&plain).unwrap(),
+        json!([{ "n": 1, "shot": record_shot(1) }, { "n": 2, "shot": chara_shot(2) }])
+    );
+    assert!(t.get("shot_images").is_none());
+}
+
+#[tokio::test]
+async fn enroll_report_without_run_id_or_images_still_leaves_a_trail() {
+    // 古い端末の本文 (run_id も shot_images も無い)
+    let (repo, trail) = trail_repo();
+    let me = repo.add_employee("山田");
+    let body = json!({ "result": "failure", "employee_id": me });
+    assert_eq!(
+        post_enroll_report(&repo, None, body).await.0,
+        StatusCode::OK
+    );
+    let saved = trails(&trail);
+    assert_eq!(saved.len(), 1);
+    let (key, t) = &saved[0];
+    let id = &key[key.len() - 36 - 5..key.len() - 5];
+    assert!(Uuid::parse_str(id).is_ok(), "{key}");
+    assert_eq!(t["run_id"], Value::Null);
+    assert_eq!(t["device_id"], Value::Null);
+    assert_eq!(t["shot_images_encrypted"], Value::Null);
+    assert_eq!(t["shot_results"], json!([]));
+}
+
+#[tokio::test]
+async fn enroll_report_success_leaves_no_trail_and_drops_the_images() {
+    let (repo, trail) = trail_repo();
+    let me = repo.add_employee("山田");
+    let body = json!({
+        "result": "success", "employee_id": me, "run_id": Uuid::new_v4(),
+        "shot_images": [{ "n": 1, "shot": record_shot(1) }],
+    });
+    assert_eq!(
+        post_enroll_report(&repo, Some(b"kiosk-1"), body).await.0,
+        StatusCode::OK
+    );
+    assert!(trail.objects.lock().unwrap().is_empty());
+    assert_eq!(repo.enroll_reports.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn enroll_report_without_the_key_drops_the_images_but_keeps_the_scores() {
+    let (repo, trail) = trail_repo();
+    repo.no_key.store(true, Ordering::SeqCst);
+    let me = repo.add_employee("山田");
+    let mut body = failure_report(me);
+    body["shot_images"] = json!([{ "n": 1, "shot": record_shot(1) }]);
+    assert_eq!(
+        post_enroll_report(&repo, None, body).await.0,
+        StatusCode::OK
+    );
+    let saved = trails(&trail);
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].1["shot_images_encrypted"], Value::Null);
+    assert_eq!(saved[0].1["reason"], json!("not_enough"));
+    assert!(!trail
+        .objects
+        .lock()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()
+        .contains(&record_shot(1)));
+}
+
+#[tokio::test]
+async fn enroll_report_drops_broken_images_and_those_over_the_limit() {
+    let (repo, trail) = trail_repo();
+    let me = repo.add_employee("山田");
+    // 1 枚目は base64 でない・2 枚目は形が違う・3 枚目から 22 枚目は良い枚 (上限 20 を超えた 2 枚は捨てる)
+    let mut images = vec![
+        json!({ "n": 0, "shot": "not base64!" }),
+        json!({ "n": 0, "shot": STANDARD.encode([1u8, 2, 3]) }),
+    ];
+    images.extend((0..20).map(|i| json!({ "n": i, "shot": chara_shot(i) })));
+    let mut body = failure_report(me);
+    body["shot_images"] = json!(images);
+    assert_eq!(
+        post_enroll_report(&repo, None, body).await.0,
+        StatusCode::OK
+    );
+    let saved = trails(&trail);
+    let enc = saved[0].1["shot_images_encrypted"].as_str().unwrap();
+    let plain = alc_worker_crypto::secret::decrypt_secret(enc, TEST_KEY).unwrap();
+    let kept: Vec<Value> = serde_json::from_str(&plain).unwrap();
+    // 先頭 20 枚のうち壊れた 2 枚を捨てた 18 枚
+    assert_eq!(kept.len(), 18);
+    assert_eq!(kept[0], json!({ "n": 0, "shot": chara_shot(0) }));
+    assert_eq!(kept[17]["n"], json!(17));
+    // 全部壊れていれば暗号文は null
+    let mut body = failure_report(me);
+    body["shot_images"] = json!([{ "n": 1, "shot": "!!" }]);
+    post_enroll_report(&repo, None, body).await;
+    let saved = trails(&trail);
+    assert_eq!(saved.len(), 2);
+    assert!(saved
+        .iter()
+        .any(|(_, t)| t["shot_images_encrypted"].is_null()));
+}
+
+#[tokio::test]
+async fn enroll_report_put_failure_still_answers_200_and_saves_to_the_db() {
+    let (repo, trail) = trail_repo();
+    trail.fail.lock().unwrap().push("put");
+    let me = repo.add_employee("山田");
+    let (status, v) = post_enroll_report(&repo, Some(b"kiosk-1"), failure_report(me)).await;
+    assert_eq!((status, v["sent"].as_bool()), (StatusCode::OK, Some(true)));
+    assert!(trail.objects.lock().unwrap().is_empty());
+    assert_eq!(repo.enroll_reports.lock().unwrap().len(), 1);
+}
+
+async fn get_trails(
+    repo: &Arc<FakeRepo>,
+    role: Option<&str>,
+    headers: &[(&str, &[u8])],
+    query: &str,
+) -> (StatusCode, Value) {
+    let uri = format!("/vein/enroll-reports{query}");
+    call_full(repo, role, headers, "GET", &uri, Value::Null).await
+}
+
+/// 跡を直に置く (受け取った時刻 `ms`)
+fn put_trail(trail: &FakeTrail, tenant: Uuid, employee: Uuid, ms: i64, images: bool) -> Uuid {
+    let id = Uuid::new_v4();
+    let key = crate::enroll_trail::trail_key(tenant, employee, ms, id);
+    let body = json!({
+        "run_id": id, "created_at_ms": ms, "device_id": "kiosk-1", "reason": "collision",
+        "shots": 3, "kept": 1, "line": null, "outcome": null,
+        "shot_results": [{ "n": 1, "verdict": "ok", "rival": null }], "near": [],
+        "shot_images_encrypted": images.then_some("c2VjcmV0"),
+    });
+    trail.objects.lock().unwrap().insert(key, body.to_string());
+    id
+}
+
+#[tokio::test]
+async fn enroll_trail_list_is_newest_first_within_24_hours_and_hides_the_shots() {
+    let (repo, trail) = trail_repo();
+    let me = Uuid::new_v4();
+    let now = Utc::now().timestamp_millis();
+    let hour = 60 * 60 * 1000;
+    let old = put_trail(&trail, Uuid::nil(), me, now - 25 * hour, true);
+    let a = put_trail(&trail, Uuid::nil(), me, now - 3 * hour, true);
+    let b = put_trail(&trail, Uuid::nil(), me, now - hour, false);
+    // 他のテナント・他の乗務員の跡は出ない
+    put_trail(&trail, Uuid::from_u128(9), me, now, true);
+    put_trail(&trail, Uuid::nil(), Uuid::new_v4(), now, true);
+    let q = format!("?employee_id={me}");
+    let (status, v) = get_trails(&repo, None, &[("x-device-id", b"kiosk-1")], &q).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let reports = v["reports"].as_array().unwrap();
+    let ids: Vec<&Value> = reports.iter().map(|r| &r["run_id"]).collect();
+    assert_eq!(ids, vec![&json!(b), &json!(a)]);
+    assert!(!ids.contains(&&json!(old)));
+    assert_eq!(reports[0]["has_shot_images"], json!(false));
+    assert_eq!(reports[1]["has_shot_images"], json!(true));
+    assert_eq!(reports[1]["reason"], json!("collision"));
+    assert_eq!(
+        reports[1]["shot_results"],
+        json!([{ "n": 1, "verdict": "ok", "rival": null }])
+    );
+    let raw = v.to_string();
+    assert!(!raw.contains("c2VjcmV0") && !raw.contains("shot_images_encrypted"));
+    // limit
+    let q = format!("?employee_id={me}&limit=1");
+    let (_, v) = get_trails(&repo, None, &[("x-device-id", b"kiosk-1")], &q).await;
+    assert_eq!(v["reports"].as_array().unwrap().len(), 1);
+    assert_eq!(v["reports"][0]["run_id"], json!(b));
+}
+
+#[tokio::test]
+async fn enroll_trail_list_skips_broken_vanished_and_stale_objects() {
+    let (repo, trail) = trail_repo();
+    let me = Uuid::new_v4();
+    let now = Utc::now().timestamp_millis();
+    let prefix = format!("vein-enroll-trail/{}/{me}/", Uuid::nil());
+    let good = put_trail(&trail, Uuid::nil(), me, now - 1000, false);
+    {
+        let mut objects = trail.objects.lock().unwrap();
+        // 名前が読めない key・中身が JSON でない・key は新しいのに中身の時刻が 24 時間より古い
+        objects.insert(format!("{prefix}junk.json"), "{}".to_owned());
+        objects.insert(format!("{prefix}{now:013}-x.json"), "not json".to_owned());
+        let stale = json!({
+            "run_id": null, "created_at_ms": 1, "device_id": null, "reason": null, "shots": null,
+            "kept": null, "line": null, "outcome": null, "shot_results": [], "near": [],
+            "shot_images_encrypted": null,
+        });
+        objects.insert(format!("{prefix}{:013}-y.json", now - 1), stale.to_string());
+    }
+    trail
+        .vanished
+        .lock()
+        .unwrap()
+        .push(format!("{prefix}{:013}-z.json", now - 2));
+    let q = format!("?employee_id={me}");
+    let (status, v) = get_trails(&repo, Some("admin"), &[], &q).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["reports"], json!([get_one(&v, good)]));
+}
+
+fn get_one(v: &Value, id: Uuid) -> Value {
+    v["reports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["run_id"] == json!(id))
+        .cloned()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn enroll_trail_list_authorizes_devices_admins_and_developers_only() {
+    let (repo, trail) = trail_repo();
+    let me = Uuid::new_v4();
+    put_trail(&trail, Uuid::nil(), me, Utc::now().timestamp_millis(), true);
+    let q = format!("?employee_id={me}");
+    let one = |v: &Value| v["reports"].as_array().map(Vec::len);
+    // 端末の鍵 (ログイン無し + X-Device-Id)
+    let (status, v) = get_trails(&repo, None, &[("x-device-id", b"kiosk-1")], &q).await;
+    assert_eq!((status, one(&v)), (StatusCode::OK, Some(1)));
+    // 管理者・開発者のログイン
+    let (status, v) = get_trails(&repo, Some("admin"), &[], &q).await;
+    assert_eq!((status, one(&v)), (StatusCode::OK, Some(1)));
+    let dev: &[(&str, &[u8])] = &[("x-user-developer", b"1")];
+    let (status, v) = get_trails(&repo, Some("viewer"), dev, &q).await;
+    assert_eq!((status, one(&v)), (StatusCode::OK, Some(1)));
+    // ブラウザの非管理者 (端末の印を付けても) と、何も無い呼び出しは 403
+    for (role, headers) in [
+        (Some("viewer"), &[][..]),
+        (Some("viewer"), &[("x-device-id", &b"kiosk-1"[..])][..]),
+        (None, &[][..]),
+    ] {
+        let (status, v) = get_trails(&repo, role, headers, &q).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{role:?}");
+        assert!(v.get("reports").is_none());
+    }
+    // 端末の印の形が違えば 422
+    let (status, v) = get_trails(&repo, None, &[("x-device-id", b"bad id!")], &q).await;
+    assert_eq!(
+        (status, &v["error"]),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            &json!("invalid_device_id")
+        )
+    );
+}
+
+#[tokio::test]
+async fn enroll_trail_list_checks_the_query_and_the_store() {
+    let (repo, trail) = trail_repo();
+    let me = Uuid::new_v4();
+    let admin = |q: String| {
+        let repo = repo.clone();
+        async move { get_trails(&repo, Some("admin"), &[], &q).await }
+    };
+    for q in ["".to_owned(), "?employee_id=nope".to_owned()] {
+        let (status, v) = admin(q).await;
+        assert_eq!(
+            (status, &v["error"]),
+            (StatusCode::BAD_REQUEST, &json!("bad_employee_id"))
+        );
+    }
+    for limit in ["0", "51", "x", "-1"] {
+        let (status, v) = admin(format!("?employee_id={me}&limit={limit}")).await;
+        assert_eq!(
+            (status, &v["error"]),
+            (StatusCode::BAD_REQUEST, &json!("bad_limit")),
+            "{limit}"
+        );
+    }
+    // 既定は 10 件・上限 50 件
+    let now = Utc::now().timestamp_millis();
+    for i in 0..12 {
+        put_trail(&trail, Uuid::nil(), me, now - i, false);
+    }
+    let (_, v) = admin(format!("?employee_id={me}")).await;
+    assert_eq!(v["reports"].as_array().unwrap().len(), 10);
+    let (_, v) = admin(format!("?employee_id={me}&limit=50")).await;
+    assert_eq!(v["reports"].as_array().unwrap().len(), 12);
+    // R2 の段の失敗は 500
+    for step in ["list", "get"] {
+        *trail.fail.lock().unwrap() = vec![step];
+        let (status, _) = admin(format!("?employee_id={me}")).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{step}");
+    }
+    // 置き場が無ければ 503 (書く側は何もしない)
+    *repo.trail.lock().unwrap() = None;
+    let (status, v) = admin(format!("?employee_id={me}")).await;
+    assert_eq!(
+        (status, &v["error"]),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!("enroll_trail_unavailable")
+        )
+    );
+    assert_eq!(
+        post_enroll_report(&repo, None, failure_report(me)).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        crate::enroll_trail::TrailError("put").to_string(),
+        "enroll trail put"
+    );
 }

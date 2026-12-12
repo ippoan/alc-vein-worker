@@ -1,10 +1,11 @@
 //! 指静脈の登録が終わったときの結果のメール (成功・失敗とも。Refs ippoan/alc-app#745 #813)。
 //!
 //! 端末が登録の終わりに結果を `POST /vein/enroll-reports` で送ると、日報と同じ宛先 ([`crate::pg::recipients`]) へ 1 通送る。
-//! 保存はしない (メールだけ)。端末は乗務員の ID しか送らず、氏名はここで引く (本人・似ていた相手)。送り手か宛先が無ければ
-//! 送らずに 200 `{sent:false, reason}`。構造は [`crate::mismatch_alert`] に寄せてある。
+//! メールの前に `vein_enroll_reports` へ 1 行保存する (alc-migrations 248。撮影は DB に置かない)。失敗の報告は、撮影を暗号化して
+//! R2 に 24 時間だけ置く ([`crate::enroll_trail`]。Refs ippoan/alc-app-s3#390)。端末は乗務員の ID しか送らず、氏名はここで引く
+//! (本人・似ていた相手)。送り手か宛先が無ければ送らずに 200 `{sent:false, reason}`。構造は [`crate::mismatch_alert`] に寄せてある。
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use chrono::{DateTime, Utc};
@@ -22,7 +23,7 @@ pub const TEXT_MAX: usize = 64;
 pub const INT_MAX: i64 = 100_000;
 
 /// 他の人との点数 (`scores` = s0, s1, s2。`coarse` = 粗い比較。出せなければ `None`)
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Rival {
     pub employee_id: Uuid,
     pub scores: Vec<i64>,
@@ -31,7 +32,7 @@ pub struct Rival {
 }
 
 /// 撮った 1 枚の判定。`verdict` = `ok` / `self` (自分の他の枚と合わない) / `other` (他の人と似ている。`rival` が付く)
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ShotResult {
     pub n: i64,
     pub verdict: String,
@@ -40,7 +41,7 @@ pub struct ShotResult {
 }
 
 /// 規則 A はかすったが厳しい線に届かなかった相手 (参考。抜かない)
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Near {
     pub shot: i64,
     #[serde(flatten)]
@@ -76,6 +77,20 @@ pub struct Report {
     pub shot_results: Vec<ShotResult>,
     #[serde(default)]
     pub near: Vec<Near>,
+    /// 登録 1 回ごとの番号 (端末で作る。古い端末は送らない)
+    #[serde(default)]
+    pub run_id: Option<Uuid>,
+    /// 撮った枚 (失敗のときだけ使い、暗号化して R2 に 24 時間置く。成功のときは捨てる)。既存の撮影回数 `shots` とは別。
+    /// 上限・形の検査は [`crate::enroll_trail`] がして、通らない枚は捨てる (報告は 422 にしない)
+    #[serde(default)]
+    pub shot_images: Option<Vec<EnrollShot>>,
+}
+
+/// 撮った 1 枚 (`n` = 何枚目、`shot` = base64 の生のテンプレートか 0xbdbd の特徴量)
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct EnrollShot {
+    pub n: u8,
+    pub shot: String,
 }
 
 fn int_ok(n: i64) -> bool {
@@ -134,7 +149,7 @@ impl Report {
         ids
     }
 
-    fn succeeded(&self) -> bool {
+    pub(crate) fn succeeded(&self) -> bool {
         self.result == "success"
     }
 }
