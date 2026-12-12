@@ -4761,6 +4761,220 @@ async fn verify_shot_matches_only_the_named_person_and_saves_nothing() {
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
 }
 
+/// `POST /vein/verify-shot` を本体 `body` と追加のヘッダーで叩く。
+async fn verify_shot_body(
+    repo: &Arc<FakeRepo>,
+    headers: &[(&str, &[u8])],
+    body: Value,
+) -> (StatusCode, Value) {
+    call_full(repo, None, headers, "POST", "/vein/verify-shot", body).await
+}
+
+#[tokio::test]
+async fn verify_shot_without_detail_answers_exactly_as_before() {
+    let repo = Arc::new(FakeRepo::default());
+    let id = enrolled_7(&repo);
+    approved_module(
+        &repo,
+        "他人",
+        &template_of_seeds(&[99, 99, 99]),
+        Some("kiosk-1"),
+    );
+    for shot in [chara_shot(7), chara_shot(99), record_shot(7)] {
+        let (_, plain) = verify_shot(&repo, id, &shot).await;
+        // 欄は今までの 4 つだけ
+        let mut keys: Vec<&String> = plain.as_object().unwrap().keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["coarse", "matched", "rule", "scores"], "{plain}");
+        // detail: false も省略と 1 バイトも違わない。端末の印は読まない (壊れた印でも 422 にしない)
+        for headers in [
+            &[][..],
+            &[KIOSK][..],
+            &[("x-device-id", &b"bad id!"[..])][..],
+        ] {
+            let (status, v) = verify_shot_body(
+                &repo,
+                headers,
+                json!({ "employee_id": id, "shot": shot, "detail": false }),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(v.to_string(), plain.to_string());
+        }
+    }
+    assert!(repo.shots.lock().unwrap().is_empty());
+    assert!(repo.judgments.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn verify_shot_detail_breaks_down_each_entry_and_the_top10_without_saving() {
+    let repo = Arc::new(FakeRepo::default());
+    // 本人の記録の 3 枚目だけ別の指 (99)。他人は誰とも重ならない 55 の指 (本人の記録に 55 の枚を入れない:
+    // 入れると 55 の撮影で本人と他人が同点になり、順位が乗務員の ID (乱数) の順で決まってしまう)
+    let me = approved_module(
+        &repo,
+        "山田",
+        &template_of_seeds(&[7, 7, 99]),
+        Some("kiosk-1"),
+    );
+    let other = approved_module(
+        &repo,
+        "他人",
+        &template_of_seeds(&[55, 55, 55]),
+        Some("kiosk-1"),
+    );
+    let gens_before = repo.gens.lock().unwrap().len();
+    let detail = |shot: String, headers: &'static [(&'static str, &'static [u8])]| {
+        let repo = repo.clone();
+        async move {
+            verify_shot_body(
+                &repo,
+                headers,
+                json!({ "employee_id": me, "shot": shot, "detail": true }),
+            )
+            .await
+        }
+    };
+
+    // 本人の指: 3 枚に分けた結果。1・2 枚目は合格、3 枚目 (別の指) は落ちる。top10 の 1 位は本人
+    let (status, v) = detail(chara_shot(7), &[KIOSK]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["matched"], true);
+    assert_eq!(v["logic_version"], auth_shots::logic_version());
+    let entries = v["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 3, "{v}");
+    let pass: Vec<&Value> = entries.iter().map(|e| &e["pass"]).collect();
+    assert_eq!(pass, [&json!(true), &json!(true), &json!(false)]);
+    for (i, e) in entries.iter().enumerate() {
+        assert_eq!(e["index"], i);
+        assert_eq!(e["scores"].as_array().unwrap().len(), 3);
+        assert!(e["verified"].is_boolean());
+        let shift = e["shift"].as_object().unwrap();
+        let mut keys: Vec<&String> = shift.keys().collect();
+        keys.sort();
+        assert_eq!(keys, ["dx", "dy", "overlap", "overlap0"]);
+    }
+    assert_eq!(
+        (&entries[0]["rule"], &entries[0]["coarse"]),
+        (&json!("A"), &json!(0))
+    );
+    let top10 = &v["top10"];
+    assert_eq!(top10["result"], "match");
+    assert_eq!(top10["error"], Value::Null);
+    assert_eq!(top10["logic_version"], auth_shots::logic_version_top10());
+    let first = &top10["candidates"][0];
+    assert_eq!(
+        (
+            &first["rank"],
+            &first["employee_id"],
+            &first["is_self"],
+            &first["matched"]
+        ),
+        (&json!(1), &json!(me), &json!(true), &json!(true))
+    );
+    assert!(first["scores"].is_array() && first["coarse"].is_number() && first["rule"].is_string());
+
+    // 他人の記録しか近くない撮影: 1 位が他人 (is_self: false) に入れ替わり、本人は 2 位
+    let (_, v) = detail(chara_shot(55), &[KIOSK]).await;
+    assert_eq!(v["top10"]["result"], "match", "{v}");
+    let candidates = v["top10"]["candidates"].as_array().unwrap();
+    assert_eq!(
+        (
+            &candidates[0]["employee_id"],
+            &candidates[0]["is_self"],
+            &candidates[0]["matched"]
+        ),
+        (&json!(other), &json!(false), &json!(true)),
+        "{v}"
+    );
+    let mine = candidates.iter().find(|c| c["is_self"] == true).unwrap();
+    assert_eq!(
+        (&mine["employee_id"], &mine["rank"], &mine["matched"]),
+        (&json!(me), &json!(2), &json!(false))
+    );
+    // 同点ではない (順位が乗務員の ID の順に頼らない)
+    assert!(
+        mine["coarse"].as_u64() > candidates[0]["coarse"].as_u64(),
+        "{v}"
+    );
+    assert_eq!(
+        candidates.iter().filter(|c| c["is_self"] == true).count(),
+        1
+    );
+
+    // 端末が分からない (ブラウザ): 全体の最新の記録で同じように分ける
+    let (status, v) = detail(chara_shot(7), &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["entries"].as_array().unwrap().len(), 3);
+    assert_eq!(v["top10"]["candidates"].as_array().unwrap().len(), 2);
+
+    // 氏名・撮影・記録は返さない
+    let text = v.to_string();
+    assert!(!text.contains("山田") && !text.contains("他人"), "{text}");
+    assert!(!text.contains(&chara_shot(7)) && !text.contains(&template_of_seeds(&[7, 7, 99])));
+
+    // 読めない撮影: 枚ごとの点数は null、top10 は error
+    let mut chara_like = vec![0xbd, 0xbd];
+    chara_like.resize(0x448, 0);
+    let (status, v) = detail(STANDARD.encode(chara_like), &[KIOSK]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["matched"], false);
+    let entries = v["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 3);
+    assert_eq!(
+        (
+            &entries[0]["scores"],
+            &entries[0]["pass"],
+            &entries[0]["shift"]
+        ),
+        (&Value::Null, &json!(false), &Value::Null)
+    );
+    assert_eq!(
+        (&v["top10"]["result"], &v["top10"]["error"]),
+        (&json!("error"), &json!("unreadable_shot"))
+    );
+
+    // 何も書かない (認証ログの撮影・判定・世代)
+    assert!(repo.shots.lock().unwrap().is_empty());
+    assert!(repo.judgments.lock().unwrap().is_empty());
+    assert_eq!(repo.gens.lock().unwrap().len(), gens_before);
+}
+
+#[tokio::test]
+async fn verify_shot_detail_without_records_and_its_errors() {
+    let repo = Arc::new(FakeRepo::default());
+    // 誰も記録を持たない: 枚は無く、top10 は no_approved_record
+    let nobody = Uuid::new_v4();
+    let body = json!({ "employee_id": nobody, "shot": chara_shot(7), "detail": true });
+    let (status, v) = verify_shot_body(&repo, &[KIOSK], body.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["entries"], json!([]));
+    assert_eq!(
+        v["top10"],
+        json!({
+            "result": "error",
+            "error": "no_approved_record",
+            "logic_version": auth_shots::logic_version_top10(),
+            "candidates": [],
+        })
+    );
+    // 本人の記録が無くても、他の人は並ぶ (is_self は無い)
+    enrolled_7(&repo);
+    let (_, v) = verify_shot_body(&repo, &[KIOSK], body.clone()).await;
+    assert_eq!(v["entries"], json!([]));
+    assert_eq!(v["top10"]["candidates"][0]["is_self"], false);
+    // detail のときだけ端末の印を読む: 壊れた印は 422
+    let (status, v) = verify_shot_body(&repo, &[("x-device-id", b"bad id!")], body.clone()).await;
+    assert_eq!(
+        (status, v["error"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid_device_id"))
+    );
+    // 配る世代の読み込みの失敗は 500
+    repo.fail_gen.lock().unwrap().push("servable_generations");
+    let (status, _) = verify_shot_body(&repo, &[KIOSK], body).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+}
+
 #[tokio::test]
 async fn auth_shot_keeps_the_layer_columns_and_lists_them() {
     let repo = Arc::new(FakeRepo::default());
