@@ -100,13 +100,15 @@ pub fn logic_version_top10() -> String {
 
 /// 撮影の暗号化・復号の鍵が要る口か (worker が Secrets Store から鍵を取るかどうかの判定)。
 /// 他の口の待ち時間を増やさないよう、撮影を書く・判定し直す口と、登録の報告 (失敗の撮影を暗号化して R2 に置く。
-/// [`crate::enroll_trail`]) と、診断の結果 (置くときに暗号化し、読むときに復号する。[`crate::diagnosis_trail`]) のときだけ取る。
+/// [`crate::enroll_trail`]) と、診断の結果 (置くときに暗号化し、読むときに復号する。[`crate::diagnosis_trail`]) と、
+/// 診断の撮影で記録の弱い 1 枚を置き換える口 (撮影を復号する。[`crate::record_replace`]) のときだけ取る。
 pub fn needs_key(method: &str, path: &str) -> bool {
     (method == "POST"
         && (path.ends_with("/vein/auth-shots")
             || path.ends_with("/vein/auth-shots/rejudge")
             || path.ends_with("/vein/enroll-reports")))
         || (matches!(method, "POST" | "GET") && path.ends_with("/vein/diagnosis-reports"))
+        || (method == "POST" && path.ends_with("/vein/diagnosis-reports/replace"))
 }
 
 pub fn router() -> Router<VeinState> {
@@ -596,36 +598,24 @@ pub fn entry_scores(record_b64: &str, partner_b64: Option<&str>) -> Option<Vec<E
         .decode(record_b64)
         .ok()
         .and_then(|t| template_to_charas(&t).ok())?;
-    let singles: Vec<Option<String>> = charas
-        .iter()
-        .map(|c| crate::matcher::enroll_template(&[c.to_vec()]).ok())
-        .collect();
+    let singles = singles_of(&charas);
     let out = charas
         .iter()
         .enumerate()
         .map(|(i, c)| {
             let shot = (ShotKind::Chara, c.to_vec());
-            let score = |record: &str| {
-                verify(record, &shot).ok().map(|(v, coarse)| EntryScore {
-                    scores: v.scores,
-                    pass: passes(&v, coarse),
-                    coarse,
-                    verified: v.verified,
-                    rule: v.rule_name(),
-                })
-            };
             let best = singles
                 .iter()
                 .enumerate()
                 .filter(|(j, _)| *j != i)
                 .filter_map(|(_, single)| {
                     let single = single.as_deref()?;
-                    score(single).map(|e| (e, single))
+                    score_of(single, &shot).map(|e| (e, single))
                 })
                 .max_by_key(|(e, _)| (e.pass, e.scores.iter().map(|&x| u32::from(x)).sum::<u32>()));
             let self_best = best.map(|(e, _)| e);
             let self_shift = best.and_then(|(_, single)| best_shot_shift(single, &shot));
-            let partner = partner_b64.and_then(score);
+            let partner = partner_b64.and_then(|p| score_of(p, &shot));
             let suggested = partner.is_some_and(|p| p.pass) && !self_best.is_some_and(|e| e.pass);
             EntryScores {
                 index: i,
@@ -637,6 +627,32 @@ pub fn entry_scores(record_b64: &str, partner_b64: Option<&str>) -> Option<Vec<E
         })
         .collect();
     Some(out)
+}
+
+/// 記録の件 `charas` を 1 本ずつ単独の記録 ([`crate::matcher::enroll_template`]) にしたもの (組めない本は `None`)。
+/// 本どうし・撮影と本の 1:1 の比べ ([`entry_scores`]・[`shot_entries`]・[`crate::record_replace`]) が同じ組み方を使う
+pub(crate) fn singles_of<C: AsRef<[u8]>>(charas: &[C]) -> Vec<Option<String>> {
+    charas
+        .iter()
+        .map(|c| crate::matcher::enroll_template(&[c.as_ref().to_vec()]).ok())
+        .collect()
+}
+
+/// 記録 `record_b64` と撮影の 1:1 の点数 (`chara_verify` と粗い比較、合格 [`passes`] か)。比べられなければ `None`。
+/// 記録の全体との比べ (`POST /vein/verify-shot` の判定) にも、単独の記録にした 1 本との比べにも使う
+pub(crate) fn score_of(record_b64: &str, shot: &(ShotKind, Vec<u8>)) -> Option<EntryScore> {
+    verify(record_b64, shot).ok().map(|(v, coarse)| EntryScore {
+        scores: v.scores,
+        pass: passes(&v, coarse),
+        coarse,
+        verified: v.verified,
+        rule: v.rule_name(),
+    })
+}
+
+/// 撮影の特徴量 (記録に組める 1 本)。1 本撮りの記録ならその件、0xbdbd ならそのまま。読めなければ `None`
+pub(crate) fn shot_chara(shot: &(ShotKind, Vec<u8>)) -> Option<Vec<u8>> {
+    shot_plane(shot).ok().map(|(chara, _)| chara)
 }
 
 /// 記録 `new_b64` の件のうち、他の人の承認済みの記録 `others` と合格 ([`passes`]) で合った件の数を、人ごとに返す
@@ -958,7 +974,7 @@ fn replace_own(records: &mut Vec<(Uuid, String)>, employee_id: Uuid, own: String
 /// 端末 `device_id` へ配る、全員ぶんの記録 (承認済みの世代がある乗務員。`gens` = 配る世代、乗務員の順)。
 /// 世代の印が効いていれば抜いた後の記録 (端末が持っているのはそれ。Refs ippoan/alc-app#745)。`ignore_trim` なら元の記録。
 /// 端末が分からない (`None` = ブラウザ) ときは全体の承認済みの最新 ([`serve`] の規則)。
-fn served_records(
+pub(crate) fn served_records(
     gens: &[GenerationRow],
     device_id: Option<&str>,
     ignore_trim: bool,
@@ -1182,20 +1198,19 @@ fn shot_entries(record_b64: Option<&str>, shot: &(ShotKind, Vec<u8>)) -> Vec<Val
         .and_then(|r| STANDARD.decode(r).ok())
         .and_then(|t| template_to_charas(&t).ok())
         .unwrap_or_default();
-    charas
+    singles_of(&charas)
         .iter()
         .enumerate()
-        .map(|(index, c)| {
-            let single = crate::matcher::enroll_template(&[c.to_vec()]).ok();
-            let judged = single.as_deref().and_then(|s| verify(s, shot).ok());
+        .map(|(index, single)| {
+            let judged = single.as_deref().and_then(|s| score_of(s, shot));
             let shift = single.as_deref().and_then(|s| best_shot_shift(s, shot));
             json!({
                 "index": index,
-                "scores": judged.map(|(v, _)| v.scores),
-                "coarse": judged.and_then(|(_, coarse)| coarse),
-                "rule": judged.and_then(|(v, _)| v.rule_name()),
-                "verified": judged.is_some_and(|(v, _)| v.verified),
-                "pass": judged.is_some_and(|(v, coarse)| passes(&v, coarse)),
+                "scores": judged.map(|e| e.scores),
+                "coarse": judged.and_then(|e| e.coarse),
+                "rule": judged.and_then(|e| e.rule),
+                "verified": judged.is_some_and(|e| e.verified),
+                "pass": judged.is_some_and(|e| e.pass),
                 "shift": shift.map(|s| json!({
                     "dx": s.dx,
                     "dy": s.dy,

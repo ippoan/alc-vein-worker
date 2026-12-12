@@ -37,7 +37,7 @@ use crate::repo::{
     ApproveByEmployee, Approver, GenApproval, GenSelector, GenerationRow, GenerationTrim,
     ModuleRecordItem, NewGeneration, NewStudyCheckEvent, NoteSearch, RevokeOutcome, SyncReportRow,
     APPROVAL_AUTO, APPROVAL_STRICT_LINE, GEN_PENDING, GEN_REVOKED, HISTORY_ACCEPTED,
-    KEPT_HISTORY_LIMIT, ORIGIN_ADD_FINGER, ORIGIN_GROW, ORIGIN_REGISTER,
+    KEPT_HISTORY_LIMIT, ORIGIN_ADD_FINGER, ORIGIN_GROW, ORIGIN_REGISTER, ORIGIN_REPLACE,
 };
 use crate::routes::{
     bad_request, check_device_id, forbidden, record_consent, record_count, record_hash,
@@ -183,7 +183,13 @@ impl From<Served<'_>> for ModuleRecordItem {
             updated_at: g.content_version,
             registered_device_id: g.registered_device_id.clone(),
             composed: false,
-            record_kind: g.trim.as_ref().map(|_| "trimmed"),
+            // 印が効いていれば `trimmed`、診断の撮影で置き換えた世代なら `replaced`。端末はどちらも「その場の記録を残す」
+            // 設定でも書き直す (Refs ippoan/alc-app-s3#390)
+            record_kind: match (&g.trim, g.origin.as_str()) {
+                (Some(_), _) => Some("trimmed"),
+                (None, ORIGIN_REPLACE) => Some("replaced"),
+                (None, _) => None,
+            },
             generation: g.generation,
             generation_id: g.id,
             generation_state: s.state,
@@ -340,11 +346,11 @@ fn near_of(approved: &[GenerationRow], employee_id: Uuid, record: &str) -> Value
 }
 
 /// 登録の結果 (自動承認の判定)。
-struct Judgement {
+pub(crate) struct Judgement {
     matched: usize,
     entries: usize,
     others: Result<Vec<(Uuid, usize)>, &'static str>,
-    blocked: Option<&'static str>,
+    pub(crate) blocked: Option<&'static str>,
 }
 
 /// 承認済みの世代がある人の登録を、承認済みの記録と見比べて自動承認できるか判定する。
@@ -355,7 +361,11 @@ struct Judgement {
 ///   確かめられなかったときも承認待ちにする
 ///
 /// 本人の承認済みの記録が無い人 (初めての登録) は判定せず `None` (承認待ち)。他の人の確かめは本人の側が届いたときだけ。
-fn judge(approved: &[GenerationRow], employee_id: Uuid, record: &str) -> Option<Judgement> {
+pub(crate) fn judge(
+    approved: &[GenerationRow],
+    employee_id: Uuid,
+    record: &str,
+) -> Option<Judgement> {
     let mine = mine_of(approved, employee_id);
     if mine.is_empty() {
         return None;
@@ -562,7 +572,7 @@ async fn add_finger(
     })))
 }
 
-fn no_approved_module_record(message: &str) -> ApiError {
+pub(crate) fn no_approved_module_record(message: &str) -> ApiError {
     (
         StatusCode::CONFLICT,
         Json(json!({ "error": "no_approved_module_record", "message": message })),

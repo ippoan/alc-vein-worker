@@ -92,6 +92,10 @@ pub fn tenant_router() -> Router<VeinState> {
             "/vein/diagnosis-reports",
             post(crate::diagnosis_trail::post).get(crate::diagnosis_trail::list),
         )
+        .route(
+            "/vein/diagnosis-reports/replace",
+            post(crate::record_replace::replace),
+        )
         .route("/vein/consents", get(list_biometric_consents))
         .route("/vein/consent-exclusions", get(list_consent_exclusions))
         .route(

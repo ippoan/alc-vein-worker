@@ -168,7 +168,8 @@ pub struct ModuleRecordItem {
     /// 常に false (混ぜることは無くなった。古いアプリの型が持っているので残す)。
     pub composed: bool,
     /// 記録の種類。`trimmed` = 世代の印で本を抜いた記録をそのまま返した (古い画面が登録し直しの案内に使う。
-    /// 抜いていなければ JSON に出さない。Refs ippoan/alc-app#745)
+    /// Refs ippoan/alc-app#745)。`replaced` = 診断の撮影で弱い 1 枚を置き換えた世代 (origin `replace`。端末は「その場の記録を
+    /// 残す」設定でも書き直す。Refs ippoan/alc-app-s3#390)。どちらでもなければ JSON に出さない
     #[serde(skip_serializing_if = "Option::is_none")]
     pub record_kind: Option<&'static str>,
     /// 配る世代の番号と id
@@ -287,10 +288,12 @@ pub const GEN_PENDING: &str = "pending";
 pub const GEN_APPROVED: &str = "approved";
 pub const GEN_REVOKED: &str = "revoked";
 
-/// 世代の作られ方 (`origin`): 登録 / この端末の指を足す / 覚えから育てた。
+/// 世代の作られ方 (`origin`): 登録 / この端末の指を足す / 覚えから育てた / 診断の撮影で弱い 1 枚を置き換えた。
 pub const ORIGIN_REGISTER: &str = "register";
 pub const ORIGIN_ADD_FINGER: &str = "add_finger";
 pub const ORIGIN_GROW: &str = "grow";
+/// 診断の撮影で記録の弱い 1 枚を置き換えた世代 (`POST /vein/diagnosis-reports/replace`。Refs ippoan/alc-app-s3#390)
+pub const ORIGIN_REPLACE: &str = "replace";
 
 /// 承認の方法 (`approval_kind`): 自動判定 / 厳しい線を通った枚だけで組んだ (判定なし) / 管理者 / 運行管理者の指。
 pub const APPROVAL_AUTO: &str = "auto";
@@ -324,7 +327,7 @@ pub struct GenerationRow {
     pub registered_device_id: Option<String>,
     /// `pending` / `approved` / `revoked`
     pub status: String,
-    /// `register` / `add_finger` / `grow` / `migrated`
+    /// `register` / `add_finger` / `grow` / `replace` / `migrated`
     pub origin: String,
     pub approval_kind: Option<String>,
     pub approved_at: Option<DateTime<Utc>>,

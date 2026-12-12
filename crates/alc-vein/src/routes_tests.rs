@@ -3669,6 +3669,9 @@ fn needs_key_only_for_the_shot_writing_paths() {
         ("POST", "/api/vein/diagnosis-reports", true),
         ("GET", "/api/vein/diagnosis-reports", true),
         ("DELETE", "/api/vein/diagnosis-reports", false),
+        ("POST", "/vein/diagnosis-reports/replace", true),
+        ("POST", "/api/vein/diagnosis-reports/replace", true),
+        ("GET", "/api/vein/diagnosis-reports/replace", false),
     ] {
         assert_eq!(auth_shots::needs_key(method, path), want, "{method} {path}");
     }
@@ -10355,5 +10358,449 @@ async fn diagnosis_list_skips_unreadable_objects_and_checks_the_query_and_the_st
             StatusCode::SERVICE_UNAVAILABLE,
             &json!("enroll_trail_unavailable")
         )
+    );
+}
+
+// ---- 記録の弱い 1 枚を診断の撮影で置き換える (crate::record_replace、Refs ippoan/alc-app-s3#390) ----
+
+/// 特徴量 `rec` の平面を、種 `salt` の並びで千分率 `per_mille` だけ反転したもの ([`noisy_chara`] の種を変えられる版。
+/// 重ねると「共通のずれ + 回ごとのずれ」を作れる)
+fn flip(mut rec: Vec<u8>, per_mille: u64, salt: u64) -> Vec<u8> {
+    let mut s = (0x9e37_79b9_7f4a_7c15u64 ^ salt.wrapping_mul(0x1234_5678_9abc_def1)) | 1;
+    for i in 0..usize::from(vein_match::WIDTH) * usize::from(vein_match::HEIGHT) {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        if s % 1000 < per_mille {
+            rec[0x10 + i / 8] ^= 1 << (7 - i % 8);
+        }
+    }
+    rec[2] = rec[4..].iter().fold(0u8, |a, &v| a.wrapping_add(v));
+    rec
+}
+
+fn seven(per_mille: u64, salt: u64) -> Vec<u8> {
+    flip(matcher::synth::chara(7), per_mille, salt)
+}
+
+/// 4 枚目 (位置 3) だけが別の指 (種 99) の記録。ほかの 5 枚は種 7 を 75‰ ずつ別々にずらしたもので、5 枚どうしは合格しない
+/// (残す枚どうしの合う数の中央値 0)
+fn weak_record() -> String {
+    let mut charas: Vec<Vec<u8>> = (0..5).map(|j| seven(75, 100 + j)).collect();
+    charas.insert(3, matcher::synth::chara(99));
+    matcher::enroll_template(&charas).unwrap()
+}
+
+/// 診断の撮影: 1〜3 回目は種 7 に近く (今の記録で合格)、4〜6 回目は種 8 の近く (今の記録のどの枚とも合わず、互いには合う)
+fn weak_shots() -> Vec<Value> {
+    let near7 = (0..3).map(|k| (k + 1, seven(3, 200 + k)));
+    let near8 = (0..3).map(|k| (k + 4, flip(matcher::synth::chara(8), 10, 300 + k)));
+    near7
+        .chain(near8)
+        .map(|(n, c)| json!({ "n": n, "shot": STANDARD.encode(c) }))
+        .collect()
+}
+
+/// 診断の 1 回を直に置く (端末 `device`、受け取った時刻 `ms`、撮影 `shots` は `TEST_KEY` で暗号化。`None` なら撮影なし)
+fn put_run(
+    trail: &FakeTrail,
+    employee: Uuid,
+    device: Option<&str>,
+    ms: i64,
+    shots: Option<Vec<Value>>,
+) -> Uuid {
+    let run = Uuid::new_v4();
+    let prefix = format!("vein-enroll-trail/diagnosis/{}/{employee}/", Uuid::nil());
+    let enc = shots.map(|s| {
+        alc_worker_crypto::secret::encrypt_secret(&Value::Array(s).to_string(), TEST_KEY).unwrap()
+    });
+    let body = json!({
+        "run_id": run, "created_at_ms": ms, "device_id": device, "employee_id": employee,
+        "results_encrypted": alc_worker_crypto::secret::encrypt_secret("[]", TEST_KEY).unwrap(),
+        "shot_images_encrypted": enc, "shot_count": 0,
+    });
+    let key = crate::enroll_trail::key_under(&prefix, ms, run);
+    trail.objects.lock().unwrap().insert(key, body.to_string());
+    run
+}
+
+fn now_ms() -> i64 {
+    Utc::now().timestamp_millis()
+}
+
+async fn post_replace(
+    repo: &Arc<FakeRepo>,
+    role: Option<&str>,
+    headers: &[(&str, &[u8])],
+    employee: Uuid,
+    run: Uuid,
+    dry_run: bool,
+) -> (StatusCode, Value) {
+    let body = json!({ "employee_id": employee, "run_id": run, "dry_run": dry_run });
+    let uri = "/vein/diagnosis-reports/replace";
+    call_full(repo, role, headers, "POST", uri, body).await
+}
+
+/// 弱い記録を端末 kiosk-1 に配っている乗務員と、その端末の診断の 1 回
+fn weak_case() -> (Arc<FakeRepo>, Arc<FakeTrail>, Uuid, Uuid) {
+    let (repo, trail) = trail_repo();
+    let me = approved_module(&repo, "山田", &weak_record(), Some("kiosk-1"));
+    let run = put_run(&trail, me, Some("kiosk-1"), now_ms(), Some(weak_shots()));
+    (repo, trail, me, run)
+}
+
+#[tokio::test]
+async fn replace_dry_run_proposes_the_entry_no_shot_matches_and_the_shot_that_helps_most() {
+    let (repo, _trail, me, run) = weak_case();
+    let gens_before = repo.gens.lock().unwrap().len();
+    let (status, v) = post_replace(&repo, None, &[KIOSK], me, run, true).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let p = &v["proposal"];
+    // 4 枚目はどの回とも合わない。種 8 の回を 1 本入れると、残りの種 8 の回も合格する (4 回目が最初の同点)
+    assert_eq!(
+        (
+            &p["weak_index"],
+            &p["weak_stats"]["passes"],
+            &p["pick_shot_n"]
+        ),
+        (&json!(3), &json!(0), &json!(4))
+    );
+    assert!(
+        p["weak_stats"]["coarse_median"].as_u64().unwrap() > 30,
+        "{p}"
+    );
+    assert_eq!(
+        (&p["before"], &p["after"]),
+        (
+            &json!({ "passes": 3, "total": 5 }),
+            &json!({ "passes": 5, "total": 5 })
+        )
+    );
+    // 残す 5 枚どうしは合わない (中央値 0) ので、種 8 の撮影も入れてよい
+    assert_eq!(
+        (&p["pick_matches"], &p["kept_matches_median"]),
+        (&json!(0), &json!(0))
+    );
+    let per: Vec<(u64, bool, bool)> = p["per_shot"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| {
+            (
+                c["n"].as_u64().unwrap(),
+                c["before_pass"].as_bool().unwrap(),
+                c["after_pass"].as_bool().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        per,
+        vec![
+            (1, true, true),
+            (2, true, true),
+            (3, true, true),
+            (5, false, true),
+            (6, false, true)
+        ]
+    );
+    let c = &p["per_shot"][3];
+    assert!(c["before_coarse"].as_u64().unwrap() > 30 && c["after_coarse"].as_u64().unwrap() <= 30);
+    // 撮影・記録は返さず、世代も作らない
+    let text = v.to_string();
+    for shot in weak_shots() {
+        assert!(!text.contains(shot["shot"].as_str().unwrap()));
+    }
+    assert!(!text.contains(&weak_record()) && p.get("record").is_none());
+    assert_eq!(repo.gens.lock().unwrap().len(), gens_before);
+}
+
+#[tokio::test]
+async fn replace_from_a_device_uses_only_that_devices_diagnosis_but_admins_and_developers_any() {
+    let (repo, trail, me, _) = weak_case();
+    let other = put_run(&trail, me, Some("kiosk-2"), now_ms(), Some(weak_shots()));
+    let browser = put_run(&trail, me, None, now_ms(), Some(weak_shots()));
+    for run in [other, browser] {
+        let (status, v) = post_replace(&repo, None, &[KIOSK], me, run, true).await;
+        assert_eq!(
+            (status, &v["error"]),
+            (StatusCode::FORBIDDEN, &json!("other_device"))
+        );
+    }
+    // 管理者・開発者は端末を問わない (置き換え前の記録は、その診断の端末に配っている記録)
+    for (role, headers) in [(Some("admin"), &[][..]), (Some("viewer"), &[DEV][..])] {
+        let (status, v) = post_replace(&repo, role, headers, me, other, true).await;
+        assert_eq!(status, StatusCode::OK, "{role:?} {v}");
+        assert_eq!(v["proposal"]["weak_index"], json!(3));
+    }
+    // ブラウザの非管理者・何も無い呼び出しは 403、端末の印の形が違えば 422
+    for (role, headers) in [(Some("viewer"), &[][..]), (None, &[][..])] {
+        let (status, _) = post_replace(&repo, role, headers, me, other, true).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{role:?}");
+    }
+    let bad: &[(&str, &[u8])] = &[("x-device-id", b"bad id!")];
+    let (status, _) = post_replace(&repo, None, bad, me, other, true).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+#[tokio::test]
+async fn replace_needs_a_fresh_readable_diagnosis_the_key_and_the_store() {
+    let (repo, trail, me, run) = weak_case();
+    let expect = |status: StatusCode, v: &Value, want: (StatusCode, &str)| {
+        assert_eq!((status, v["error"].as_str().unwrap_or("")), want, "{v}");
+    };
+    // 無い run・別の乗務員の run は 404、24 時間より古いものは 410
+    let (s, v) = post_replace(&repo, None, &[KIOSK], me, Uuid::new_v4(), true).await;
+    expect(s, &v, (StatusCode::NOT_FOUND, "diagnosis_not_found"));
+    let (s, v) = post_replace(&repo, None, &[KIOSK], Uuid::new_v4(), run, true).await;
+    expect(s, &v, (StatusCode::NOT_FOUND, "diagnosis_not_found"));
+    let old = put_run(&trail, me, Some("kiosk-1"), now_ms() - 25 * 3_600_000, None);
+    let (s, v) = post_replace(&repo, None, &[KIOSK], me, old, false).await;
+    expect(s, &v, (StatusCode::GONE, "diagnosis_expired"));
+    // list と get の間に消えた・中身が形に合わない = 404
+    let gone = Uuid::new_v4();
+    let prefix = format!("vein-enroll-trail/diagnosis/{}/{me}/", Uuid::nil());
+    trail
+        .vanished
+        .lock()
+        .unwrap()
+        .push(crate::enroll_trail::key_under(&prefix, now_ms(), gone));
+    let (s, v) = post_replace(&repo, None, &[KIOSK], me, gone, true).await;
+    expect(s, &v, (StatusCode::NOT_FOUND, "diagnosis_not_found"));
+    let broken = Uuid::new_v4();
+    let key = crate::enroll_trail::key_under(&prefix, now_ms(), broken);
+    trail.objects.lock().unwrap().insert(key, "{}".into());
+    let (s, v) = post_replace(&repo, None, &[KIOSK], me, broken, true).await;
+    expect(s, &v, (StatusCode::NOT_FOUND, "diagnosis_not_found"));
+    // 撮影を復号できなければ 500
+    let undecryptable = put_run(&trail, me, Some("kiosk-1"), now_ms(), None);
+    for (k, body) in trail.objects.lock().unwrap().iter_mut() {
+        if k.contains(&undecryptable.to_string()) {
+            *body = body.replace(
+                "\"shot_images_encrypted\":null",
+                "\"shot_images_encrypted\":\"c2VjcmV0\"",
+            );
+        }
+    }
+    let (s, _) = post_replace(&repo, None, &[KIOSK], me, undecryptable, true).await;
+    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
+    // R2 の段の失敗は 500
+    for step in ["list", "get"] {
+        *trail.fail.lock().unwrap() = vec![step];
+        let (s, _) = post_replace(&repo, None, &[KIOSK], me, run, true).await;
+        assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "{step}");
+    }
+    trail.fail.lock().unwrap().clear();
+    // 鍵・置き場が無ければ 503
+    repo.no_key.store(true, Ordering::SeqCst);
+    let (s, v) = post_replace(&repo, None, &[KIOSK], me, run, false).await;
+    expect(
+        s,
+        &v,
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "encryption_key_unavailable",
+        ),
+    );
+    repo.no_key.store(false, Ordering::SeqCst);
+    *repo.trail.lock().unwrap() = None;
+    let (s, v) = post_replace(&repo, None, &[KIOSK], me, run, false).await;
+    expect(
+        s,
+        &v,
+        (StatusCode::SERVICE_UNAVAILABLE, "enroll_trail_unavailable"),
+    );
+}
+
+#[tokio::test]
+async fn replace_needs_two_readable_shots_and_a_served_readable_record() {
+    let (repo, trail, me, _) = weak_case();
+    let dry = |shots: Option<Vec<Value>>| {
+        let (repo, trail) = (repo.clone(), trail.clone());
+        async move {
+            let run = put_run(&trail, me, Some("kiosk-1"), now_ms(), shots);
+            post_replace(&repo, None, &[KIOSK], me, run, true).await
+        }
+    };
+    // 撮影なし・読める撮影が 1 本 (読めない枚は数えない)
+    let one = vec![
+        json!({ "n": 1, "shot": STANDARD.encode(seven(3, 1)) }),
+        json!({ "n": 2, "shot": "!!" }),
+    ];
+    for shots in [None, Some(one)] {
+        let (s, v) = dry(shots).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v, json!({ "proposal": null, "reason": "too_few_shots" }));
+    }
+    // 配っている記録が無い = 409、読めない = 422、DB の失敗 = 500
+    let nobody = repo.add_employee("記録なし");
+    let run = put_run(
+        &trail,
+        nobody,
+        Some("kiosk-1"),
+        now_ms(),
+        Some(weak_shots()),
+    );
+    let (s, v) = post_replace(&repo, None, &[KIOSK], nobody, run, true).await;
+    assert_eq!(
+        (s, &v["error"]),
+        (StatusCode::CONFLICT, &json!("no_approved_module_record"))
+    );
+    let broken = approved_module(&repo, "壊れた記録", "AAAA", Some("kiosk-1"));
+    let run = put_run(
+        &trail,
+        broken,
+        Some("kiosk-1"),
+        now_ms(),
+        Some(weak_shots()),
+    );
+    let (s, v) = post_replace(&repo, None, &[KIOSK], broken, run, false).await;
+    assert_eq!(
+        (s, &v["error"]),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            &json!("unreadable_record")
+        )
+    );
+    repo.fail_gen.lock().unwrap().push("servable_generations");
+    let (s, _) = dry(Some(weak_shots())).await;
+    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+#[tokio::test]
+async fn replace_proposes_nothing_when_no_shot_fits_or_nothing_improves_and_then_refuses_to_run() {
+    let (repo, trail) = trail_repo();
+    // 記録の 5 枚が互いに合う (中央値 4)。撮影は 5 枚から離れた所に固まる (入れれば互いに合うが、残す 5 枚と合わない)
+    let mut charas: Vec<Vec<u8>> = (0..5).map(|j| seven(20, 100 + j)).collect();
+    charas.insert(4, matcher::synth::chara(99));
+    let me = approved_module(
+        &repo,
+        "山田",
+        &matcher::enroll_template(&charas).unwrap(),
+        Some("kiosk-1"),
+    );
+    let mut far: Vec<Value> = (0..4)
+        .map(|k| json!({ "n": k + 1, "shot": STANDARD.encode(flip(seven(60, 50), 10, 300 + k)) }))
+        .collect();
+    // 形だけ 0xbdbd で中身の読めない撮影は、入れる候補にならない
+    far.push(json!({ "n": 8, "shot": STANDARD.encode([0xbd, 0xbd]) }));
+    let run = put_run(&trail, me, Some("kiosk-1"), now_ms(), Some(far.clone()));
+    let (s, v) = post_replace(&repo, None, &[KIOSK], me, run, true).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(v, json!({ "proposal": null, "reason": "no_fitting_shot" }));
+    // 5 枚と合う撮影を足すと、入れられるのはそれだけ。それでは他の回が増えないので提案しない
+    far.push(json!({ "n": 9, "shot": STANDARD.encode(seven(20, 60)) }));
+    let run = put_run(&trail, me, Some("kiosk-1"), now_ms(), Some(far));
+    let (_, v) = post_replace(&repo, None, &[KIOSK], me, run, true).await;
+    assert_eq!(v, json!({ "proposal": null, "reason": "no_improvement" }));
+    // 実行も提案が無ければ 409 で、世代を作らない
+    let gens_before = repo.gens.lock().unwrap().len();
+    let (s, v) = post_replace(&repo, None, &[KIOSK], me, run, false).await;
+    assert_eq!(
+        (s, &v["error"], &v["reason"]),
+        (
+            StatusCode::CONFLICT,
+            &json!("no_proposal"),
+            &json!("no_improvement")
+        )
+    );
+    assert_eq!(repo.gens.lock().unwrap().len(), gens_before);
+}
+
+#[tokio::test]
+async fn replace_run_makes_a_replace_generation_judged_like_a_registration() {
+    let (repo, _trail, me, run) = weak_case();
+    let (status, v) = post_replace(&repo, None, &[KIOSK], me, run, false).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let g = repo.latest_gen(me);
+    assert_eq!(
+        v,
+        json!({
+            "generation_state": "approved", "generation": 2, "generation_id": g.id,
+            "weak_index": 3, "pick_shot_n": 4,
+            "before": { "passes": 3, "total": 5 }, "after": { "passes": 5, "total": 5 },
+        })
+    );
+    // 本人の記録と合い他の人と合わないので自動承認。端末は診断を送った端末、記録は 4 枚目の位置に種 8 の撮影を入れた 6 枚 (ほかの枚の順は同じ)
+    assert_eq!(
+        (
+            g.origin.as_str(),
+            g.status.as_str(),
+            g.approval_kind.as_deref(),
+            g.registered_device_id.as_deref()
+        ),
+        ("replace", GEN_APPROVED, Some("auto"), Some("kiosk-1"))
+    );
+    let mut want = charas_of(&weak_record());
+    want[3] = flip(matcher::synth::chara(8), 10, 300);
+    assert_eq!(
+        charas_of(&g.record),
+        charas_of(&matcher::enroll_template(&want).unwrap())
+    );
+    // 配るときは record_kind = replaced (端末が「その場の記録を残す」設定でも書き直す)
+    let (_, list) = get_modules_as(&repo, b"kiosk-1").await;
+    let item = list["templates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["employee_id"] == json!(me))
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (&item["record_kind"], &item["generation"]),
+        (&json!("replaced"), &json!(2))
+    );
+    assert!(!v.to_string().contains(&g.record));
+}
+
+#[tokio::test]
+async fn replace_run_waits_for_approval_when_the_new_record_matches_someone_else() {
+    let (repo, _trail, me, run) = weak_case();
+    // 入れる撮影 (種 8) と合う他の人
+    approved_module(
+        &repo,
+        "他人",
+        &template_of_seeds(&[8, 8, 8]),
+        Some("kiosk-9"),
+    );
+    let (status, v) = post_replace(&repo, Some("admin"), &[], me, run, false).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(
+        (&v["generation_state"], &v["auto_approve_blocked"]),
+        (&json!("pending"), &json!("near_other"))
+    );
+    let g = repo.latest_gen(me);
+    assert_eq!(
+        (g.origin.as_str(), g.status.as_str()),
+        ("replace", GEN_PENDING)
+    );
+}
+
+#[tokio::test]
+async fn replace_run_without_an_approved_record_of_ones_own_waits_and_its_db_errors() {
+    let (repo, trail) = trail_repo();
+    // この端末の承認待ちの世代だけを配っている人: 本人の承認済みが無いので判定せず承認待ち (理由は付けない)
+    let me = repo.add_employee("山田");
+    add_gen(&repo, me, Some("kiosk-1"), &weak_record(), GEN_PENDING);
+    let run = put_run(&trail, me, Some("kiosk-1"), now_ms(), Some(weak_shots()));
+    let (status, v) = post_replace(&repo, None, &[KIOSK], me, run, false).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["generation_state"], json!("pending"));
+    assert!(v.get("auto_approve_blocked").is_none());
+    // 作った世代は除いてから続ける (配る記録を元に戻す)
+    repo.gens.lock().unwrap().pop();
+    // 承認済みの読み出し・世代を作るのが DB の失敗なら 500、乗務員が居なくなっていれば 404
+    repo.fail_gen.lock().unwrap().push("approved_generations");
+    let (s, _) = post_replace(&repo, None, &[KIOSK], me, run, false).await;
+    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
+    repo.fail_gen.lock().unwrap().clear();
+    repo.fail_gen.lock().unwrap().push("create_generation");
+    let (s, _) = post_replace(&repo, None, &[KIOSK], me, run, false).await;
+    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
+    repo.fail_gen.lock().unwrap().clear();
+    repo.create_none.store(true, Ordering::SeqCst);
+    let (s, v) = post_replace(&repo, None, &[KIOSK], me, run, false).await;
+    assert_eq!(
+        (s, &v["error"]),
+        (StatusCode::NOT_FOUND, &json!("employee_not_found"))
     );
 }
