@@ -93,10 +93,12 @@ fn employee_prefix(tenant_id: Uuid, employee_id: Uuid) -> String {
 
 /// 置く key
 pub fn trail_key(tenant_id: Uuid, employee_id: Uuid, received_ms: i64, id: Uuid) -> String {
-    format!(
-        "{}{received_ms:013}-{id}.json",
-        employee_prefix(tenant_id, employee_id)
-    )
+    key_under(&employee_prefix(tenant_id, employee_id), received_ms, id)
+}
+
+/// `prefix` (`/` で終わる) の下に置く key `<受け取った時刻の ms 13 桁>-<id>.json`。診断の結果 ([`crate::diagnosis_trail`]) と共用
+pub(crate) fn key_under(prefix: &str, received_ms: i64, id: Uuid) -> String {
+    format!("{prefix}{received_ms:013}-{id}.json")
 }
 
 /// key の受け取った時刻 (ms)。形が違えば `None`
@@ -106,7 +108,7 @@ fn key_ms(key: &str) -> Option<i64> {
 }
 
 /// 上限と形の検査を通った枚だけを残す。捨てた枚はログに 1 行 (枚数だけ。中身は出さない)
-fn kept_images(images: Vec<EnrollShot>) -> Vec<EnrollShot> {
+pub(crate) fn kept_images(images: Vec<EnrollShot>) -> Vec<EnrollShot> {
     let total = images.len();
     let kept: Vec<EnrollShot> = images
         .into_iter()
@@ -121,7 +123,10 @@ fn kept_images(images: Vec<EnrollShot>) -> Vec<EnrollShot> {
 }
 
 /// 撮った枚の暗号文。枚が無い = `None`。鍵が無い = 撮影を落とす (ログに 1 行)
-fn encrypted_images(images: Option<Vec<EnrollShot>>, key: Option<&str>) -> Option<String> {
+pub(crate) fn encrypted_images(
+    images: Option<Vec<EnrollShot>>,
+    key: Option<&str>,
+) -> Option<String> {
     let images = kept_images(images.unwrap_or_default());
     if images.is_empty() {
         return None;
@@ -172,11 +177,11 @@ pub(crate) async fn store(
 
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct ListQuery {
-    employee_id: Option<String>,
-    limit: Option<String>,
+    pub(crate) employee_id: Option<String>,
+    pub(crate) limit: Option<String>,
 }
 
-fn bad_request(code: &str, message: &str) -> ApiError {
+pub(crate) fn bad_request(code: &str, message: &str) -> ApiError {
     (
         StatusCode::BAD_REQUEST,
         Json(json!({ "error": code, "message": message })),
@@ -184,7 +189,10 @@ fn bad_request(code: &str, message: &str) -> ApiError {
 }
 
 /// 「端末の前にいる人なら誰でも」: 端末の鍵 (`AuthUser` 無し・`X-Device-Id` 在り) か、管理者か、開発者
-fn authorize(user: Option<Extension<AuthUser>>, headers: &HeaderMap) -> Result<(), ApiError> {
+pub(crate) fn authorize(
+    user: Option<Extension<AuthUser>>,
+    headers: &HeaderMap,
+) -> Result<(), ApiError> {
     if user.is_none() && registered_device_id(headers)?.is_some() {
         return Ok(());
     }
@@ -225,23 +233,55 @@ pub(crate) async fn list(
         .as_deref()
         .and_then(|s| Uuid::parse_str(s).ok())
         .ok_or_else(|| bad_request("bad_employee_id", "employee_id (uuid) が要ります"))?;
-    let limit = match q.limit.as_deref() {
-        None => LIST_DEFAULT,
+    let limit = parse_limit(q.limit.as_deref())?;
+    let trails = trail_store(&state)?;
+    let reports = list_recent(
+        trails.as_ref(),
+        employee_prefix(tenant_id, employee_id),
+        limit,
+        |b| {
+            let t = serde_json::from_str::<Trail>(b).ok()?;
+            Some((t.created_at_ms, public_view(t)))
+        },
+    )
+    .await?;
+    Ok(Json(json!({ "reports": reports })))
+}
+
+/// 読む口の `limit` (無ければ [`LIST_DEFAULT`]、1〜[`LIST_MAX`] の整数でなければ 400 `bad_limit`)
+pub(crate) fn parse_limit(limit: Option<&str>) -> Result<usize, ApiError> {
+    match limit {
+        None => Ok(LIST_DEFAULT),
         Some(s) => s
             .parse::<usize>()
             .ok()
             .filter(|n| (1..=LIST_MAX).contains(n))
-            .ok_or_else(|| bad_request("bad_limit", "limit は 1〜50 の整数で送ってください"))?,
-    };
-    let Some(trails) = state.enroll_trail.as_ref() else {
-        return Err((
+            .ok_or_else(|| bad_request("bad_limit", "limit は 1〜50 の整数で送ってください")),
+    }
+}
+
+/// 置き場 (R2 の binding `ENROLL_TRAIL`)。無ければ 503 `enroll_trail_unavailable`
+pub(crate) fn trail_store(state: &VeinState) -> Result<&SharedTrailStore, ApiError> {
+    state.enroll_trail.as_ref().ok_or_else(|| {
+        (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({ "error": "enroll_trail_unavailable" })),
-        ));
-    };
+        )
+    })
+}
+
+/// `prefix` の下の跡を、key の時刻が [`TRAIL_TTL_MS`] 以内のものだけ新しい順に `limit` 件まで読む。
+/// `view` は中身から (`created_at_ms`, 返す形) を作る。読めない・中身の時刻が古い・list と get の間に消えた件は飛ばす。
+/// R2 の段の失敗は 500
+pub(crate) async fn list_recent(
+    trails: &dyn TrailStore,
+    prefix: String,
+    limit: usize,
+    view: impl Fn(&str) -> Option<(i64, Value)>,
+) -> Result<Vec<Value>, ApiError> {
     let since = Utc::now().timestamp_millis() - TRAIL_TTL_MS;
     let mut keys: Vec<(i64, String)> = trails
-        .list(employee_prefix(tenant_id, employee_id))
+        .list(prefix)
         .await
         .map_err(|e| internal_error("vein enroll trail list", e))?
         .into_iter()
@@ -258,10 +298,10 @@ pub(crate) async fn list(
             .get(key)
             .await
             .map_err(|e| internal_error("vein enroll trail get", e))?;
-        let trail = body.and_then(|b| serde_json::from_str::<Trail>(&b).ok());
-        if let Some(t) = trail.filter(|t| t.created_at_ms >= since) {
-            reports.push(public_view(t));
+        let item = body.as_deref().and_then(&view);
+        if let Some((_, v)) = item.filter(|(created, _)| *created >= since) {
+            reports.push(v);
         }
     }
-    Ok(Json(json!({ "reports": reports })))
+    Ok(reports)
 }

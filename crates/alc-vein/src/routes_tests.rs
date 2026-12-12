@@ -3665,6 +3665,10 @@ fn needs_key_only_for_the_shot_writing_paths() {
         ("POST", "/vein/enroll-reports", true),
         ("POST", "/api/vein/enroll-reports", true),
         ("GET", "/api/vein/enroll-reports", false),
+        ("POST", "/vein/diagnosis-reports", true),
+        ("POST", "/api/vein/diagnosis-reports", true),
+        ("GET", "/api/vein/diagnosis-reports", true),
+        ("DELETE", "/api/vein/diagnosis-reports", false),
     ] {
         assert_eq!(auth_shots::needs_key(method, path), want, "{method} {path}");
     }
@@ -10038,5 +10042,318 @@ async fn enroll_trail_list_checks_the_query_and_the_store() {
     assert_eq!(
         crate::enroll_trail::TrailError("put").to_string(),
         "enroll trail put"
+    );
+}
+
+// ---- 診断の結果 (R2 に 1 日。crate::diagnosis_trail、Refs ippoan/alc-app-s3#390) ----
+
+async fn post_diagnosis(
+    repo: &Arc<FakeRepo>,
+    role: Option<&str>,
+    headers: &[(&str, &[u8])],
+    body: Value,
+) -> (StatusCode, Value) {
+    call_full(repo, role, headers, "POST", "/vein/diagnosis-reports", body).await
+}
+
+async fn get_diagnoses(
+    repo: &Arc<FakeRepo>,
+    role: Option<&str>,
+    headers: &[(&str, &[u8])],
+    query: &str,
+) -> (StatusCode, Value) {
+    let uri = format!("/vein/diagnosis-reports{query}");
+    call_full(repo, role, headers, "GET", &uri, Value::Null).await
+}
+
+const DIAG_KIOSK: &[(&str, &[u8])] = &[("x-device-id", b"alarm-0a1b")];
+const DIAG_DEV: &[(&str, &[u8])] = &[("x-user-developer", b"1")];
+
+fn diagnosis_body(run: Uuid, me: Uuid) -> Value {
+    json!({
+        "run_id": run, "employee_id": me,
+        "results": [{ "round": 1, "caplog": "CAPLOG depth=short", "score": 12 }],
+        "shot_images": [{ "n": 1, "shot": record_shot(1) }, { "n": 2, "shot": chara_shot(2) }],
+    })
+}
+
+/// 診断の結果を直に置く (受け取った時刻 `ms`。`results` は `TEST_KEY` で暗号化)
+fn put_diagnosis(trail: &FakeTrail, tenant: Uuid, employee: Uuid, ms: i64, results: &str) -> Uuid {
+    let id = Uuid::new_v4();
+    let prefix = format!("vein-enroll-trail/diagnosis/{tenant}/{employee}/");
+    let key = crate::enroll_trail::key_under(&prefix, ms, id);
+    let body = json!({
+        "run_id": id, "created_at_ms": ms, "device_id": "kiosk-1", "employee_id": employee,
+        "results_encrypted": alc_worker_crypto::secret::encrypt_secret(results, TEST_KEY).unwrap(),
+        "shot_images_encrypted": "c2VjcmV0", "shot_count": 3,
+    });
+    trail.objects.lock().unwrap().insert(key, body.to_string());
+    id
+}
+
+#[tokio::test]
+async fn diagnosis_post_puts_one_encrypted_object_in_r2() {
+    let (repo, trail) = trail_repo();
+    let me = Uuid::new_v4();
+    let run = Uuid::from_u128(0xd1a6);
+    let before = Utc::now().timestamp_millis();
+    let (status, v) = post_diagnosis(&repo, None, DIAG_KIOSK, diagnosis_body(run, me)).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v, json!({ "stored": true, "run_id": run }));
+    let saved = trails(&trail);
+    assert_eq!(saved.len(), 1);
+    let (key, t) = &saved[0];
+    let prefix = format!("vein-enroll-trail/diagnosis/{}/{me}/", Uuid::nil());
+    let name = key.strip_prefix(&prefix).unwrap();
+    assert!(name.ends_with(&format!("-{run}.json")), "{name}");
+    let ms: i64 = name[..13].parse().unwrap();
+    assert!(ms >= before && ms <= Utc::now().timestamp_millis());
+    assert_eq!(t["created_at_ms"], json!(ms));
+    assert_eq!(
+        (
+            &t["run_id"],
+            &t["employee_id"],
+            &t["device_id"],
+            &t["shot_count"]
+        ),
+        (&json!(run), &json!(me), &json!("alarm:0a1b"), &json!(2))
+    );
+    // results も撮影も暗号文だけ。平文は R2 のどこにも無い
+    let raw = trail
+        .objects
+        .lock()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()
+        .clone();
+    for plain in ["CAPLOG", "depth=short", &record_shot(1), &chara_shot(2)] {
+        assert!(!raw.contains(plain), "{plain}");
+    }
+    assert!(t.get("results").is_none() && t.get("shot_images").is_none());
+    let dec = |f: &str| {
+        let plain = alc_worker_crypto::secret::decrypt_secret(t[f].as_str().unwrap(), TEST_KEY);
+        serde_json::from_str::<Value>(&plain.unwrap()).unwrap()
+    };
+    assert_eq!(dec("results_encrypted"), diagnosis_body(run, me)["results"]);
+    assert_eq!(
+        dec("shot_images_encrypted"),
+        json!([{ "n": 1, "shot": record_shot(1) }, { "n": 2, "shot": chara_shot(2) }])
+    );
+    // 登録の失敗の跡の読む口には出ない
+    let (_, v) = get_trails(&repo, Some("admin"), &[], &format!("?employee_id={me}")).await;
+    assert_eq!(v["reports"], json!([]));
+}
+
+#[tokio::test]
+async fn diagnosis_post_drops_broken_images_and_accepts_none() {
+    let (repo, trail) = trail_repo();
+    let me = Uuid::new_v4();
+    let mut body = diagnosis_body(Uuid::new_v4(), me);
+    body["shot_images"] = json!([{ "n": 1, "shot": "!!" }, { "n": 2, "shot": chara_shot(2) }]);
+    assert_eq!(
+        post_diagnosis(&repo, Some("admin"), &[], body).await.0,
+        StatusCode::OK
+    );
+    let mut body = diagnosis_body(Uuid::new_v4(), me);
+    body.as_object_mut().unwrap().remove("shot_images");
+    assert_eq!(
+        post_diagnosis(&repo, None, DIAG_DEV, body).await.0,
+        StatusCode::OK
+    );
+    let saved = trails(&trail);
+    let counts: Vec<(&Value, bool)> = saved
+        .iter()
+        .map(|(_, t)| (&t["shot_count"], t["shot_images_encrypted"].is_null()))
+        .collect();
+    assert!(counts.contains(&(&json!(1), false)), "{counts:?}");
+    assert!(counts.contains(&(&json!(0), true)), "{counts:?}");
+    // 端末の id が無い (ブラウザ) なら null
+    assert!(saved.iter().all(|(_, t)| t["device_id"].is_null()));
+}
+
+#[tokio::test]
+async fn diagnosis_post_refuses_large_results_missing_key_store_and_put_failures() {
+    let (repo, trail) = trail_repo();
+    let me = Uuid::new_v4();
+    // results は 64 KB まで
+    let mut body = diagnosis_body(Uuid::new_v4(), me);
+    body["results"] = json!("x".repeat(64 * 1024));
+    let (status, v) = post_diagnosis(&repo, None, DIAG_KIOSK, body).await;
+    assert_eq!(
+        (status, &v["error"]),
+        (StatusCode::PAYLOAD_TOO_LARGE, &json!("results_too_large"))
+    );
+    let mut body = diagnosis_body(Uuid::new_v4(), me);
+    body["results"] = json!("x".repeat(64 * 1024 - 2));
+    assert_eq!(
+        post_diagnosis(&repo, None, DIAG_KIOSK, body).await.0,
+        StatusCode::OK
+    );
+    trail.objects.lock().unwrap().clear();
+    // put の失敗は 500
+    trail.fail.lock().unwrap().push("put");
+    let (status, _) =
+        post_diagnosis(&repo, None, DIAG_KIOSK, diagnosis_body(Uuid::new_v4(), me)).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    trail.fail.lock().unwrap().clear();
+    // 鍵が無ければ置かずに 503
+    repo.no_key.store(true, Ordering::SeqCst);
+    let (status, v) =
+        post_diagnosis(&repo, None, DIAG_KIOSK, diagnosis_body(Uuid::new_v4(), me)).await;
+    assert_eq!(
+        (status, &v["error"]),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!("encryption_key_unavailable")
+        )
+    );
+    repo.no_key.store(false, Ordering::SeqCst);
+    // 置き場が無ければ 503
+    *repo.trail.lock().unwrap() = None;
+    let (status, v) =
+        post_diagnosis(&repo, None, DIAG_KIOSK, diagnosis_body(Uuid::new_v4(), me)).await;
+    assert_eq!(
+        (status, &v["error"]),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!("enroll_trail_unavailable")
+        )
+    );
+    assert!(trail.objects.lock().unwrap().is_empty());
+    // ブラウザの非管理者・何も無い呼び出しは 403、端末の印の形が違えば 422
+    *repo.trail.lock().unwrap() = Some(trail.clone());
+    for (role, headers) in [(Some("viewer"), &[][..]), (None, &[][..])] {
+        let (status, _) =
+            post_diagnosis(&repo, role, headers, diagnosis_body(Uuid::new_v4(), me)).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{role:?}");
+    }
+    let bad: &[(&str, &[u8])] = &[("x-device-id", b"bad id!")];
+    let (status, _) = post_diagnosis(&repo, None, bad, diagnosis_body(Uuid::new_v4(), me)).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(trail.objects.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn diagnosis_list_is_for_admins_and_developers_and_decrypts_the_results() {
+    let (repo, trail) = trail_repo();
+    let me = Uuid::new_v4();
+    let other = Uuid::new_v4();
+    let now = Utc::now().timestamp_millis();
+    let hour = 60 * 60 * 1000;
+    put_diagnosis(&trail, Uuid::nil(), me, now - 25 * hour, r#"{"old":1}"#);
+    let a = put_diagnosis(&trail, Uuid::nil(), me, now - 3 * hour, r#"[{"round":1}]"#);
+    let b = put_diagnosis(&trail, Uuid::nil(), other, now - hour, r#"{"x":2}"#);
+    // 他のテナントの診断・登録の失敗の跡は出ない
+    put_diagnosis(&trail, Uuid::from_u128(9), me, now, "{}");
+    put_trail(&trail, Uuid::nil(), me, now, true);
+    // 乗務員の指定なし = テナントの全員
+    let (status, v) = get_diagnoses(&repo, None, DIAG_DEV, "").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let ids: Vec<&Value> = v["reports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| &r["run_id"])
+        .collect();
+    assert_eq!(ids, vec![&json!(b), &json!(a)]);
+    assert_eq!(
+        v["reports"][1],
+        json!({
+            "run_id": a, "created_at_ms": now - 3 * hour, "device_id": "kiosk-1",
+            "employee_id": me, "results": [{ "round": 1 }], "shot_count": 3,
+        })
+    );
+    assert!(!v.to_string().contains("c2VjcmV0") && !v.to_string().contains("encrypted"));
+    // 乗務員の指定あり・limit
+    let (status, v) = get_diagnoses(&repo, Some("admin"), &[], &format!("?employee_id={me}")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v["reports"].as_array().unwrap().len(), 1);
+    assert_eq!(v["reports"][0]["run_id"], json!(a));
+    let (_, v) = get_diagnoses(&repo, Some("admin"), &[], "?limit=1").await;
+    assert_eq!(v["reports"].as_array().unwrap().len(), 1);
+    // 端末の鍵・ブラウザの非管理者・何も無い呼び出しは 403
+    for (role, headers) in [
+        (None, DIAG_KIOSK),
+        (Some("viewer"), &[][..]),
+        (None, &[][..]),
+    ] {
+        let (status, v) = get_diagnoses(&repo, role, headers, "").await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{role:?}");
+        assert!(v.get("reports").is_none());
+    }
+}
+
+#[tokio::test]
+async fn diagnosis_list_skips_unreadable_objects_and_checks_the_query_and_the_store() {
+    let (repo, trail) = trail_repo();
+    let me = Uuid::new_v4();
+    let now = Utc::now().timestamp_millis();
+    let good = put_diagnosis(&trail, Uuid::nil(), me, now - 10, "[1]");
+    // 復号した中身が JSON でない・暗号文が読めない・中身が形に合わない
+    put_diagnosis(&trail, Uuid::nil(), me, now - 1, "not json");
+    let prefix = format!("vein-enroll-trail/diagnosis/{}/{me}/", Uuid::nil());
+    let broken = json!({
+        "run_id": Uuid::new_v4(), "created_at_ms": now, "device_id": null, "employee_id": me,
+        "results_encrypted": "nope", "shot_images_encrypted": null, "shot_count": 0,
+    });
+    trail.objects.lock().unwrap().insert(
+        format!("{prefix}{:013}-a.json", now - 2),
+        broken.to_string(),
+    );
+    trail
+        .objects
+        .lock()
+        .unwrap()
+        .insert(format!("{prefix}{:013}-b.json", now - 3), "{}".to_owned());
+    let (status, v) = get_diagnoses(&repo, None, DIAG_DEV, "").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let ids: Vec<&Value> = v["reports"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| &r["run_id"])
+        .collect();
+    assert_eq!(ids, vec![&json!(good)]);
+    // query の検査
+    let (status, v) = get_diagnoses(&repo, None, DIAG_DEV, "?employee_id=nope").await;
+    assert_eq!(
+        (status, &v["error"]),
+        (StatusCode::BAD_REQUEST, &json!("bad_employee_id"))
+    );
+    for limit in ["0", "51", "x"] {
+        let (status, v) = get_diagnoses(&repo, None, DIAG_DEV, &format!("?limit={limit}")).await;
+        assert_eq!(
+            (status, &v["error"]),
+            (StatusCode::BAD_REQUEST, &json!("bad_limit")),
+            "{limit}"
+        );
+    }
+    // R2 の段の失敗は 500
+    for step in ["list", "get"] {
+        *trail.fail.lock().unwrap() = vec![step];
+        let (status, _) = get_diagnoses(&repo, None, DIAG_DEV, "").await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{step}");
+    }
+    trail.fail.lock().unwrap().clear();
+    // 鍵・置き場が無ければ 503
+    repo.no_key.store(true, Ordering::SeqCst);
+    let (status, v) = get_diagnoses(&repo, None, DIAG_DEV, "").await;
+    assert_eq!(
+        (status, &v["error"]),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!("encryption_key_unavailable")
+        )
+    );
+    repo.no_key.store(false, Ordering::SeqCst);
+    *repo.trail.lock().unwrap() = None;
+    let (status, v) = get_diagnoses(&repo, None, DIAG_DEV, "").await;
+    assert_eq!(
+        (status, &v["error"]),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            &json!("enroll_trail_unavailable")
+        )
     );
 }

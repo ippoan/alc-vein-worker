@@ -53,3 +53,7 @@ path = "crates/alc-vein/src/capture_mark_alert.rs"
 # 登録の失敗の跡 (失敗の報告を撮影 (暗号化) ごと R2 に 24 時間置く・読む口の認可と 24 時間の線。Refs ippoan/alc-app-s3#390)
 [[files]]
 path = "crates/alc-vein/src/enroll_trail.rs"
+
+# 診断の結果 (端末の診断画面が送る結果と撮影を暗号化して R2 に 1 日置く・管理者と開発者が復号して読む口。Refs ippoan/alc-app-s3#390)
+[[files]]
+path = "crates/alc-vein/src/diagnosis_trail.rs"
