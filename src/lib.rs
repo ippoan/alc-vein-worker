@@ -18,6 +18,7 @@ mod device_labels;
 mod mail;
 mod repo;
 mod tcp;
+mod trail;
 mod vein_db;
 
 use std::sync::Arc;
@@ -98,9 +99,18 @@ fn device_labels(env: &Env) -> Option<report::SharedDeviceLabels> {
     Some(Arc::new(device_labels::AuthDeviceLabels::new(fetcher)))
 }
 
+/// 登録の失敗の跡の R2 の binding (wrangler.toml の `[[r2_buckets]]`。bucket `alc-crash-logs`、本番と staging)
+const ENROLL_TRAIL_BINDING: &str = "ENROLL_TRAIL";
+
+/// 跡の置き場を作る。binding が無ければ `None` (失敗の報告は R2 に置かず、`GET /vein/enroll-reports` は 503)
+fn enroll_trail(env: &Env) -> Option<alc_vein::enroll_trail::SharedTrailStore> {
+    let bucket = env.bucket(ENROLL_TRAIL_BINDING).ok()?;
+    Some(Arc::new(trail::R2TrailStore::new(bucket)))
+}
+
 #[event(fetch)]
 async fn fetch(req: HttpRequest, env: Env, _ctx: Context) -> Result<Response<Body>> {
-    // 鍵が要る口 (撮影を書く・判定し直す) のときだけ取る。他の口の待ち時間を増やさない
+    // 鍵が要る口 (撮影を書く・判定し直す・登録の報告) のときだけ取る。他の口の待ち時間を増やさない
     let auth_shot_key = if auth_shots::needs_key(req.method().as_str(), req.uri().path()) {
         auth_shot_key(&env).await
     } else {
@@ -131,6 +141,7 @@ async fn fetch(req: HttpRequest, env: Env, _ctx: Context) -> Result<Response<Bod
         auth_shot_key,
         mailer: report_mailer(&env),
         labels: device_labels(&env),
+        enroll_trail: enroll_trail(&env),
     };
     let internal = db_role::internal_router(repo.clone());
     let mut resp = match router(state, internal).call(req).await {

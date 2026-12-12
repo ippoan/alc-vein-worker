@@ -84,7 +84,10 @@ pub fn tenant_router() -> Router<VeinState> {
         .route("/vein/identify", post(identify))
         .route("/vein/match-events", post(post_match_event))
         .route("/vein/enroll-collisions", post(notify_enroll_collision))
-        .route("/vein/enroll-reports", post(post_enroll_report))
+        .route(
+            "/vein/enroll-reports",
+            post(post_enroll_report).get(crate::enroll_trail::list),
+        )
         .route("/vein/consents", get(list_biometric_consents))
         .route("/vein/consent-exclusions", get(list_consent_exclusions))
         .route(
@@ -788,7 +791,8 @@ async fn notify_enroll_collision(
 }
 
 /// 指静脈の登録が終わった (成功・失敗とも) ことを、「指静脈の日報」のグループ ([`crate::report::REPORT_GROUP`]) の使える宛先へ
-/// メールで 1 通知らせる。メールの前に `vein_enroll_reports` へ 1 行保存する (失敗してもメールは送る。Refs ippoan/alc-app#745 #813 #953)。端末・管理者のどちらの token でも受ける
+/// メールで 1 通知らせる。メールの前に `vein_enroll_reports` へ 1 行保存する (失敗してもメールは送る。Refs ippoan/alc-app#745 #813 #953)。
+/// 失敗の報告は R2 にも 24 時間置く ([`crate::enroll_trail`]。読むのは `GET /vein/enroll-reports`)。端末・管理者のどちらの token でも受ける
 /// (`X-Device-Id` は任意。形が違えば 422 `invalid_device_id`)。本文は [`crate::enroll_report::Report`] で、形が違えば
 /// 422 `invalid_enroll_report`。氏名は乗務員 ID からサーバーで引く。送り手が無ければ 200 `{"sent": false, "reason": "mail_unavailable"}`、
 /// 宛先が無ければ `no_recipients`。送ったら 200 `{"sent": 送れたか, "delivered": 通数, "failed": 失敗した通数}` (宛先は返さない)
@@ -814,6 +818,8 @@ async fn post_enroll_report(
     {
         tracing::error!("vein insert_enroll_report failed");
     }
+    // 失敗の報告は撮影 (暗号化) ごと R2 に 24 時間置く。置けなくても応答は変えない (ログだけ)
+    crate::enroll_trail::store(&state, tenant_id, device_id.clone(), body.clone()).await;
     let sent = crate::enroll_report::notify(&state, tenant_id, device_id.as_deref(), &body)
         .await
         .map_err(|e| internal_error("vein enroll_report_context", e))?;

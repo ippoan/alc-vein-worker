@@ -5,6 +5,7 @@ backend (ippoan/rust-alc-api) から分けた repo (Refs ippoan/rust-alc-api#721
 
 - 直下 = Worker 本体 (workers-rs + tokio-postgres、wasm32-unknown-unknown。workspace の root)
 - `crates/alc-vein/` = 口 4 本 (+ 認証ログの `auth_shots` 3 本)・照合・trait・SQL の定数・repo の実装 `pg` (tokio-postgres。接続は持たない — 張るのは worker とテスト。テストの DB は process の中で起こす組み込みの PostgreSQL)
+- `POST /vein/enroll-reports` の失敗の報告は、DB の `vein_enroll_reports` とメールに加えて R2 に 24 時間置く (任意の欄 `run_id`・`shot_images`。撮影は暗号化。古い端末の本文はそのまま通る)。読むのは `GET /vein/enroll-reports?employee_id=&limit=` (`crates/alc-vein/src/enroll_trail.rs`。Refs ippoan/alc-app-s3#390)
 - `POST /vein/verify-shot` の任意の欄 `detail: true` (Refs ippoan/alc-app-s3#390) は新しい口ではない: 本人の配る記録の枚ごとの点数 `entries`・認証ログと同じ `top10`・`logic_version` を足して返す (保存しない・鍵は取らない・氏名・撮影・記録は返さない)。省略 / false の応答は変えない
 - `container/` = staging の DB の image。SQL は ippoan/alc-migrations から取る
 
@@ -35,7 +36,7 @@ private repo ippoan/vein-match への git 依存がある。ローカルは `gh 
 - **`wrangler.toml` の表の順を変えない・前の方に表を足さない。** 陰性対照は `[build]` の初出の前・
   `[env.staging]` 直後の `[env.staging.observability]` という位置に行を挿す作りで、順が変わると検査が意味を失う。
   worker 名・binding・`[version_metadata]` (トップレベルと `env.staging` の両方) も変えない (同じ worker への上書きにするため)。
-- **secret・binding・入口 (route) を増やさない。** (例外: 認証ログ `crates/alc-vein/src/auth_shots.rs` の撮影の暗号化に、Secrets Store の binding `SSO_ENCRYPTION_KEY` (`[[secrets_store_secrets]]`、トップレベルだけ。auth-worker・alc-cam と同じ secret で新しい secret は作らない) と、90 日より古い撮影を消す毎日の cron (`[triggers]`、staging / local は `crons = []`)。鍵は `auth_shots::needs_key` の口のときだけ fetch の最初に取る。もう 1 つの例外: 端末が照合 1 回ごとに送る `POST /vein/match-events` (表 `vein_match_events`・`vein_study_check_events` は alc-migrations 239、毎日の掃除 `vein_match_events_purge`。日報の分析用。Refs ippoan/alc-app#813。secret・binding は増やさない)。もう 1 つの例外: 毎朝 7:00 (日本時間) の「指静脈の日報」メール `crates/alc-vein/src/report.rs` に、cron `0 22 * * *` と `send_email` の binding `ALERT_EMAIL`・var `NOTIFY_EMAIL_FROM` (どれもトップレベルだけ。ippoan/alc-measurements-worker の血圧の日報と同じ値で、新しい secret は作らない)。) Cloudflare の token は org の secret を使い、repo 単位の secret を作らない。
+- **secret・binding・入口 (route) を増やさない。** (例外: 認証ログ `crates/alc-vein/src/auth_shots.rs` の撮影の暗号化に、Secrets Store の binding `SSO_ENCRYPTION_KEY` (`[[secrets_store_secrets]]`、トップレベルだけ。auth-worker・alc-cam と同じ secret で新しい secret は作らない) と、90 日より古い撮影を消す毎日の cron (`[triggers]`、staging / local は `crons = []`)。鍵は `auth_shots::needs_key` の口のときだけ fetch の最初に取る。もう 1 つの例外: 端末が照合 1 回ごとに送る `POST /vein/match-events` (表 `vein_match_events`・`vein_study_check_events` は alc-migrations 239、毎日の掃除 `vein_match_events_purge`。日報の分析用。Refs ippoan/alc-app#813。secret・binding は増やさない)。もう 1 つの例外: 毎朝 7:00 (日本時間) の「指静脈の日報」メール `crates/alc-vein/src/report.rs` に、cron `0 22 * * *` と `send_email` の binding `ALERT_EMAIL`・var `NOTIFY_EMAIL_FROM` (どれもトップレベルだけ。ippoan/alc-measurements-worker の血圧の日報と同じ値で、新しい secret は作らない)。もう 1 つの例外: 登録の失敗の跡 `crates/alc-vein/src/enroll_trail.rs` に、R2 の binding `ENROLL_TRAIL` (bucket `alc-crash-logs`。cf-alc-recorder の crash_log と同じ bucket で、新しい bucket は作らない。本番と staging の両方) と読む口 `GET /vein/enroll-reports`。失敗の理由を後から確かめるため、失敗の報告を撮影 (`SSO_ENCRYPTION_KEY` で暗号化。平文は R2 にもログにも置かない) ごと prefix `vein-enroll-trail/` に置き、bucket の lifecycle が 1 日で消す。本番の DB には置かない (ユーザー決定 2026-12-12。Refs ippoan/alc-app-s3#390)。読む口は撮影 (暗号文も) を返さず、24 時間より古いものも返さない。認可は端末の鍵 (ログイン無し + `X-Device-Id`) か管理者か開発者。) Cloudflare の token は org の secret を使い、repo 単位の secret を作らない。
   本番の DB は Hyperdrive の binding `VEIN_HYPERDRIVE` (トップレベルにだけ。設定は共有で worker ごとに作らない)。
   **`env.*` の下に `hyperdrive` を置かない** (本番の DB へ届くため。`check-exposure.sh` が検査)。平文の DB binding (`vpc_services` 等) を本番に置かないのも同じ検査。
 - **public repo。** ホスト名・IP・account ID・Tunnel ID・project ref・テナント ID・メール・接続文字列の実物を、
@@ -52,7 +53,7 @@ private repo ippoan/vein-match への git 依存がある。ローカルは `gh 
   (skip にしない・`#[ignore]` にしない)。`repo::sql` の定数・`pg.rs` の引数の型・`alc-worker-db` の rev を変えたら、このテストを通す。
   CI は本数を固定して回す (`ci.yml` の `9 passed`。テストを減らさない)。CI がテストを走らせるのは coverage の計測の 1 回だけ
   (素の `cargo test` の step は無い — dev-dependency を 2 回 compile しないため。step を分けて計測から外さない)。
-  `coverage_100.toml` の 4 ファイル (`matcher.rs`・`routes.rs`・`repo.rs`・`pg.rs`) は行カバレッジ 100% (登録を外さない)。
+  `coverage_100.toml` の 4 ファイル (`matcher.rs`・`routes.rs`・`repo.rs`・`pg.rs`) は行カバレッジ 100% (登録を外さない。ほかに登録したファイル — `enroll_trail.rs` など — も同じ)。
   RLS が実際に行を止めることの確かめは ippoan/alc-migrations の CI (`ci/check_rls_rows.sql`) が持ち、この repo では確かめない
   (RLS だけを見ていた 1 本を外して 8 本 → 7 本にしたのは、同じ確かめが alc-migrations に在ることを示したうえでのオーナーの決定。Refs ippoan/rust-alc-api#727)。
 - **`pglite-oxide` は `=0.5.0` に固定** (`crates/alc-vein/Cargo.toml` の dev-dependency)。wasmer 系 13 crate は `Cargo.lock` で
