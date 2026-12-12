@@ -88,6 +88,8 @@ struct FakeRepo {
     labels: Mutex<Option<crate::report::SharedDeviceLabels>>,
     /// 保存した照合の記録 (端末ごとの `POST /vein/match-events`)
     match_events: Mutex<Vec<(Uuid, NewMatchEvent)>>,
+    /// 保存した登録の結果 (テナント, 端末, 報告, 保存時刻)
+    enroll_reports: Mutex<Vec<EnrollReportRow>>,
     /// 保存した覚えの確かめの記録
     study_events: Mutex<Vec<(Uuid, NewStudyCheckEvent)>>,
     /// 日報の対象のテナント
@@ -113,6 +115,14 @@ struct FakeRepo {
     /// 「同意がまだの人」から外した社員 (乗務員, 外した管理者)。外した順
     consent_exclusions: Mutex<Vec<(Uuid, Uuid)>>,
 }
+
+/// 保存した登録の結果の行 (テナント, 端末, 報告, 保存時刻)
+type EnrollReportRow = (
+    Uuid,
+    Option<String>,
+    crate::enroll_report::Report,
+    DateTime<Utc>,
+);
 
 /// 重複の通知の行の鍵 (登録しようとした人, 一致した相手, 端末)
 type CaptureKey = (Uuid, Uuid, String);
@@ -397,7 +407,7 @@ impl VeinTemplatesRepository for FakeRepo {
 
     async fn list_auth_log(
         &self,
-        _tenant_id: Uuid,
+        tenant_id: Uuid,
         from: DateTime<Utc>,
         to: DateTime<Utc>,
         device_id: Option<String>,
@@ -405,27 +415,70 @@ impl VeinTemplatesRepository for FakeRepo {
     ) -> Result<Vec<AuthLogEntry>, DbError> {
         self.check_shots("list_auth_log")?;
         let employees = self.employees.lock().unwrap();
-        Ok(self
-            .shots
+        let name = |id: Option<Uuid>| {
+            employees
+                .iter()
+                .find(|(e, _)| Some(*e) == id)
+                .map(|(_, n)| n.clone())
+        };
+        let in_range = |at: DateTime<Utc>, device: Option<&String>| {
+            at >= from && at < to && device_id.as_ref().is_none_or(|d| Some(d) == device)
+        };
+        let auth = self
+            .match_events
             .lock()
             .unwrap()
             .iter()
-            .filter(|(s, at)| {
-                *at >= from && *at < to && device_id.as_ref().is_none_or(|d| *d == s.device_id)
+            .filter(|(t, m)| *t == tenant_id && in_range(m.captured_at, Some(&m.device_id)))
+            .map(|(_, m)| {
+                let employee_id = m.expected_employee_id.or(m.slot_employee_id);
+                AuthLogEntry {
+                    at: m.captured_at,
+                    device_id: Some(m.device_id.clone()),
+                    device_name: String::new(),
+                    employee_id,
+                    employee_name: name(employee_id),
+                    module_result: m.result.clone(),
+                    kind: "auth".into(),
+                    mode: Some(m.mode.clone()),
+                    via: m.via.clone(),
+                    hit_employee_id: m.slot_employee_id,
+                    hit_employee_name: name(m.slot_employee_id),
+                    reason: None,
+                    outcome: None,
+                    shots: None,
+                    kept: None,
+                }
             })
-            .take(limit as usize)
-            .map(|(s, at)| AuthLogEntry {
+            .collect::<Vec<_>>();
+        let enroll = self
+            .enroll_reports
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(t, d, _, at)| *t == tenant_id && in_range(*at, d.as_ref()))
+            .map(|(_, d, r, at)| AuthLogEntry {
                 at: *at,
-                device_id: s.device_id.clone(),
+                device_id: d.clone(),
                 device_name: String::new(),
-                employee_id: s.employee_id,
-                employee_name: employees
-                    .iter()
-                    .find(|(id, _)| *id == s.employee_id)
-                    .map(|(_, n)| n.clone()),
-                module_result: s.module_result.clone(),
+                employee_id: Some(r.employee_id),
+                employee_name: name(Some(r.employee_id)),
+                module_result: r.result.clone(),
+                kind: "enroll".into(),
+                mode: None,
+                via: None,
+                hit_employee_id: None,
+                hit_employee_name: None,
+                reason: r.reason.clone(),
+                outcome: r.outcome.clone(),
+                shots: r.shots,
+                kept: r.kept,
             })
-            .collect())
+            .collect::<Vec<_>>();
+        let mut all = [auth, enroll].concat();
+        all.sort_by_key(|e| e.at);
+        all.truncate(limit as usize);
+        Ok(all)
     }
 
     async fn purge_auth_shots(&self) -> Result<i64, DbError> {
@@ -502,6 +555,22 @@ impl VeinTemplatesRepository for FakeRepo {
             return Ok(crate::capture_mark_alert::Decision::Quiet);
         }
         Ok(crate::capture_mark_alert::Decision::Send { emails })
+    }
+
+    async fn insert_enroll_report(
+        &self,
+        tenant_id: Uuid,
+        device_id: Option<String>,
+        report: &crate::enroll_report::Report,
+    ) -> Result<(), DbError> {
+        self.check_shots("insert_enroll_report")?;
+        self.enroll_reports.lock().unwrap().push((
+            tenant_id,
+            device_id,
+            report.clone(),
+            Utc::now(),
+        ));
+        Ok(())
     }
 
     async fn enroll_report_context(
@@ -3825,34 +3894,78 @@ async fn list_auth_shots_is_developer_only_newest_first_and_never_returns_the_sh
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
 }
 
+/// 認証の一覧の 1 行の元にする照合 1 回 (必須の欄だけ。今の時刻から `ms` ミリ秒後)
+fn log_event(device: &str, mode: &str, result: &str, ms: i64) -> NewMatchEvent {
+    NewMatchEvent {
+        device_id: device.into(),
+        firmware: None,
+        mode: mode.into(),
+        expected_employee_id: None,
+        result: result.into(),
+        slot: None,
+        slot_employee_id: None,
+        via: None,
+        rule: None,
+        score: None,
+        threshold: None,
+        thresholds: None,
+        fv_slot: None,
+        fp_slot: None,
+        fv_score: None,
+        learned_slot: None,
+        gray: None,
+        ir: None,
+        frames: None,
+        xg: None,
+        ident_ms: None,
+        error: None,
+        bh: None,
+        bl: None,
+        captured_at: Utc::now() - chrono::Duration::seconds(5) + chrono::Duration::milliseconds(ms),
+    }
+}
+
 #[tokio::test]
-async fn auth_log_lists_who_authenticated_when_per_device_for_admins_and_developers() {
+async fn auth_log_lists_match_events_and_enroll_reports_per_device_for_admins_and_developers() {
     let repo = Arc::new(FakeRepo::default());
-    let id = enrolled_7(&repo);
+    let id = repo.add_employee("山田");
     let stranger = Uuid::new_v4();
-    post_shot(&repo, shot_body(id, &chara_shot(7))).await;
-    call_full(
-        &repo,
-        None,
-        &[("x-device-id", b"alarm-0a1b")],
-        "POST",
-        "/vein/auth-shots",
-        shot_body(id, &chara_shot(7)),
-    )
-    .await;
-    // 後から名簿から消えた乗務員の行も出す (名前は null)
-    let (mut gone, at) = repo.shots.lock().unwrap()[0].clone();
-    gone.employee_id = stranger;
-    repo.shots
+    let tenant = Uuid::nil();
+    // 照合の記録: 1:1 で FV、1:N で FP (撮影の無い回・指紋互換の層の回も載る)、1:N の不一致 (乗務員なし)、名簿に無い人
+    let events = [
+        NewMatchEvent {
+            expected_employee_id: Some(id),
+            slot_employee_id: Some(id),
+            via: Some("FV".into()),
+            ..log_event("kiosk-1", "verify", "IDENTIFIED", 0)
+        },
+        NewMatchEvent {
+            slot_employee_id: Some(id),
+            via: Some("FP".into()),
+            ..log_event("alarm:0a1b", "identify", "IDENTIFIED", 1)
+        },
+        log_event("kiosk-1", "identify", "NOMATCH", 2),
+        NewMatchEvent {
+            expected_employee_id: Some(stranger),
+            ..log_event("kiosk-1", "verify", "NOMATCH", 4)
+        },
+    ];
+    repo.match_events
         .lock()
         .unwrap()
-        .push((gone, at + chrono::Duration::milliseconds(1)));
-    assert_eq!(repo.shots.lock().unwrap().len(), 3);
-    // 偽の repo は保存時刻を過去の固定の時刻にするので、今日の時刻 (順は保つ) に置き直す
-    let now = Utc::now();
-    for (i, (_, at)) in repo.shots.lock().unwrap().iter_mut().enumerate() {
-        *at = now + chrono::Duration::milliseconds(i as i64);
-    }
+        .extend(events.into_iter().map(|e| (tenant, e)));
+    // 別のテナントの行は出ない
+    repo.match_events.lock().unwrap().push((
+        Uuid::new_v4(),
+        log_event("kiosk-1", "verify", "IDENTIFIED", 3),
+    ));
+    // 登録の結果 (口で保存したもの。端末つきと端末なし)
+    let body = json!({ "result": "failure", "employee_id": id, "reason": "not_enough", "shots": 10, "kept": 4 });
+    let (status, _) = post_enroll_report(&repo, Some(b"kiosk-1"), body).await;
+    assert_eq!(status, StatusCode::OK);
+    let body = json!({ "result": "success", "employee_id": id, "shots": 7, "kept": 6, "outcome": "pending" });
+    let (status, _) = post_enroll_report(&repo, None, body).await;
+    assert_eq!(status, StatusCode::OK);
 
     // 管理者でも開発者でもなければ 403
     for role in [None, Some("viewer")] {
@@ -3862,9 +3975,9 @@ async fn auth_log_lists_who_authenticated_when_per_device_for_admins_and_develop
     // 開発者 (MCP) は role が無くても見られる
     let (status, v) = call_full(&repo, None, &[DEV], "GET", "/vein/auth-log", Value::Null).await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(v["entries"].as_array().unwrap().len(), 3);
+    assert_eq!(v["entries"].as_array().unwrap().len(), 6);
 
-    // 管理者 (画面)。日付を省くと今日、古い順、端末名は引けなければ id の先頭
+    // 管理者 (画面)。日付を省くと今日、古い順、端末名は引けなければ id の先頭 (端末が無ければ空)
     let (status, v) = call_full(
         &repo,
         Some("admin"),
@@ -3880,21 +3993,77 @@ async fn auth_log_lists_who_authenticated_when_per_device_for_admins_and_develop
     assert_eq!(v["device_id"], Value::Null);
     assert_eq!(v["more"], json!(false));
     let entries = v["entries"].as_array().unwrap();
-    let devices: Vec<&str> = entries
+    let kinds: Vec<(&str, Option<&str>)> = entries
         .iter()
-        .map(|e| e["device_id"].as_str().unwrap())
+        .map(|e| (e["kind"].as_str().unwrap(), e["device_id"].as_str()))
         .collect();
-    assert_eq!(devices, ["kiosk-1", "alarm:0a1b", "kiosk-1"]);
-    assert_eq!(entries[0]["employee_name"], "山田");
-    assert_eq!(entries[0]["employee_id"], json!(id));
-    assert_eq!(entries[0]["module_result"], "IDENTIFIED");
-    assert_eq!(entries[0]["device_name"], "kiosk-1");
-    assert_eq!(entries[2]["employee_name"], Value::Null);
-    assert!(entries
-        .iter()
-        .all(|e| e.get("shot").is_none() && e.get("judgment").is_none()));
+    assert_eq!(
+        kinds,
+        [
+            ("auth", Some("kiosk-1")),
+            ("auth", Some("alarm:0a1b")),
+            ("auth", Some("kiosk-1")),
+            ("auth", Some("kiosk-1")),
+            ("enroll", Some("kiosk-1")),
+            ("enroll", None),
+        ]
+    );
+    assert_eq!(
+        entries[0],
+        json!({
+            "at": entries[0]["at"], "device_id": "kiosk-1", "device_name": "kiosk-1",
+            "employee_id": id, "employee_name": "山田", "module_result": "IDENTIFIED",
+            "kind": "auth", "mode": "verify", "via": "FV",
+            "hit_employee_id": id, "hit_employee_name": "山田",
+            "reason": null, "outcome": null, "shots": null, "kept": null,
+        })
+    );
+    // 1:N は当たった人を本人とし、FP の回も出す
+    assert_eq!(
+        (
+            entries[1]["employee_id"].clone(),
+            entries[1]["via"].as_str(),
+            entries[1]["mode"].as_str()
+        ),
+        (json!(id), Some("FP"), Some("identify"))
+    );
+    // 1:N の不一致は乗務員なし (null)
+    assert_eq!(
+        (
+            entries[2]["employee_id"].clone(),
+            entries[2]["employee_name"].clone(),
+            entries[2]["module_result"].as_str()
+        ),
+        (Value::Null, Value::Null, Some("NOMATCH"))
+    );
+    // 名簿に無い人は名前が null
+    assert_eq!(
+        (
+            entries[3]["employee_id"].clone(),
+            entries[3]["employee_name"].clone()
+        ),
+        (json!(stranger), Value::Null)
+    );
+    assert_eq!(
+        entries[4],
+        json!({
+            "at": entries[4]["at"], "device_id": "kiosk-1", "device_name": "kiosk-1",
+            "employee_id": id, "employee_name": "山田", "module_result": "failure",
+            "kind": "enroll", "mode": null, "via": null,
+            "hit_employee_id": null, "hit_employee_name": null,
+            "reason": "not_enough", "outcome": null, "shots": 10, "kept": 4,
+        })
+    );
+    assert_eq!(
+        (
+            entries[5]["device_name"].as_str(),
+            entries[5]["outcome"].as_str(),
+            entries[5]["module_result"].as_str()
+        ),
+        (Some(""), Some("pending"), Some("success"))
+    );
 
-    // 端末で絞る (ハイフンの形も保存の形にそろえる)。端末名は引き手の名前
+    // 端末で絞る (ハイフンの形も保存の形にそろえる)。端末名は引き手の名前。端末の無い登録の結果は出ない
     let labels = Arc::new(FakeLabels {
         names: Some(vec![("alarm:0a1b", "事務所の端末")]),
         ..Default::default()
@@ -3909,13 +4078,21 @@ async fn auth_log_lists_who_authenticated_when_per_device_for_admins_and_develop
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0]["device_name"], "事務所の端末");
     assert_eq!(labels.calls.lock().unwrap().len(), 1);
+    let (_, v) = as_developer(
+        &repo,
+        "GET",
+        "/vein/auth-log?device_id=kiosk-1",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(v["entries"].as_array().unwrap().len(), 4);
 
     // 前の日は 0 件 (端末名は引かない)。明日・読めない日・形の違う端末は 400
     let (status, v) =
         as_developer(&repo, "GET", "/vein/auth-log?day=2026-01-01", Value::Null).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(v["entries"], json!([]));
-    assert_eq!(labels.calls.lock().unwrap().len(), 1);
+    assert_eq!(labels.calls.lock().unwrap().len(), 2);
     let tomorrow = (crate::report::today(Utc::now()) + chrono::Duration::days(1)).to_string();
     for (query, word) in [
         (format!("day={tomorrow}"), "bad_day"),
@@ -3932,11 +4109,11 @@ async fn auth_log_lists_who_authenticated_when_per_device_for_admins_and_develop
     }
 
     // 上限を超えたら先頭から上限まで + more
-    let (shot, at) = repo.shots.lock().unwrap()[0].clone();
-    repo.shots
+    let first = repo.match_events.lock().unwrap()[0].clone();
+    repo.match_events
         .lock()
         .unwrap()
-        .extend(std::iter::repeat_n((shot, at), AUTH_LOG_MAX));
+        .extend(std::iter::repeat_n(first, AUTH_LOG_MAX));
     let (_, v) = as_developer(&repo, "GET", "/vein/auth-log", Value::Null).await;
     assert_eq!(v["entries"].as_array().unwrap().len(), AUTH_LOG_MAX);
     assert_eq!(v["more"], json!(true));
@@ -6658,6 +6835,62 @@ async fn enroll_report_mails_a_success_with_names_and_the_device_label() {
          参考 (規則 A はかすったが、厳しい線に届かなかった相手。枚は抜いていません):\n\
          ・4 枚目: 鈴木 花子 さん・点数 50/51/70 ・粗い比較 -\n"
     );
+}
+
+#[tokio::test]
+async fn enroll_report_is_saved_before_the_mail_and_a_save_failure_still_mails() {
+    let (repo, mailer) = alert_repo();
+    let me = repo.add_employee("山田 太郎");
+    let body = json!({
+        "result": "success", "employee_id": me, "shots": 7, "kept": 6, "line": "A",
+        "outcome": "auto_approved", "others_skipped": 2,
+    });
+    let (status, _) = post_enroll_report(&repo, Some(b"alarm-0a1b"), body.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    {
+        let saved = repo.enroll_reports.lock().unwrap();
+        assert_eq!(saved.len(), 1);
+        let (tenant, device, report, _) = &saved[0];
+        assert_eq!(
+            (*tenant, device.as_deref()),
+            (Uuid::nil(), Some("alarm:0a1b"))
+        );
+        assert_eq!(
+            (
+                report.employee_id,
+                report.result.as_str(),
+                report.shots,
+                report.kept,
+                report.line.as_deref(),
+                report.outcome.as_deref(),
+                report.others_skipped,
+            ),
+            (
+                me,
+                "success",
+                Some(7),
+                Some(6),
+                Some("A"),
+                Some("auto_approved"),
+                Some(2)
+            )
+        );
+    }
+    // 形の違う報告は保存しない
+    let bad = json!({ "result": "maybe", "employee_id": me });
+    let (status, _) = post_enroll_report(&repo, None, bad).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(repo.enroll_reports.lock().unwrap().len(), 1);
+    // 保存に失敗してもメールは送り、応答は変わらない
+    repo.fail_shot_methods
+        .lock()
+        .unwrap()
+        .push("insert_enroll_report");
+    let (status, v) = post_enroll_report(&repo, None, body).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(v, json!({ "sent": true, "delivered": 1, "failed": 0 }));
+    assert_eq!(repo.enroll_reports.lock().unwrap().len(), 1);
+    assert_eq!(mailer.sent.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]

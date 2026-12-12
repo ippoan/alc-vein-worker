@@ -121,6 +121,44 @@ async fn send_with_device(
     )
 }
 
+/// `POST` (端末の token。`device` が None なら `X-Device-Id` を付けない)。同意の欄は付けない。
+async fn send_post(
+    repo: &Arc<PgVeinTemplates>,
+    tenant_id: Uuid,
+    device: Option<&str>,
+    uri: &str,
+    body: Value,
+) -> (StatusCode, Value) {
+    let state = VeinState {
+        templates: repo.clone(),
+        auth_shot_key: None,
+        mailer: None,
+        labels: None,
+    };
+    let app = tenant_router()
+        .with_state(state)
+        .layer(Extension(TenantId(tenant_id)));
+    let mut req = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("content-type", "application/json");
+    if let Some(device) = device {
+        req = req.header("x-device-id", device);
+    }
+    let res = app
+        .oneshot(req.body(Body::from(body.to_string())).unwrap())
+        .await
+        .unwrap();
+    let status = res.status();
+    let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
+
 /// `role` が `Some` なら、tenant_header が復元する `AuthUser` を付けて叩く (user_id は `admin_id()`)。
 async fn send_as(
     repo: &Arc<PgVeinTemplates>,
@@ -1566,38 +1604,11 @@ async fn auth_shots_are_inserted_listed_and_kept_within_the_tenant() {
     assert_eq!((item.id, item.employee_id), (shot.id, yamada));
     // 社員 ID だけでなく名前も添える
     assert_eq!(item.employee_name.as_deref(), Some("山田"));
-    // 端末ごとの認証の一覧 (タイムカード): その日の範囲・端末で絞り、名前を添える
+    // 撮影 (認証ログ) は端末ごとの認証の一覧の元ではない (元は照合の記録と登録の結果。Refs ippoan/alc-app#953)
     let day_from = item.created_at - chrono::Duration::hours(1);
     let day_to = item.created_at + chrono::Duration::hours(1);
-    let log = r
-        .list_auth_log(a, day_from, day_to, None, 10)
-        .await
-        .unwrap();
-    assert_eq!(log.len(), 1);
     assert_eq!(
-        (log[0].at, log[0].device_id.as_str(), log[0].employee_id),
-        (item.created_at, "kiosk-1", yamada)
-    );
-    assert_eq!(log[0].employee_name.as_deref(), Some("山田"));
-    assert_eq!(log[0].module_result, "IDENTIFIED");
-    assert_eq!(log[0].device_name, "");
-    let other_device = r
-        .list_auth_log(a, day_from, day_to, Some("kiosk-2".into()), 10)
-        .await
-        .unwrap();
-    assert_eq!(other_device, vec![]);
-    let same_device = r
-        .list_auth_log(a, day_from, day_to, Some("kiosk-1".into()), 10)
-        .await
-        .unwrap();
-    assert_eq!(same_device, log);
-    let later = r
-        .list_auth_log(a, day_to, day_to + chrono::Duration::hours(1), None, 10)
-        .await
-        .unwrap();
-    assert_eq!(later, vec![]);
-    assert_eq!(
-        r.list_auth_log(b, day_from, day_to, None, 10)
+        r.list_auth_log(a, day_from, day_to, None, 10)
             .await
             .unwrap(),
         vec![]
@@ -3076,6 +3087,282 @@ async fn generation_trims_keep_the_original_and_old_routes_follow() {
     assert_eq!(served().await["record"], json!(fresh));
     repo.close().await;
     db.shutdown();
+}
+
+/// 端末ごとの認証の一覧 (`GET /vein/auth-log`。Refs ippoan/alc-app#953): 照合の記録 (`captured_at`) と登録の結果
+/// (alc-migrations 248。口で保存し `created_at`) が 1 本に時刻順で混ざり、端末で絞れ、1:N の不一致は乗務員なし、
+/// 上限 + 1 件で `more`、ほかのテナントの行は出ない。
+#[tokio::test(flavor = "multi_thread")]
+async fn auth_log_merges_match_events_and_enroll_reports() {
+    use alc_vein::auth_log::AUTH_LOG_MAX;
+    use alc_vein::repo::NewMatchEvent;
+    let db = Embedded::start().await;
+    let mut prep = db.client(APP_ROLE).await;
+    let a = tenant(&mut prep.inner, "Log A").await;
+    let b = tenant(&mut prep.inner, "Log B").await;
+    let yamada = employee(&mut prep.inner, a, "山田").await;
+    let sato = employee(&mut prep.inner, a, "佐藤").await;
+    let gone = employee(&mut prep.inner, a, "退職").await;
+    soft_delete_employee(&mut prep.inner, a, gone).await;
+    prep.close().await;
+    // 過去の日 (日本時間の 2026-11-09) に上限 + 1 件の照合の記録
+    let su = db.superuser().await;
+    su.inner
+        .execute(
+            "INSERT INTO alc_api.vein_match_events (tenant_id, device_id, mode, result, captured_at) \
+             SELECT $1, 'kiosk-9', 'identify', 'NOMATCH', '2026-11-09T01:00:00Z'::timestamptz + make_interval(secs => g) \
+             FROM generate_series(1, $2::int) g",
+            &[&a, &(AUTH_LOG_MAX as i32 + 1)],
+        )
+        .await
+        .unwrap();
+    su.close().await;
+    let repo = db.repo(APP_ROLE).await;
+    let r = &repo.inner;
+
+    let now = chrono::Utc::now();
+    let event = |device: &str, mode: &str, result: &str, minutes: i64| NewMatchEvent {
+        device_id: device.into(),
+        firmware: None,
+        mode: mode.into(),
+        expected_employee_id: None,
+        result: result.into(),
+        slot: None,
+        slot_employee_id: None,
+        via: None,
+        rule: None,
+        score: None,
+        threshold: None,
+        thresholds: None,
+        fv_slot: None,
+        fp_slot: None,
+        fv_score: None,
+        learned_slot: None,
+        gray: None,
+        ir: None,
+        frames: None,
+        xg: None,
+        ident_ms: None,
+        error: None,
+        bh: None,
+        bl: None,
+        captured_at: now + chrono::Duration::minutes(minutes),
+    };
+    // 1:1 を FV で通した回 (本人 = 山田)
+    r.insert_match_event(
+        a,
+        &NewMatchEvent {
+            expected_employee_id: Some(yamada),
+            slot_employee_id: Some(yamada),
+            via: Some("FV".into()),
+            ..event("kiosk-1", "verify", "IDENTIFIED", -30)
+        },
+    )
+    .await
+    .unwrap();
+    // 1:N を指紋互換の層 (FP) で通した回 (撮影の無い回も照合の記録には載る。本人 = 当たった人 = 佐藤)
+    r.insert_match_event(
+        a,
+        &NewMatchEvent {
+            slot_employee_id: Some(sato),
+            via: Some("FP".into()),
+            ..event("alarm:0a1b", "identify", "IDENTIFIED", -20)
+        },
+    )
+    .await
+    .unwrap();
+    // 1:N の不一致 (乗務員なし)
+    r.insert_match_event(a, &event("kiosk-1", "identify", "NOMATCH", -10))
+        .await
+        .unwrap();
+    // 削除済みの人 (名前は引かない)
+    r.insert_match_event(
+        a,
+        &NewMatchEvent {
+            expected_employee_id: Some(gone),
+            ..event("kiosk-1", "verify", "NOMATCH", 10)
+        },
+    )
+    .await
+    .unwrap();
+    // 別のテナント・窓の外
+    r.insert_match_event(b, &event("kiosk-1", "identify", "NOMATCH", 0))
+        .await
+        .unwrap();
+    r.insert_match_event(a, &event("kiosk-1", "identify", "NOMATCH", -24 * 60))
+        .await
+        .unwrap();
+
+    // 登録の結果は口で保存する (端末つき・端末なし。保存時刻は今 = 照合の記録の -10 分と +10 分の間)
+    let report = json!({ "result": "failure", "employee_id": yamada, "reason": "not_enough", "shots": 10, "kept": 4 });
+    let (status, _) = send_post(r, a, Some("kiosk-1"), "/vein/enroll-reports", report).await;
+    assert_eq!(status, StatusCode::OK);
+    let report = json!({ "result": "success", "employee_id": sato, "shots": 7, "kept": 6, "line": "A", "outcome": "auto_approved", "others_skipped": 1 });
+    let (status, _) = send_post(r, a, None, "/vein/enroll-reports", report).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (from, to) = (
+        now - chrono::Duration::hours(1),
+        now + chrono::Duration::hours(1),
+    );
+    let log = r.list_auth_log(a, from, to, None, 100).await.unwrap();
+    type Shape<'a> = (
+        &'a str,
+        Option<&'a str>,
+        Option<Uuid>,
+        Option<&'a str>,
+        &'a str,
+    );
+    let shape: Vec<Shape> = log
+        .iter()
+        .map(|e| {
+            (
+                e.kind.as_str(),
+                e.device_id.as_deref(),
+                e.employee_id,
+                e.employee_name.as_deref(),
+                e.module_result.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        shape,
+        [
+            (
+                "auth",
+                Some("kiosk-1"),
+                Some(yamada),
+                Some("山田"),
+                "IDENTIFIED"
+            ),
+            (
+                "auth",
+                Some("alarm:0a1b"),
+                Some(sato),
+                Some("佐藤"),
+                "IDENTIFIED"
+            ),
+            ("auth", Some("kiosk-1"), None, None, "NOMATCH"),
+            (
+                "enroll",
+                Some("kiosk-1"),
+                Some(yamada),
+                Some("山田"),
+                "failure"
+            ),
+            ("enroll", None, Some(sato), Some("佐藤"), "success"),
+            ("auth", Some("kiosk-1"), Some(gone), None, "NOMATCH"),
+        ]
+    );
+    // 照合の欄 (at は captured_at)
+    assert_eq!(
+        log[0].at.timestamp_micros(),
+        (now - chrono::Duration::minutes(30)).timestamp_micros()
+    );
+    assert_eq!(
+        (
+            log[0].mode.as_deref(),
+            log[0].via.as_deref(),
+            log[0].hit_employee_id,
+            log[0].hit_employee_name.as_deref()
+        ),
+        (Some("verify"), Some("FV"), Some(yamada), Some("山田"))
+    );
+    assert_eq!(
+        (
+            log[1].mode.as_deref(),
+            log[1].via.as_deref(),
+            log[1].hit_employee_id,
+            log[1].hit_employee_name.as_deref()
+        ),
+        (Some("identify"), Some("FP"), Some(sato), Some("佐藤"))
+    );
+    assert_eq!(
+        (log[2].hit_employee_id, log[2].via.as_deref()),
+        (None, None)
+    );
+    assert!(log[..3]
+        .iter()
+        .all(|e| e.reason.is_none() && e.shots.is_none()));
+    // 登録の結果の欄
+    assert_eq!(
+        (
+            log[3].reason.as_deref(),
+            log[3].outcome.as_deref(),
+            log[3].shots,
+            log[3].kept,
+            log[3].mode.as_deref()
+        ),
+        (Some("not_enough"), None, Some(10), Some(4), None)
+    );
+    assert_eq!(
+        (
+            log[4].reason.as_deref(),
+            log[4].outcome.as_deref(),
+            log[4].shots,
+            log[4].kept
+        ),
+        (None, Some("auto_approved"), Some(7), Some(6))
+    );
+    assert!(log.iter().all(|e| e.device_name.is_empty()));
+
+    // 端末で絞る (端末の無い登録の結果は出ない)
+    let kiosk = r
+        .list_auth_log(a, from, to, Some("kiosk-1".into()), 100)
+        .await
+        .unwrap();
+    assert_eq!(kiosk.len(), 4);
+    assert!(kiosk
+        .iter()
+        .all(|e| e.device_id.as_deref() == Some("kiosk-1")));
+    let alarm = r
+        .list_auth_log(a, from, to, Some("alarm:0a1b".into()), 100)
+        .await
+        .unwrap();
+    assert_eq!(alarm, vec![log[1].clone()]);
+    // 上限 (口は AUTH_LOG_MAX + 1 件を引いて more を決める): 古い順に先頭から
+    let head = r.list_auth_log(a, from, to, None, 4).await.unwrap();
+    assert_eq!(head, log[..4].to_vec());
+    // 口: 管理者でなければ 403。日付 (準備で上限 + 1 件を入れた過去の日) で引くと上限まで + more
+    let (status, _) = send(r, a, "GET", "/vein/auth-log", None).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, v) = send_as(
+        r,
+        a,
+        Some("admin"),
+        "GET",
+        "/vein/auth-log?day=2026-11-09",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    let entries = v["entries"].as_array().unwrap();
+    assert_eq!(
+        (entries.len(), v["more"].as_bool()),
+        (AUTH_LOG_MAX, Some(true))
+    );
+    assert_eq!(entries[0]["device_id"], "kiosk-9");
+    assert_eq!(entries[0]["kind"], "auth");
+    assert_eq!(entries[0]["employee_id"], Value::Null);
+    let (_, v) = send_as(
+        r,
+        a,
+        Some("admin"),
+        "GET",
+        "/vein/auth-log?day=2026-11-09&device_id=kiosk-1",
+        None,
+    )
+    .await;
+    assert_eq!(
+        (v["entries"].clone(), v["more"].as_bool()),
+        (json!([]), Some(false))
+    );
+
+    // ほかのテナントからは、そのテナントの 1 件だけ
+    assert_eq!(
+        r.list_auth_log(b, from, to, None, 100).await.unwrap().len(),
+        1
+    );
 }
 
 /// 照合 1 回ごとの記録と覚えの確かめの記録 (alc-migrations 239、Refs ippoan/alc-app#813): 口で足した行が日報の材料に

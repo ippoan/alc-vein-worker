@@ -256,6 +256,19 @@ impl VeinTemplatesRepository for WorkerVeinTemplatesRepository {
             .await
     }
 
+    async fn insert_enroll_report(
+        &self,
+        tenant_id: Uuid,
+        device_id: Option<String>,
+        report: &alc_vein::enroll_report::Report,
+    ) -> Result<(), DbError> {
+        self.timed(
+            self.inner
+                .insert_enroll_report(tenant_id, device_id, report),
+        )
+        .await
+    }
+
     async fn enroll_report_context(
         &self,
         tenant_id: Uuid,
