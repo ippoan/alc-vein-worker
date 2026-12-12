@@ -115,7 +115,7 @@ fn passed(score: Option<EntryScore>) -> bool {
 /// 2. **入れてよい撮影**: 残す枚どうしの合う数の中央値 ([`Proposal::kept_matches_median`]) 以上に、残す枚と合う撮影だけ
 ///    (本どうしの比べは管理者の弱い本の候補 [`crate::auth_shots::entry_scores`] と同じ。新しい閾値は作らない)。1 本も無ければ
 ///    `no_fitting_shot`
-/// 3. **入れる撮影**: 2 の撮影を 1 本ずつ、弱い枚を抜いて足した記録 (印で本を抜くのと同じ組み方) にし、**その撮影以外の回**を
+/// 3. **入れる撮影**: 2 の撮影を 1 本ずつ、弱い枚の位置にそのまま入れた記録 (ほかの枚の順は変えない) にし、**その撮影以外の回**を
 ///    記録の全体と照合し直す (`POST /vein/verify-shot` の判定と同じ)。合格した回が最多、同数なら粗い比較の中央値が最小の撮影
 /// 4. 3 の撮影で、置き換え前の記録 (同じ回) より合格が増えなければ `no_improvement`
 ///
@@ -179,8 +179,9 @@ pub fn propose(record: &str, shots: &[Shot]) -> Result<Proposal, &'static str> {
             if pick_matches < kept_median {
                 return None;
             }
+            // 弱い枚の位置にそのまま入れる (残す枚の順を変えない。記録の全体の照合は枚の順に効くため)
             let mut six = kept.clone();
-            six.push(chara);
+            six.insert(weak_index, chara);
             let new_record = crate::matcher::enroll_template(&six).ok()?;
             let after: Vec<(usize, Option<EntryScore>)> = (0..shots.len())
                 .filter(|&i| i != c)

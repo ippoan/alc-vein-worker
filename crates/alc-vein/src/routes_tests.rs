@@ -10720,7 +10720,7 @@ async fn replace_run_makes_a_replace_generation_judged_like_a_registration() {
             "before": { "passes": 3, "total": 5 }, "after": { "passes": 5, "total": 5 },
         })
     );
-    // 本人の記録と合い他の人と合わないので自動承認。端末は診断を送った端末、記録は 4 枚目を抜いて種 8 の撮影を足した 6 枚
+    // 本人の記録と合い他の人と合わないので自動承認。端末は診断を送った端末、記録は 4 枚目の位置に種 8 の撮影を入れた 6 枚 (ほかの枚の順は同じ)
     assert_eq!(
         (
             g.origin.as_str(),
@@ -10731,8 +10731,7 @@ async fn replace_run_makes_a_replace_generation_judged_like_a_registration() {
         ("replace", GEN_APPROVED, Some("auto"), Some("kiosk-1"))
     );
     let mut want = charas_of(&weak_record());
-    want.remove(3);
-    want.push(flip(matcher::synth::chara(8), 10, 300));
+    want[3] = flip(matcher::synth::chara(8), 10, 300);
     assert_eq!(
         charas_of(&g.record),
         charas_of(&matcher::enroll_template(&want).unwrap())
