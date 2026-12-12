@@ -48,6 +48,10 @@ pub struct NewMatchEvent {
     pub bh: Option<i32>,
     pub bl: Option<i32>,
     pub captured_at: DateTime<Utc>,
+    /// 照合した画面の URL の path (`/` で始まる。300 文字まで。alc-migrations 249)
+    pub page_url: Option<String>,
+    /// 照合した画面の名前 (`[a-z0-9-]` の 1〜32 文字。alc-migrations 249)
+    pub screen: Option<String>,
 }
 
 /// 覚えの確かめ 1 回 (表は alc-migrations 239 の `vein_study_check_events`。各件の中身は持たない)
@@ -567,21 +571,22 @@ pub mod sql {
     /// `captured_at`) と登録の結果 (`vein_enroll_reports`。`created_at`) を 1 本にする。
     /// $1 tenant_id / $2 始め (以上) / $3 終わり (未満) / $4 端末 (NULL なら全端末。端末の無い登録の結果は出ない) / $5 limit
     /// → at, device_id, employee_id, 名前, module_result, kind (`auth` / `enroll`), mode, via, hit_employee_id, hit の名前,
-    /// reason, outcome, shots, kept。名前は生きている社員だけ (`mismatch_alert::sql::MATCH_EVENT_HITS` と同じ引き方)。
+    /// reason, outcome, shots, kept, page_url, screen (page_url・screen は照合だけ)。名前は生きている社員だけ (`mismatch_alert::sql::MATCH_EVENT_HITS` と同じ引き方)。
     pub const LIST_AUTH_LOG: &str = r#"SELECT l.at, l.device_id, l.employee_id, e.name, l.module_result, l.kind, l.mode, l.via,
-        l.hit_employee_id, h.name, l.reason, l.outcome, l.shots, l.kept
+        l.hit_employee_id, h.name, l.reason, l.outcome, l.shots, l.kept, l.page_url, l.screen
     FROM (
         SELECT m.tenant_id, m.id, m.captured_at AS at, m.device_id,
             COALESCE(m.expected_employee_id, m.slot_employee_id) AS employee_id, m.result AS module_result,
             'auth'::text AS kind, m.mode, m.via, m.slot_employee_id AS hit_employee_id,
-            NULL::text AS reason, NULL::text AS outcome, NULL::bigint AS shots, NULL::bigint AS kept
+            NULL::text AS reason, NULL::text AS outcome, NULL::bigint AS shots, NULL::bigint AS kept,
+            m.page_url, m.screen
         FROM vein_match_events m
         WHERE m.tenant_id = $1 AND m.captured_at >= $2 AND m.captured_at < $3
           AND ($4::text IS NULL OR m.device_id = $4)
         UNION ALL
         SELECT r.tenant_id, r.id, r.created_at, r.device_id, r.employee_id, r.result,
             'enroll'::text, NULL::text, NULL::text, NULL::uuid,
-            r.reason, r.outcome, r.shots::bigint, r.kept::bigint
+            r.reason, r.outcome, r.shots::bigint, r.kept::bigint, NULL::text, NULL::text
         FROM vein_enroll_reports r
         WHERE r.tenant_id = $1 AND r.created_at >= $2 AND r.created_at < $3
           AND ($4::text IS NULL OR r.device_id = $4)
@@ -605,13 +610,13 @@ pub mod sql {
     /// $1 tenant_id / $2 device_id / $3 firmware / $4 mode / $5 expected_employee_id / $6 result / $7 slot /
     /// $8 slot_employee_id / $9 via / $10 rule / $11 score / $12 threshold / $13 thresholds / $14 fv_slot /
     /// $15 fp_slot / $16 fv_score / $17 learned_slot / $18 gray / $19 ir / $20 frames / $21 xg / $22 ident_ms /
-    /// $23 error / $24 captured_at / $25 bh / $26 bl。
+    /// $23 error / $24 captured_at / $25 bh / $26 bl / $27 page_url / $28 screen。
     pub const INSERT_MATCH_EVENT: &str = r#"INSERT INTO alc_api.vein_match_events
         (tenant_id, device_id, firmware, mode, expected_employee_id, result, slot, slot_employee_id, via, rule,
          score, threshold, thresholds, fv_slot, fp_slot, fv_score, learned_slot, gray, ir, frames, xg, ident_ms,
-         error, captured_at, bh, bl)
+         error, captured_at, bh, bl, page_url, screen)
     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22,
-            $23, $24, $25, $26)"#;
+            $23, $24, $25, $26, $27, $28)"#;
 
     /// 覚えの確かめ 1 回を 1 行足す (study-check が判定したたびに)。
     /// $1 tenant_id / $2 device_id / $3 slot / $4 employee_id / $5 keep / $6 learned / $7 passed / $8 owner_failed /
