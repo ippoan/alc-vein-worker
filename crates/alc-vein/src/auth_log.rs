@@ -1,13 +1,16 @@
-//! 端末ごとの「何時に誰が指静脈で認証したか」の一覧 (タイムカードの形)。
+//! 端末ごとの「何時に誰が指静脈で認証・登録したか」の一覧 (タイムカードの形)。
 //!
-//! 新しく記録は取らない。端末が認証のたびに送る認証ログ (`vein_auth_shots`。90 日で消える) を、日本時間の 1 日ぶん
-//! 古い順に、乗務員の名前と端末の名前を添えて返す。撮影そのもの・判定の中身は返さない。
+//! 新しく記録は取らない。端末が照合 1 回ごとに送る記録 (`vein_match_events`。撮影の無い回・指紋互換の層で通した回も
+//! 届く) と、登録が終わった端末が送る登録の結果 (`vein_enroll_reports`) を 1 本にし、日本時間の 1 日ぶん古い順に、
+//! 乗務員の名前と端末の名前を添えて返す (どちらも 90 日で消える)。撮影そのもの・判定の中身は返さない。
 //!
 //! - `GET /vein/auth-log?day=YYYY-MM-DD&device_id=` — 管理者 (`AuthUser` の role = admin。alc-app の管理画面) か
 //!   開発者 (`X-User-Developer: 1`。MCP)。`day` を省くと今日 (日本時間)。今日より後と読めない日付は 400 `bad_day`。
-//!   `device_id` を省くと全端末。形の違う `device_id` は 400 `bad_device_id`。
-//!   200 `{"day", "device_id", "entries": [{at, device_id, device_name, employee_id, employee_name, module_result}], "more"}`。
-//!   1 日 [`AUTH_LOG_MAX`] 件を超えたら先頭から [`AUTH_LOG_MAX`] 件と `more: true`。
+//!   `device_id` を省くと全端末 (端末の無い登録の結果も出る)。形の違う `device_id` は 400 `bad_device_id`。
+//!   200 `{"day", "device_id", "entries": [{at, device_id, device_name, employee_id, employee_name, module_result,
+//!   kind, mode, via, hit_employee_id, hit_employee_name, reason, outcome, shots, kept}], "more"}`。
+//!   `kind` = `auth` (照合。mode / via / hit_* が入る) / `enroll` (登録の結果。reason / outcome / shots / kept が入る)。
+//!   無い欄は null。1 日 [`AUTH_LOG_MAX`] 件を超えたら先頭から [`AUTH_LOG_MAX`] 件と `more: true`。
 
 use alc_core_wasm::api_error::{internal_error, ApiError};
 use alc_core_wasm::{AuthUser, TenantId};
@@ -30,18 +33,36 @@ use crate::VeinState;
 /// 1 回に返す件数の上限 (1 日の全端末ぶん)
 pub const AUTH_LOG_MAX: usize = 1000;
 
-/// 認証 1 回。`at` はサーバーが受け取った時刻 (端末の時計は狂うことがあるので使わない)
+/// 照合 1 回か登録の結果 1 件。`at` は照合なら端末で結果を受けた時刻 (`captured_at`)、登録の結果ならサーバーが受け取った時刻
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AuthLogEntry {
     pub at: DateTime<Utc>,
-    pub device_id: String,
-    /// 画面と読み上げ用の端末の名前 (auth-worker の端末名。引けなければ id の先頭)。DB からは空で返り、口で埋める
+    /// 端末 (登録の結果を管理者の token で送ったときは None)
+    pub device_id: Option<String>,
+    /// 画面と読み上げ用の端末の名前 (auth-worker の端末名。引けなければ id の先頭。端末が無ければ空)。DB からは空で返り、口で埋める
     pub device_name: String,
-    pub employee_id: Uuid,
+    /// 乗務員 (照合は本人として照合した人、無ければ当たった人。1:N の不一致は None)
+    pub employee_id: Option<Uuid>,
     /// 乗務員の名前 (名簿に無ければ None)
     pub employee_name: Option<String>,
-    /// モジュールの判定 (`IDENTIFIED` / `NOMATCH` など、端末が送った語のまま)
+    /// 照合はモジュールの判定 (`IDENTIFIED` / `NOMATCH` / `ERROR`)、登録の結果は `success` / `failure`
     pub module_result: String,
+    /// `auth` (照合) / `enroll` (登録の結果)
+    pub kind: String,
+    /// 照合の形 (`verify` / `identify`)
+    pub mode: Option<String>,
+    /// 通した層 (`FV` / `FP`)
+    pub via: Option<String>,
+    /// 照合で当たった乗務員
+    pub hit_employee_id: Option<Uuid>,
+    pub hit_employee_name: Option<String>,
+    /// 登録の失敗の理由
+    pub reason: Option<String>,
+    /// 登録の成功の扱い (`pending` / `auto_approved` / `device_pending`)
+    pub outcome: Option<String>,
+    /// 登録の撮影回数・残した枚数
+    pub shots: Option<i64>,
+    pub kept: Option<i64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -111,7 +132,9 @@ async fn list_auth_log(
         _ => None,
     };
     for e in &mut entries {
-        e.device_name = device_name(&e.device_id, labels.as_ref());
+        if let Some(id) = &e.device_id {
+            e.device_name = device_name(id, labels.as_ref());
+        }
     }
     Ok(Json(json!({
         "day": day.to_string(),

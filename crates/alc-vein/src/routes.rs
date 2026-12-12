@@ -760,7 +760,7 @@ async fn notify_enroll_collision(
 }
 
 /// 指静脈の登録が終わった (成功・失敗とも) ことを、「指静脈の日報」のグループ ([`crate::report::REPORT_GROUP`]) の使える宛先へ
-/// メールで 1 通知らせる (保存はしない。Refs ippoan/alc-app#745 #813)。端末・管理者のどちらの token でも受ける
+/// メールで 1 通知らせる。メールの前に `vein_enroll_reports` へ 1 行保存する (失敗してもメールは送る。Refs ippoan/alc-app#745 #813 #953)。端末・管理者のどちらの token でも受ける
 /// (`X-Device-Id` は任意。形が違えば 422 `invalid_device_id`)。本文は [`crate::enroll_report::Report`] で、形が違えば
 /// 422 `invalid_enroll_report`。氏名は乗務員 ID からサーバーで引く。送り手が無ければ 200 `{"sent": false, "reason": "mail_unavailable"}`、
 /// 宛先が無ければ `no_recipients`。送ったら 200 `{"sent": 送れたか, "delivered": 通数, "failed": 失敗した通数}` (宛先は返さない)
@@ -776,6 +776,15 @@ async fn post_enroll_report(
             "invalid_enroll_report",
             "result / outcome / 整数 (0〜100000) / 点数 (3 個) / 枚ごとの判定が正しくありません",
         ));
+    }
+    // 保存してからメール。保存に失敗してもメールは送り、応答は変えない (ログだけ)
+    if state
+        .templates
+        .insert_enroll_report(tenant_id, device_id.clone(), &body)
+        .await
+        .is_err()
+    {
+        tracing::error!("vein insert_enroll_report failed");
     }
     let sent = crate::enroll_report::notify(&state, tenant_id, device_id.as_deref(), &body)
         .await

@@ -415,8 +415,43 @@ pub async fn list_auth_log(
             employee_id: r.get(2),
             employee_name: r.get(3),
             module_result: r.get(4),
+            kind: r.get(5),
+            mode: r.get(6),
+            via: r.get(7),
+            hit_employee_id: r.get(8),
+            hit_employee_name: r.get(9),
+            reason: r.get(10),
+            outcome: r.get(11),
+            shots: r.get(12),
+            kept: r.get(13),
         })
         .collect())
+}
+
+/// [`sql::INSERT_ENROLL_REPORT`]。
+pub async fn insert_enroll_report(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    device_id: &Option<String>,
+    r: &crate::enroll_report::Report,
+) -> Result<(), tokio_postgres::Error> {
+    tx.execute_typed(
+        sql::INSERT_ENROLL_REPORT,
+        &[
+            (&tenant_id, Type::UUID),
+            (device_id, Type::TEXT),
+            (&r.employee_id, Type::UUID),
+            (&r.result, Type::TEXT),
+            (&r.reason, Type::TEXT),
+            (&r.shots, Type::INT8),
+            (&r.kept, Type::INT8),
+            (&r.line, Type::TEXT),
+            (&r.outcome, Type::TEXT),
+            (&r.others_skipped, Type::INT8),
+        ],
+    )
+    .await?;
+    Ok(())
 }
 
 /// [`sql::PURGE_AUTH_SHOTS`]。消した行数。
@@ -491,7 +526,7 @@ pub async fn insert_study_check_event(
     Ok(())
 }
 
-/// [`sql::PURGE_MATCH_EVENTS`]。消した行数 (2 表の合計)。
+/// [`sql::PURGE_MATCH_EVENTS`]。消した行数 (3 表の合計)。
 pub async fn purge_match_events(tx: &TenantTx<'_>) -> Result<i64, tokio_postgres::Error> {
     let row = tx.query_typed_one(sql::PURGE_MATCH_EVENTS, &[]).await?;
     Ok(row.get(0))
@@ -1895,6 +1930,24 @@ impl VeinTemplatesRepository for PgVeinTemplates {
         client
             .tenant_tx(tenant_id, move |tx| {
                 Box::pin(async move { insert_match_event(tx, tenant_id, &event).await })
+            })
+            .await
+            .map_err(db_err)
+    }
+
+    async fn insert_enroll_report(
+        &self,
+        tenant_id: Uuid,
+        device_id: Option<String>,
+        report: &crate::enroll_report::Report,
+    ) -> Result<(), DbError> {
+        let report = report.clone();
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(
+                    async move { insert_enroll_report(tx, tenant_id, &device_id, &report).await },
+                )
             })
             .await
             .map_err(db_err)

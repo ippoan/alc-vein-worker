@@ -563,15 +563,40 @@ pub mod sql {
     ORDER BY s.created_at DESC, s.id DESC
     LIMIT $2"#;
 
-    /// 端末ごとの認証の一覧 (タイムカードの形。古い順)。$1 tenant_id / $2 始め (以上) / $3 終わり (未満) /
-    /// $4 端末 (NULL なら全端末) / $5 limit → created_at, device_id, employee_id, 名前 (名簿に無ければ NULL), module_result。
-    pub const LIST_AUTH_LOG: &str = r#"SELECT s.created_at, s.device_id, s.employee_id, e.name, s.module_result
-    FROM vein_auth_shots s
-    LEFT JOIN employees e ON e.id = s.employee_id AND e.tenant_id = s.tenant_id
-    WHERE s.tenant_id = $1 AND s.created_at >= $2 AND s.created_at < $3
-      AND ($4::text IS NULL OR s.device_id = $4)
-    ORDER BY s.created_at, s.id
+    /// 端末ごとの認証の一覧 (タイムカードの形。古い順)。照合 1 回ごとの記録 (`vein_match_events`。日付と時刻は
+    /// `captured_at`) と登録の結果 (`vein_enroll_reports`。`created_at`) を 1 本にする。
+    /// $1 tenant_id / $2 始め (以上) / $3 終わり (未満) / $4 端末 (NULL なら全端末。端末の無い登録の結果は出ない) / $5 limit
+    /// → at, device_id, employee_id, 名前, module_result, kind (`auth` / `enroll`), mode, via, hit_employee_id, hit の名前,
+    /// reason, outcome, shots, kept。名前は生きている社員だけ (`mismatch_alert::sql::MATCH_EVENT_HITS` と同じ引き方)。
+    pub const LIST_AUTH_LOG: &str = r#"SELECT l.at, l.device_id, l.employee_id, e.name, l.module_result, l.kind, l.mode, l.via,
+        l.hit_employee_id, h.name, l.reason, l.outcome, l.shots, l.kept
+    FROM (
+        SELECT m.tenant_id, m.id, m.captured_at AS at, m.device_id,
+            COALESCE(m.expected_employee_id, m.slot_employee_id) AS employee_id, m.result AS module_result,
+            'auth'::text AS kind, m.mode, m.via, m.slot_employee_id AS hit_employee_id,
+            NULL::text AS reason, NULL::text AS outcome, NULL::bigint AS shots, NULL::bigint AS kept
+        FROM vein_match_events m
+        WHERE m.tenant_id = $1 AND m.captured_at >= $2 AND m.captured_at < $3
+          AND ($4::text IS NULL OR m.device_id = $4)
+        UNION ALL
+        SELECT r.tenant_id, r.id, r.created_at, r.device_id, r.employee_id, r.result,
+            'enroll'::text, NULL::text, NULL::text, NULL::uuid,
+            r.reason, r.outcome, r.shots::bigint, r.kept::bigint
+        FROM vein_enroll_reports r
+        WHERE r.tenant_id = $1 AND r.created_at >= $2 AND r.created_at < $3
+          AND ($4::text IS NULL OR r.device_id = $4)
+    ) l
+    LEFT JOIN employees e ON e.tenant_id = l.tenant_id AND e.id = l.employee_id AND e.deleted_at IS NULL
+    LEFT JOIN employees h ON h.tenant_id = l.tenant_id AND h.id = l.hit_employee_id AND h.deleted_at IS NULL
+    ORDER BY l.at, l.kind, l.id
     LIMIT $5"#;
+
+    /// 登録の結果を 1 行足す (`POST /vein/enroll-reports`。乗務員は確かめない。表は alc-migrations 248)。
+    /// $1 tenant_id / $2 device_id (NULL あり) / $3 employee_id / $4 result / $5 reason / $6 shots / $7 kept /
+    /// $8 line / $9 outcome / $10 others_skipped。
+    pub const INSERT_ENROLL_REPORT: &str = r#"INSERT INTO alc_api.vein_enroll_reports
+        (tenant_id, device_id, employee_id, result, reason, shots, kept, line, outcome, others_skipped)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)"#;
 
     /// 90 日より古い撮影を消す (テナントをまたぐ。SECURITY DEFINER の関数。判定は CASCADE で消える)。消した行数を返す。
     pub const PURGE_AUTH_SHOTS: &str = "SELECT alc_api.vein_auth_shots_purge()";
@@ -595,7 +620,7 @@ pub mod sql {
         (tenant_id, device_id, slot, employee_id, keep, learned, passed, owner_failed, others_matched, kept)
     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)"#;
 
-    /// 90 日より古い照合・覚えの確かめの行を消す (テナントをまたぐ。SECURITY DEFINER の関数)。消した行数 (2 表の合計) を返す。
+    /// 90 日より古い照合・覚えの確かめ・登録の結果の行を消す (テナントをまたぐ。SECURITY DEFINER の関数)。消した行数 (3 表の合計) を返す。
     pub const PURGE_MATCH_EVENTS: &str = "SELECT alc_api.vein_match_events_purge()";
 
     /// 生きている社員の氏名 ($2 の id のうち、そのテナントに居る人だけ)。$1 tenant_id / $2 UUID[] → id, name。
@@ -1048,7 +1073,7 @@ pub trait VeinTemplatesRepository: Send + Sync {
         limit: i64,
     ) -> Result<Vec<AuthShotStatus>, DbError>;
 
-    /// `from` 以上 `to` 未満に受け取った認証を古い順に `limit` 件まで (`device_id` が Some ならその端末だけ)。
+    /// `from` 以上 `to` 未満の照合の記録と登録の結果を古い順に `limit` 件まで (`device_id` が Some ならその端末だけ)。
     /// `device_name` は空で返す (口が端末名を引いて埋める)。
     async fn list_auth_log(
         &self,
@@ -1092,6 +1117,14 @@ pub trait VeinTemplatesRepository: Send + Sync {
         ids: &[Uuid],
     ) -> Result<crate::enroll_report::Context, DbError>;
 
+    /// 登録の結果 (形の検査を通ったもの) を 1 行足す。`device_id` は登録済みの端末 (無ければ None)。
+    async fn insert_enroll_report(
+        &self,
+        tenant_id: Uuid,
+        device_id: Option<String>,
+        report: &crate::enroll_report::Report,
+    ) -> Result<(), DbError>;
+
     /// 覚えの確かめ 1 回を 1 行足す。
     async fn insert_study_check_event(
         &self,
@@ -1099,7 +1132,7 @@ pub trait VeinTemplatesRepository: Send + Sync {
         event: &NewStudyCheckEvent,
     ) -> Result<(), DbError>;
 
-    /// 90 日より古い照合・覚えの確かめの行を、テナントをまたいで消す (定時実行)。消した行数を返す。
+    /// 90 日より古い照合・覚えの確かめ・登録の結果の行を、テナントをまたいで消す (定時実行)。消した行数を返す。
     async fn purge_match_events(&self) -> Result<i64, DbError>;
 
     /// 日報の対象のテナントの一覧 (`tenants`。RLS が無い)。
