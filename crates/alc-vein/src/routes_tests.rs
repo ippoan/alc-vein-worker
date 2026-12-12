@@ -10748,6 +10748,53 @@ async fn replace_proposes_nothing_when_no_shot_fits_or_nothing_improves_and_then
 }
 
 #[tokio::test]
+async fn replace_proposes_nothing_when_no_entry_stands_out_and_then_refuses_to_run() {
+    let (repo, trail) = trail_repo();
+    // 6 枚とも同じ指 (種 7) を少しずつずらしたもの。診断の撮影も種 7 の近く = どの枚も同じくらい合い、飛び抜けて外れる枚が無い
+    let charas: Vec<Vec<u8>> = (0..6).map(|j| seven(20, 100 + j)).collect();
+    let me = approved_module(
+        &repo,
+        "山田",
+        &matcher::enroll_template(&charas).unwrap(),
+        Some("kiosk-1"),
+    );
+    let shots: Vec<Value> = (0..4)
+        .map(|k| json!({ "n": k + 1, "shot": STANDARD.encode(seven(3, 200 + k)) }))
+        .collect();
+    let run = put_run(&trail, me, Some("kiosk-1"), now_ms(), Some(shots));
+    let (s, v) = post_replace(&repo, None, &[KIOSK], me, run, true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(
+        (&v["proposal"], &v["reason"]),
+        (&Value::Null, &json!("no_outlier"))
+    );
+    // 置き換えないときも、弱い枚と各枚の数は返す (弱い枚は他の枚の中央値から OUTLIER_MARGIN 未満)
+    let weak = assert_weakness(&v, 6);
+    let mut others: Vec<u64> = (0..6)
+        .filter(|&i| i != weak)
+        .map(|i| v["entries"][i]["coarse_median"].as_u64().unwrap())
+        .collect();
+    others.sort_unstable();
+    let weak_coarse = v["weak_stats"]["coarse_median"].as_u64().unwrap();
+    assert!(
+        weak_coarse < others[2] + u64::from(crate::record_replace::OUTLIER_MARGIN),
+        "{v}"
+    );
+    // 実行も提案が無ければ 409 で、世代を作らない
+    let gens_before = repo.gens.lock().unwrap().len();
+    let (s, v) = post_replace(&repo, None, &[KIOSK], me, run, false).await;
+    assert_eq!(
+        (s, &v["error"], &v["reason"]),
+        (
+            StatusCode::CONFLICT,
+            &json!("no_proposal"),
+            &json!("no_outlier")
+        )
+    );
+    assert_eq!(repo.gens.lock().unwrap().len(), gens_before);
+}
+
+#[tokio::test]
 async fn replace_run_makes_a_replace_generation_judged_like_a_registration() {
     let (repo, _trail, me, run) = weak_case();
     let (status, v) = post_replace(&repo, None, &[KIOSK], me, run, false).await;

@@ -16,6 +16,7 @@
 //!   `reason`。弱い枚 (`weak_index`・`weak_stats`) と 6 枚それぞれの数 (`entries` = `[{index, passes, coarse_median}]`、弱い枚を
 //!   選んだ数そのもの) は、**提案の有無にかかわらず**、弱い枚を選べたとき (`too_few_shots` 以外) に付ける (「弱い 1 枚を調べる」で
 //!   入れられる撮影が無くても、どの枚が弱いかは見せるため)。`proposal` の中の `weak_index`・`weak_stats` は互換のため残す。
+//!   弱い枚が他の枚より [`OUTLIER_MARGIN`] 以上外れていなければ、記録は悪くないので置き換えを計算せず `reason: "no_outlier"`。
 //!   実行は提案が無ければ 409 `no_proposal`
 //! - 実行 (`dry_run: false`) は計算をもう一度して、組んだ記録を登録と同じ判定にかけ、新しい世代 (端末 = 診断を送った端末) を作る。
 //!   200 `{generation_state: approved|pending, generation, generation_id, weak_index, pick_shot_n, before, after, auto_approve_blocked?}`
@@ -50,6 +51,12 @@ type Shot = (u8, (ShotKind, Vec<u8>));
 pub const NO_IMPROVEMENT: &str = "no_improvement";
 pub const TOO_FEW_SHOTS: &str = "too_few_shots";
 pub const NO_FITTING_SHOT: &str = "no_fitting_shot";
+/// 弱い枚が他の枚より飛び抜けて外れていない (記録は悪くない) ので置き換えない
+pub const NO_OUTLIER: &str = "no_outlier";
+
+/// 弱い枚の粗い比較の中央値が、他の枚の中央値の中央値よりこれ以上大きいときだけ「外れる枚」として置き換えを考える。
+/// 端末の登録の最後の判定 (`VEIN_ENROLL_OUTLIER_MARGIN` = 20) と同じ物差し
+pub const OUTLIER_MARGIN: u32 = 20;
 const UNREADABLE_RECORD: &str = "unreadable_record";
 
 #[derive(Debug, Deserialize)]
@@ -138,7 +145,9 @@ fn passed(score: Option<EntryScore>) -> bool {
 /// 置き換えの提案を作る (DB も R2 も見ない)。`record` は置き換え前の記録 (base64)、`shots` は診断の撮れた回。
 ///
 /// 1. **弱い枚**: 記録の各枚を単独の記録にし、全回の撮影と 1:1 に比べる (`POST /vein/verify-shot` の `detail` の `entries` と
-///    同じ比べ)。合格 (認証ログと同じ線) の数が最少、同数なら粗い比較の中央値が最大 (出ないものは最大扱い) の枚 (さらに同じなら前の枚)
+///    同じ比べ)。合格 (認証ログと同じ線) の数が最少、同数なら粗い比較の中央値が最大 (出ないものは最大扱い) の枚 (さらに同じなら前の枚)。
+///    その粗い比較の中央値が、他の枚の粗い比較の中央値の中央値より [`OUTLIER_MARGIN`] 以上大きくなければ (どちらかが出なくても)
+///    外れる枚は無い = 記録は悪くないので、置き換えを計算せず `no_outlier`
 /// 2. **入れてよい撮影**: 残す枚どうしの合う数の中央値 ([`Proposal::kept_matches_median`]) 以上に、残す枚と合う撮影だけ
 ///    (本どうしの比べは管理者の弱い本の候補 [`crate::auth_shots::entry_scores`] と同じ。新しい閾値は作らない)。1 本も無ければ
 ///    `no_fitting_shot`
@@ -147,7 +156,7 @@ fn passed(score: Option<EntryScore>) -> bool {
 /// 4. 3 の撮影で、置き換え前の記録 (同じ回) より合格が増えなければ `no_improvement`
 ///
 /// 撮れた回が 2 本未満なら `too_few_shots`、記録が読めなければ `unreadable_record` (この 2 つだけは弱い枚も選ばない)。
-/// 2・4 で提案が無くても、1 の弱い枚 ([`Assessment::weakness`]) は返す。
+/// 1 の `no_outlier`・2・4 で提案が無くても、1 の弱い枚 ([`Assessment::weakness`]) は返す。
 pub fn propose(record: &str, shots: &[Shot]) -> Result<Assessment, &'static str> {
     let charas = STANDARD
         .decode(record)
@@ -191,8 +200,27 @@ pub fn propose(record: &str, shots: &[Shot]) -> Result<Assessment, &'static str>
             })
             .collect(),
     };
-    let proposal = replacement(record, shots, &charas, &singles, &stats, weak_index);
+    let proposal = if is_outlier(&stats, weak_index) {
+        replacement(record, shots, &charas, &singles, &stats, weak_index)
+    } else {
+        Err(NO_OUTLIER)
+    };
     Ok(Assessment { weakness, proposal })
+}
+
+/// 弱い枚 `weak_index` の粗い比較の中央値が、他の枚の粗い比較の中央値 (出ない枚は除く) の中央値より [`OUTLIER_MARGIN`] 以上
+/// 大きいか。どちらかが出なければ外れとしない
+fn is_outlier(stats: &[WeakStats], weak_index: usize) -> bool {
+    let others = median(
+        (0..stats.len())
+            .filter(|&i| i != weak_index)
+            .filter_map(|i| stats[i].coarse_median)
+            .collect(),
+    );
+    matches!(
+        (stats[weak_index].coarse_median, others),
+        (Some(weak), Some(others)) if weak >= others.saturating_add(OUTLIER_MARGIN)
+    )
 }
 
 /// [`propose`] の 2〜4 (弱い枚 `weak_index` を選んだ後の、入れてよい撮影・入れる撮影・前後の比べ)
@@ -394,4 +422,37 @@ pub(crate) async fn replace(
         out["auto_approve_blocked"] = json!(reason);
     }
     Ok(Json(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stats(medians: &[Option<u32>]) -> Vec<WeakStats> {
+        medians
+            .iter()
+            .map(|&coarse_median| WeakStats {
+                passes: 0,
+                coarse_median,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_entry_is_an_outlier_only_when_it_is_the_margin_above_the_others_median() {
+        // 診断 10 回で 8 回通る記録の実例: 一番大きい 49 も他の 5 枚の中央値 42 から 7 しか離れていない
+        let fine = stats(&[Some(49), Some(45), Some(37), Some(42), Some(44), Some(31)]);
+        assert!(!is_outlier(&fine, 0));
+        // 他が 40 前後で 1 枚だけ 72 (中央値 40 から 32 離れる)
+        let one_off = stats(&[Some(40), Some(41), Some(39), Some(72), Some(42), Some(38)]);
+        assert!(is_outlier(&one_off, 3));
+        // ちょうど OUTLIER_MARGIN 離れれば外れ、1 足りなければ外れではない
+        let edge = |weak| stats(&[Some(40), Some(40), Some(weak), Some(40), Some(40), Some(40)]);
+        assert!(is_outlier(&edge(40 + OUTLIER_MARGIN), 2));
+        assert!(!is_outlier(&edge(39 + OUTLIER_MARGIN), 2));
+        // 弱い枚・他の枚のどちらかの数が出なければ外れとしない (出ない他の枚は中央値から除く)
+        assert!(!is_outlier(&stats(&[None, Some(40), Some(40)]), 0));
+        assert!(!is_outlier(&stats(&[Some(90), None, None]), 0));
+        assert!(is_outlier(&stats(&[Some(90), None, Some(40)]), 0));
+    }
 }
