@@ -17,6 +17,7 @@
 //! - 登録の結果のメール ([`enroll_report`]): 登録が終わった端末が送る結果 (`POST /vein/enroll-reports`) を管理者へ 1 通 (`vein_enroll_reports` にも保存し、認証の一覧 [`auth_log`] に出す)
 //! - 登録の失敗の跡 ([`enroll_trail`]): 失敗の報告を撮影 (暗号化) ごと R2 に 24 時間置き、`GET /vein/enroll-reports` で読む
 //! - 診断の結果 ([`diagnosis_trail`]): 端末の診断画面が送る結果と撮影 (どちらも暗号化) を R2 に 1 日置き、`GET /vein/diagnosis-reports` で管理者・開発者が読む
+//! - 記録の弱い 1 枚の置き換え ([`record_replace`]): 診断の撮影で、配っている記録のどの回とも合わない 1 枚を置き換える提案と、押されたときの新しい世代
 //! - 日報の照合・覚えの確かめの節 ([`report_events`]): 端末が送る照合 1 回ごとの記録 (`POST /vein/match-events`) の集計と文面
 
 pub mod auth_log;
@@ -29,6 +30,7 @@ pub mod generations;
 pub mod matcher;
 pub mod mismatch_alert;
 pub mod pg;
+pub mod record_replace;
 pub mod refine;
 pub mod repo;
 pub mod report;

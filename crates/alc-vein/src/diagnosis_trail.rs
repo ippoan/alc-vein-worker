@@ -13,6 +13,8 @@
 //! - 読む: `GET /vein/diagnosis-reports?employee_id=<uuid、省略可>&limit=<1..50、既定 10>` — 管理者か開発者だけ (端末の鍵は 403)。
 //!   新しい順に 200 `{"reports": [{run_id, created_at_ms, device_id, employee_id, results, shot_count}]}`。`results` は復号して返す。
 //!   **撮影 (平文も暗号文も) は返さない。** 24 時間より古いもの・復号できないもの (ログに 1 行) は返さない
+//! - 使う: 記録の弱い 1 枚を、その回の撮影で置き換える口 ([`crate::record_replace`]) が [`find_run`] で 1 回を読み、撮影を
+//!   worker の中だけで復号する (外へは返さない)
 
 use alc_core_wasm::api_error::{internal_error, ApiError};
 use alc_core_wasm::{AuthUser, TenantId};
@@ -31,7 +33,7 @@ use crate::auth_shots::require_developer;
 use crate::enroll_report::EnrollShot;
 use crate::enroll_trail::{
     authorize, bad_request, encrypted_images, kept_images, key_under, list_recent, parse_limit,
-    trail_store, ListQuery, TRAIL_PREFIX,
+    trail_store, ListQuery, TRAIL_PREFIX, TRAIL_TTL_MS,
 };
 use crate::routes::{registered_device_id, require_admin};
 use crate::VeinState;
@@ -80,7 +82,7 @@ fn unavailable(code: &str) -> ApiError {
 }
 
 /// 鍵 (Secrets Store の `SSO_ENCRYPTION_KEY`)。無ければ 503 `encryption_key_unavailable`
-fn key(state: &VeinState) -> Result<&str, ApiError> {
+pub(crate) fn key(state: &VeinState) -> Result<&str, ApiError> {
     state
         .auth_shot_key
         .as_deref()
@@ -175,4 +177,67 @@ pub(crate) async fn list(
     let prefix = diagnosis_prefix(tenant_id, employee_id);
     let reports = list_recent(trails.as_ref(), prefix, limit, |b| view(b, key)).await?;
     Ok(Json(json!({ "reports": reports })))
+}
+
+/// 診断の 1 回 ([`find_run`])。撮影は復号済み (worker の中だけで使い、外へは返さない)
+#[derive(Debug)]
+pub(crate) struct DiagnosisRun {
+    /// 送った端末 (ブラウザから送ったなら `None`)
+    pub device_id: Option<String>,
+    /// 撮った枚 `[{n, shot}]` (撮影が無ければ空)
+    pub shots: Vec<EnrollShot>,
+}
+
+/// 乗務員 `employee_id` の診断のうち `run_id` の 1 回を読み、撮影を復号する。置き場・鍵が無ければ 503、
+/// 無い・読めない = 404 `diagnosis_not_found`、[`TRAIL_TTL_MS`] より古い = 410 `diagnosis_expired`、
+/// 撮影を復号できない = 500。R2 の段の失敗は 500
+pub(crate) async fn find_run(
+    state: &VeinState,
+    tenant_id: Uuid,
+    employee_id: Uuid,
+    run_id: Uuid,
+) -> Result<DiagnosisRun, ApiError> {
+    let trails = trail_store(state)?;
+    let key = key(state)?;
+    let suffix = format!("-{run_id}.json");
+    let found = trails
+        .list(diagnosis_prefix(tenant_id, Some(employee_id)))
+        .await
+        .map_err(|e| internal_error("vein diagnosis trail list", e))?
+        .into_iter()
+        .find(|k| k.ends_with(&suffix));
+    let body = match found {
+        Some(k) => trails
+            .get(k)
+            .await
+            .map_err(|e| internal_error("vein diagnosis trail get", e))?,
+        None => None,
+    };
+    let stored = body
+        .and_then(|b| serde_json::from_str::<Stored>(&b).ok())
+        .ok_or_else(|| {
+            (
+                StatusCode::NOT_FOUND,
+                Json(json!({ "error": "diagnosis_not_found" })),
+            )
+        })?;
+    if stored.created_at_ms < Utc::now().timestamp_millis() - TRAIL_TTL_MS {
+        return Err((
+            StatusCode::GONE,
+            Json(
+                json!({ "error": "diagnosis_expired", "message": "24 時間より前の診断は使えません" }),
+            ),
+        ));
+    }
+    let shots = match stored.shot_images_encrypted {
+        Some(enc) => decrypt_secret(&enc, key)
+            .ok()
+            .and_then(|plain| serde_json::from_str::<Vec<EnrollShot>>(&plain).ok())
+            .ok_or_else(|| internal_error("vein diagnosis shots", "unreadable shot images"))?,
+        None => vec![],
+    };
+    Ok(DiagnosisRun {
+        device_id: stored.device_id,
+        shots,
+    })
 }

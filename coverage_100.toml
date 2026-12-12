@@ -57,3 +57,7 @@ path = "crates/alc-vein/src/enroll_trail.rs"
 # 診断の結果 (端末の診断画面が送る結果と撮影を暗号化して R2 に 1 日置く・管理者と開発者が復号して読む口。Refs ippoan/alc-app-s3#390)
 [[files]]
 path = "crates/alc-vein/src/diagnosis_trail.rs"
+
+# 記録の弱い 1 枚を診断の撮影で置き換える口 (弱い枚・入れてよい撮影・入れる撮影の選び方・登録と同じ判定の新しい世代。Refs ippoan/alc-app-s3#390)
+[[files]]
+path = "crates/alc-vein/src/record_replace.rs"
