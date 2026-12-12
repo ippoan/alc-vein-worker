@@ -448,6 +448,8 @@ impl VeinTemplatesRepository for FakeRepo {
                     outcome: None,
                     shots: None,
                     kept: None,
+                    page_url: m.page_url.clone(),
+                    screen: m.screen.clone(),
                 }
             })
             .collect::<Vec<_>>();
@@ -473,6 +475,8 @@ impl VeinTemplatesRepository for FakeRepo {
                 outcome: r.outcome.clone(),
                 shots: r.shots,
                 kept: r.kept,
+                page_url: None,
+                screen: None,
             })
             .collect::<Vec<_>>();
         let mut all = [auth, enroll].concat();
@@ -3922,6 +3926,8 @@ fn log_event(device: &str, mode: &str, result: &str, ms: i64) -> NewMatchEvent {
         bh: None,
         bl: None,
         captured_at: Utc::now() - chrono::Duration::seconds(5) + chrono::Duration::milliseconds(ms),
+        page_url: None,
+        screen: None,
     }
 }
 
@@ -3937,6 +3943,8 @@ async fn auth_log_lists_match_events_and_enroll_reports_per_device_for_admins_an
             expected_employee_id: Some(id),
             slot_employee_id: Some(id),
             via: Some("FV".into()),
+            page_url: Some("/tenko/start?step=2".into()),
+            screen: Some("tenko-start".into()),
             ..log_event("kiosk-1", "verify", "IDENTIFIED", 0)
         },
         NewMatchEvent {
@@ -4016,6 +4024,7 @@ async fn auth_log_lists_match_events_and_enroll_reports_per_device_for_admins_an
             "kind": "auth", "mode": "verify", "via": "FV",
             "hit_employee_id": id, "hit_employee_name": "山田",
             "reason": null, "outcome": null, "shots": null, "kept": null,
+            "page_url": "/tenko/start?step=2", "screen": "tenko-start",
         })
     );
     // 1:N は当たった人を本人とし、FP の回も出す
@@ -4052,6 +4061,7 @@ async fn auth_log_lists_match_events_and_enroll_reports_per_device_for_admins_an
             "kind": "enroll", "mode": null, "via": null,
             "hit_employee_id": null, "hit_employee_name": null,
             "reason": "not_enough", "outcome": null, "shots": 10, "kept": 4,
+            "page_url": null, "screen": null,
         })
     );
     assert_eq!(
@@ -6165,6 +6175,8 @@ async fn match_event_is_saved_with_every_field() {
         "bl": 0,
         "firmware": "v1.2.3",
         "captured_at": "2026-11-09T01:02:03Z",
+        "page_url": "  /tenko/start?step=2  ",
+        "screen": "tenko-start",
         "unknown_field": "無視する",
     });
     let (status, v) = post_match_event(&repo, Some(b"kiosk-1"), body).await;
@@ -6200,7 +6212,66 @@ async fn match_event_is_saved_with_every_field() {
             bh: Some(7),
             bl: Some(0),
             captured_at: "2026-11-09T01:02:03Z".parse().unwrap(),
+            page_url: Some("/tenko/start?step=2".into()),
+            screen: Some("tenko-start".into()),
         }
+    );
+}
+
+#[tokio::test]
+async fn match_event_drops_a_bad_screen_or_url_and_still_saves() {
+    let repo = Arc::new(FakeRepo::default());
+    let url_300 = format!("/{}", "あ".repeat(299));
+    let cases: Vec<(Value, Value, Option<String>, Option<String>)> = vec![
+        // `/` で始まらない URL・使えない文字のある画面名は捨てる (記録は残す)
+        (
+            json!("http://example.com/tenko"),
+            json!("Kiosk!"),
+            None,
+            None,
+        ),
+        (json!("tenko/start"), json!(""), None, None),
+        (json!("   "), json!("a".repeat(33)), None, None),
+        (json!(null), json!("TENKO"), None, None),
+        // 301 文字の URL は 300 文字に切る・32 文字の画面名は採る
+        (
+            json!(format!("{url_300}x")),
+            json!("a".repeat(32)),
+            Some(url_300.clone()),
+            Some("a".repeat(32)),
+        ),
+        (
+            json!(url_300),
+            json!("vein-2"),
+            Some(url_300.clone()),
+            Some("vein-2".into()),
+        ),
+    ];
+    for (i, (page_url, screen, want_url, want_screen)) in cases.into_iter().enumerate() {
+        let body = json!({
+            "mode": "identify", "result": "NOMATCH", "captured_at": "2026-11-09T01:02:03Z",
+            "page_url": page_url, "screen": screen,
+        });
+        let (status, v) = post_match_event(&repo, Some(b"kiosk-1"), body).await;
+        assert_eq!((status, v), (StatusCode::CREATED, json!({})), "case {i}");
+        let saved = repo.match_events.lock().unwrap();
+        let last = &saved.last().unwrap().1;
+        assert_eq!(
+            (last.page_url.clone(), last.screen.clone()),
+            (want_url, want_screen),
+            "case {i}"
+        );
+        assert_eq!(saved.len(), i + 1);
+    }
+    // 送らなければ None
+    let body =
+        json!({ "mode": "identify", "result": "NOMATCH", "captured_at": "2026-11-09T01:02:03Z" });
+    post_match_event(&repo, Some(b"kiosk-1"), body).await;
+    let saved = repo.match_events.lock().unwrap();
+    let last = &saved.last().unwrap().1;
+    assert_eq!(
+        (last.page_url.as_deref(), last.screen.as_deref()),
+        (None, None)
     );
 }
 

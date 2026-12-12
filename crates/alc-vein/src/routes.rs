@@ -462,6 +462,8 @@ struct MatchEventBody {
     bh: Option<i64>,
     bl: Option<i64>,
     captured_at: DateTime<Utc>,
+    page_url: Option<String>,
+    screen: Option<String>,
 }
 
 /// 照合の記録の整数の上限 (0〜この値)
@@ -495,9 +497,33 @@ fn match_event_text(v: Option<String>) -> Result<Option<String>, ApiError> {
     }
 }
 
+/// `page_url` の文字数の上限 (超えた分は切る)
+const MATCH_EVENT_PAGE_URL_MAX: usize = 300;
+/// `screen` の文字数の上限
+const MATCH_EVENT_SCREEN_MAX: usize = 32;
+
+/// 照合した画面の URL。前後の空白を除き、`/` で始まらなければ None、[`MATCH_EVENT_PAGE_URL_MAX`] 文字を超えたら切る
+/// (合わない値で照合の記録を落とさないため 4xx にしない)
+fn match_event_page_url(v: Option<String>) -> Option<String> {
+    let s = v?;
+    let s = s.trim();
+    s.starts_with('/')
+        .then(|| s.chars().take(MATCH_EVENT_PAGE_URL_MAX).collect())
+}
+
+/// 照合した画面の名前。`[a-z0-9-]` の 1〜[`MATCH_EVENT_SCREEN_MAX`] 文字だけ採り、それ以外は None (4xx にしない)
+fn match_event_screen(v: Option<String>) -> Option<String> {
+    v.filter(|s| {
+        (1..=MATCH_EVENT_SCREEN_MAX).contains(&s.len())
+            && s.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    })
+}
+
 /// 端末が結果を受けるたびに送る照合 1 回の記録 (日報の分析用)。`X-Device-Id` 必須 (422 `device_id_required`)。
 /// mode は `verify` / `identify`、result は `IDENTIFIED` / `NOMATCH` / `ERROR`、via は `FV` / `FP` だけ。整数は 0〜100000、
 /// thresholds は 5 個まで、rule・error・firmware は 64 文字まで (超えたら 422 `invalid_match_event`)。乗務員の存在は確かめない。
+/// 画面の `page_url`・`screen` は合わなければ捨てる ([`match_event_page_url`]・[`match_event_screen`])。
 /// 1 行足して 201 `{}`
 async fn post_match_event(
     State(state): State<VeinState>,
@@ -555,6 +581,8 @@ async fn post_match_event(
         bh: match_event_int(body.bh)?,
         bl: match_event_int(body.bl)?,
         captured_at: body.captured_at,
+        page_url: match_event_page_url(body.page_url),
+        screen: match_event_screen(body.screen),
     };
     state
         .templates

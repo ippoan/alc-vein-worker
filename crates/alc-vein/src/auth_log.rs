@@ -8,8 +8,8 @@
 //!   開発者 (`X-User-Developer: 1`。MCP)。`day` を省くと今日 (日本時間)。今日より後と読めない日付は 400 `bad_day`。
 //!   `device_id` を省くと全端末 (端末の無い登録の結果も出る)。形の違う `device_id` は 400 `bad_device_id`。
 //!   200 `{"day", "device_id", "entries": [{at, device_id, device_name, employee_id, employee_name, module_result,
-//!   kind, mode, via, hit_employee_id, hit_employee_name, reason, outcome, shots, kept}], "more"}`。
-//!   `kind` = `auth` (照合。mode / via / hit_* が入る) / `enroll` (登録の結果。reason / outcome / shots / kept が入る)。
+//!   kind, mode, via, hit_employee_id, hit_employee_name, reason, outcome, shots, kept, page_url, screen}], "more"}`。
+//!   `kind` = `auth` (照合。mode / via / hit_* / page_url / screen が入る) / `enroll` (登録の結果。reason / outcome / shots / kept が入る)。
 //!   無い欄は null。1 日 [`AUTH_LOG_MAX`] 件を超えたら先頭から [`AUTH_LOG_MAX`] 件と `more: true`。
 
 use alc_core_wasm::api_error::{internal_error, ApiError};
@@ -63,6 +63,10 @@ pub struct AuthLogEntry {
     /// 登録の撮影回数・残した枚数
     pub shots: Option<i64>,
     pub kept: Option<i64>,
+    /// 照合した画面の URL の path (照合だけ。端末が送らなければ None)
+    pub page_url: Option<String>,
+    /// 照合した画面の名前 (照合だけ。端末が送らなければ None)
+    pub screen: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]

@@ -424,6 +424,8 @@ pub async fn list_auth_log(
             outcome: r.get(11),
             shots: r.get(12),
             kept: r.get(13),
+            page_url: r.get(14),
+            screen: r.get(15),
         })
         .collect())
 }
@@ -495,6 +497,8 @@ pub async fn insert_match_event(
             (&e.captured_at, Type::TIMESTAMPTZ),
             (&e.bh, Type::INT4),
             (&e.bl, Type::INT4),
+            (&e.page_url, Type::TEXT),
+            (&e.screen, Type::TEXT),
         ],
     )
     .await?;

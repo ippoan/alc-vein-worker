@@ -3147,6 +3147,8 @@ async fn auth_log_merges_match_events_and_enroll_reports() {
         bh: None,
         bl: None,
         captured_at: now + chrono::Duration::minutes(minutes),
+        page_url: None,
+        screen: None,
     };
     // 1:1 を FV で通した回 (本人 = 山田)
     r.insert_match_event(
@@ -3155,6 +3157,8 @@ async fn auth_log_merges_match_events_and_enroll_reports() {
             expected_employee_id: Some(yamada),
             slot_employee_id: Some(yamada),
             via: Some("FV".into()),
+            page_url: Some("/tenko/start?step=2".into()),
+            screen: Some("tenko-start".into()),
             ..event("kiosk-1", "verify", "IDENTIFIED", -30)
         },
     )
@@ -3284,6 +3288,14 @@ async fn auth_log_merges_match_events_and_enroll_reports() {
     assert!(log[..3]
         .iter()
         .all(|e| e.reason.is_none() && e.shots.is_none()));
+    // 照合した画面 (alc-migrations 249)。送らなかった回と登録の結果は NULL
+    assert_eq!(
+        (log[0].page_url.as_deref(), log[0].screen.as_deref()),
+        (Some("/tenko/start?step=2"), Some("tenko-start"))
+    );
+    assert!(log[1..]
+        .iter()
+        .all(|e| e.page_url.is_none() && e.screen.is_none()));
     // 登録の結果の欄
     assert_eq!(
         (
@@ -3437,6 +3449,8 @@ async fn match_events_feed_the_report_and_are_purged_after_90_days() {
         bh: None,
         bl: None,
         captured_at: at.parse().unwrap(),
+        page_url: None,
+        screen: None,
     };
     let study = |employee_id: Uuid| NewStudyCheckEvent {
         device_id: "kiosk-1".into(),
@@ -3688,6 +3702,8 @@ async fn mismatch_decision_counts_the_same_source_on_the_same_device_within_ten_
         bh: None,
         bl: None,
         captured_at: at,
+        page_url: None,
+        screen: None,
     };
     let repo = db.repo(APP_ROLE).await;
     let r = &repo.inner;
@@ -5902,6 +5918,8 @@ async fn capture_mark_decision_sends_for_every_marked_event() {
         bh,
         bl,
         captured_at: at.parse().unwrap(),
+        page_url: None,
+        screen: None,
     };
     let repo = db.repo(APP_ROLE).await;
     let r = &repo.inner;
