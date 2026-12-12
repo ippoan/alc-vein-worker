@@ -10442,6 +10442,27 @@ async fn post_replace(
 }
 
 /// 弱い記録を端末 kiosk-1 に配っている乗務員と、その端末の診断の 1 回
+/// dry run の応答の弱い枚 (`weak_index`・`weak_stats`・`entries`) が揃っていること: `entries` は記録の枚の数だけ位置の順に並び、
+/// 弱い枚の行は `weak_stats` と同じ数で、合格が最少。弱い枚の位置を返す
+fn assert_weakness(v: &Value, entries: usize) -> usize {
+    let weak = v["weak_index"].as_u64().expect("weak_index") as usize;
+    let rows = v["entries"].as_array().expect("entries");
+    assert_eq!(rows.len(), entries, "{v}");
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row["index"], json!(i), "{v}");
+        assert!(row["passes"].as_u64().unwrap() >= v["weak_stats"]["passes"].as_u64().unwrap());
+    }
+    assert_eq!(
+        (&rows[weak]["passes"], &rows[weak]["coarse_median"]),
+        (
+            &v["weak_stats"]["passes"],
+            &v["weak_stats"]["coarse_median"]
+        ),
+        "{v}"
+    );
+    weak
+}
+
 fn weak_case() -> (Arc<FakeRepo>, Arc<FakeTrail>, Uuid, Uuid) {
     let (repo, trail) = trail_repo();
     let me = approved_module(&repo, "山田", &weak_record(), Some("kiosk-1"));
@@ -10456,6 +10477,13 @@ async fn replace_dry_run_proposes_the_entry_no_shot_matches_and_the_shot_that_he
     let (status, v) = post_replace(&repo, None, &[KIOSK], me, run, true).await;
     assert_eq!(status, StatusCode::OK, "{v}");
     let p = &v["proposal"];
+    // 弱い枚は提案の外にも付く (提案の中の値と同じ)
+    assert_eq!(assert_weakness(&v, 6), 3);
+    assert_eq!(
+        (&v["weak_index"], &v["weak_stats"]),
+        (&p["weak_index"], &p["weak_stats"])
+    );
+    assert!(v.get("reason").is_none(), "{v}");
     // 4 枚目はどの回とも合わない。種 8 の回を 1 本入れると、残りの種 8 の回も合格する (4 回目が最初の同点)
     assert_eq!(
         (
@@ -10629,6 +10657,7 @@ async fn replace_needs_two_readable_shots_and_a_served_readable_record() {
     for shots in [None, Some(one)] {
         let (s, v) = dry(shots).await;
         assert_eq!(s, StatusCode::OK);
+        // 弱い枚も選ばない (weak_index・weak_stats・entries は付けない)
         assert_eq!(v, json!({ "proposal": null, "reason": "too_few_shots" }));
     }
     // 配っている記録が無い = 409、読めない = 422、DB の失敗 = 500
@@ -10686,12 +10715,24 @@ async fn replace_proposes_nothing_when_no_shot_fits_or_nothing_improves_and_then
     let run = put_run(&trail, me, Some("kiosk-1"), now_ms(), Some(far.clone()));
     let (s, v) = post_replace(&repo, None, &[KIOSK], me, run, true).await;
     assert_eq!(s, StatusCode::OK);
-    assert_eq!(v, json!({ "proposal": null, "reason": "no_fitting_shot" }));
+    // 提案は無くても、どの枚が弱いか (5 枚から外れた 5 枚目) は返す
+    assert_eq!(
+        (&v["proposal"], &v["reason"]),
+        (&Value::Null, &json!("no_fitting_shot"))
+    );
+    assert_eq!(assert_weakness(&v, 6), 4);
     // 5 枚と合う撮影を足すと、入れられるのはそれだけ。それでは他の回が増えないので提案しない
     far.push(json!({ "n": 9, "shot": STANDARD.encode(seven(20, 60)) }));
     let run = put_run(&trail, me, Some("kiosk-1"), now_ms(), Some(far));
     let (_, v) = post_replace(&repo, None, &[KIOSK], me, run, true).await;
-    assert_eq!(v, json!({ "proposal": null, "reason": "no_improvement" }));
+    assert_eq!(
+        (&v["proposal"], &v["reason"]),
+        (&Value::Null, &json!("no_improvement"))
+    );
+    assert_eq!(assert_weakness(&v, 6), 4);
+    // 撮影・記録は返さない
+    let text = v.to_string();
+    assert!(!text.contains(&STANDARD.encode(seven(20, 60))));
     // 実行も提案が無ければ 409 で、世代を作らない
     let gens_before = repo.gens.lock().unwrap().len();
     let (s, v) = post_replace(&repo, None, &[KIOSK], me, run, false).await;
