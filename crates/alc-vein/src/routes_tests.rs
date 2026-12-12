@@ -4809,7 +4809,8 @@ async fn verify_shot_without_detail_answers_exactly_as_before() {
 #[tokio::test]
 async fn verify_shot_detail_breaks_down_each_entry_and_the_top10_without_saving() {
     let repo = Arc::new(FakeRepo::default());
-    // 本人の記録の 3 枚目だけ別の指 (99)。他人は 99 の指
+    // 本人の記録の 3 枚目だけ別の指 (99)。他人は誰とも重ならない 55 の指 (本人の記録に 55 の枚を入れない:
+    // 入れると 55 の撮影で本人と他人が同点になり、順位が乗務員の ID (乱数) の順で決まってしまう)
     let me = approved_module(
         &repo,
         "山田",
@@ -4819,7 +4820,7 @@ async fn verify_shot_detail_breaks_down_each_entry_and_the_top10_without_saving(
     let other = approved_module(
         &repo,
         "他人",
-        &template_of_seeds(&[99, 99, 99]),
+        &template_of_seeds(&[55, 55, 55]),
         Some("kiosk-1"),
     );
     let gens_before = repo.gens.lock().unwrap().len();
@@ -4874,7 +4875,8 @@ async fn verify_shot_detail_breaks_down_each_entry_and_the_top10_without_saving(
     assert!(first["scores"].is_array() && first["coarse"].is_number() && first["rule"].is_string());
 
     // 他人の記録しか近くない撮影: 1 位が他人 (is_self: false) に入れ替わり、本人は 2 位
-    let (_, v) = detail(chara_shot(99), &[KIOSK]).await;
+    let (_, v) = detail(chara_shot(55), &[KIOSK]).await;
+    assert_eq!(v["top10"]["result"], "match", "{v}");
     let candidates = v["top10"]["candidates"].as_array().unwrap();
     assert_eq!(
         (
@@ -4887,8 +4889,13 @@ async fn verify_shot_detail_breaks_down_each_entry_and_the_top10_without_saving(
     );
     let mine = candidates.iter().find(|c| c["is_self"] == true).unwrap();
     assert_eq!(
-        (&mine["employee_id"], &mine["rank"]),
-        (&json!(me), &json!(2))
+        (&mine["employee_id"], &mine["rank"], &mine["matched"]),
+        (&json!(me), &json!(2), &json!(false))
+    );
+    // 同点ではない (順位が乗務員の ID の順に頼らない)
+    assert!(
+        mine["coarse"].as_u64() > candidates[0]["coarse"].as_u64(),
+        "{v}"
     );
     assert_eq!(
         candidates.iter().filter(|c| c["is_self"] == true).count(),
