@@ -385,6 +385,10 @@ struct VerifyShotBody {
     employee_id: Uuid,
     /// 認証ログと同じ base64 の 1 本撮りの記録 (生のテンプレート) か 0xbdbd の特徴量
     shot: String,
+    /// 詳しい結果 (`entries` / `top10` / `logic_version`) も返すか (端末の「指静脈の診断」の画面。
+    /// Refs ippoan/alc-app-s3#390)。省略は false で、そのときの応答は今までと同じ
+    #[serde(default)]
+    detail: bool,
 }
 
 #[derive(Deserialize)]
@@ -949,9 +953,10 @@ fn replace_own(records: &mut Vec<(Uuid, String)>, employee_id: Uuid, own: String
 
 /// 端末 `device_id` へ配る、全員ぶんの記録 (承認済みの世代がある乗務員。`gens` = 配る世代、乗務員の順)。
 /// 世代の印が効いていれば抜いた後の記録 (端末が持っているのはそれ。Refs ippoan/alc-app#745)。`ignore_trim` なら元の記録。
+/// 端末が分からない (`None` = ブラウザ) ときは全体の承認済みの最新 ([`serve`] の規則)。
 fn served_records(
     gens: &[GenerationRow],
-    device_id: &str,
+    device_id: Option<&str>,
     ignore_trim: bool,
 ) -> Vec<(Uuid, String)> {
     let mut out: Vec<(Uuid, String)> = Vec::new();
@@ -963,7 +968,7 @@ fn served_records(
             .position(|g| g.employee_id != id)
             .map_or(gens.len(), |n| start + n);
         let mine: Vec<&GenerationRow> = gens[start..end].iter().collect();
-        if let Some(served) = serve(&mine, Some(device_id), true) {
+        if let Some(served) = serve(&mine, device_id, true) {
             let g = served.generation;
             let record = if ignore_trim {
                 &g.record
@@ -984,7 +989,7 @@ fn served_record(
     device_id: &str,
     ignore_trim: bool,
 ) -> Option<String> {
-    served_records(gens, device_id, ignore_trim)
+    served_records(gens, Some(device_id), ignore_trim)
         .into_iter()
         .find(|(id, _)| *id == employee_id)
         .map(|(_, r)| r)
@@ -1031,7 +1036,7 @@ async fn post_auth_shot(
         served.as_deref().ok_or("no_approved_record"),
         Some(&shot),
     );
-    let gallery = build_gallery(&served_records(&gens, &device_id, false));
+    let gallery = build_gallery(&served_records(&gens, Some(&device_id), false));
     let judgment_top10 = judge_top10(&gallery, Some(&shot), true);
     let record = NewAuthShot {
         id: Uuid::new_v4(),
@@ -1094,9 +1099,18 @@ async fn post_auth_shot(
 /// [`judge_self`] と同じ方法で比べ、どれか 1 つでも合格 ([`passes`]) なら `matched`。記録が無い・読めないときは `matched: false`。
 /// モジュールが誰にも当てなかった撮影を本人として通す救済に使われるので、迷ったら落とす。
 /// 認証ログの許可テナントには縛らない (auth-worker が決める口の範囲だけ)。
+///
+/// `detail: true` なら、上に加えて照合が外れる理由を 1 回ごとに見る材料を返す (Refs ippoan/alc-app-s3#390。保存しない):
+/// - `entries`: 本人の配る記録 (端末 `X-Device-Id` へ配る世代。端末が無ければ全体の最新。認証ログと同じ) を 1 枚ずつ
+///   単独の記録にし、撮影と比べた結果 ([`shot_entries`])
+/// - `top10`: 認証ログの method = `top10` と同じ判定 (相手は配っている全員の記録。[`top10_detail`])
+/// - `logic_version`: 認証ログの判定と同じ版
+///
+/// 氏名・撮影・記録・特徴量は返さない。
 async fn verify_shot(
     State(state): State<VeinState>,
     Extension(TenantId(tenant_id)): Extension<TenantId>,
+    headers: HeaderMap,
     Json(body): Json<VerifyShotBody>,
 ) -> Result<Json<Value>, ApiError> {
     let shot = classify_shot(&body.shot).ok_or_else(|| {
@@ -1126,7 +1140,7 @@ async fn verify_shot(
                 c.scores.iter().map(|&s| u32::from(s)).sum::<u32>(),
             )
         });
-    Ok(Json(match best {
+    let mut out = match best {
         Some(c) => json!({
             "matched": c.matched,
             "rule": c.rule,
@@ -1134,7 +1148,90 @@ async fn verify_shot(
             "coarse": c.coarse,
         }),
         None => json!({ "matched": false, "rule": null, "scores": null, "coarse": null }),
-    }))
+    };
+    if !body.detail {
+        return Ok(Json(out));
+    }
+    // 認証ログ (`post_auth_shot`) と同じ材料: その端末へ配っている全員の記録 (読むだけ。書かない)
+    let device_id = registered_device_id(&headers)?;
+    let gens = state
+        .templates
+        .servable_generations(tenant_id, None, device_id.as_deref())
+        .await
+        .map_err(|e| internal_error("vein verify_shot servable_generations", e))?;
+    let records = served_records(&gens, device_id.as_deref(), false);
+    let own = records
+        .iter()
+        .find(|(id, _)| *id == body.employee_id)
+        .map(|(_, r)| r.as_str());
+    out["entries"] = json!(shot_entries(own, &shot));
+    out["top10"] = top10_detail(&build_gallery(&records), &shot, body.employee_id);
+    out["logic_version"] = json!(logic_version());
+    Ok(Json(out))
+}
+
+/// 記録 `record_b64` を 1 枚ずつ単独の記録 ([`crate::matcher::enroll_template`]。[`entry_scores`] と同じ組み方) にし、
+/// 撮影と 1:1 に比べた結果 (`POST /vein/verify-shot` の `detail`)。記録が無い・読めなければ空。
+/// 比べられない枚 (撮影が読めない等) は `scores` などが null。`shift` はその枚との位置のずれ ([`best_shot_shift`])。
+fn shot_entries(record_b64: Option<&str>, shot: &(ShotKind, Vec<u8>)) -> Vec<Value> {
+    let charas = record_b64
+        .and_then(|r| STANDARD.decode(r).ok())
+        .and_then(|t| template_to_charas(&t).ok())
+        .unwrap_or_default();
+    charas
+        .iter()
+        .enumerate()
+        .map(|(index, c)| {
+            let single = crate::matcher::enroll_template(&[c.to_vec()]).ok();
+            let judged = single.as_deref().and_then(|s| verify(s, shot).ok());
+            let shift = single.as_deref().and_then(|s| best_shot_shift(s, shot));
+            json!({
+                "index": index,
+                "scores": judged.map(|(v, _)| v.scores),
+                "coarse": judged.and_then(|(_, coarse)| coarse),
+                "rule": judged.and_then(|(v, _)| v.rule_name()),
+                "verified": judged.is_some_and(|(v, _)| v.verified),
+                "pass": judged.is_some_and(|(v, coarse)| passes(&v, coarse)),
+                "shift": shift.map(|s| json!({
+                    "dx": s.dx,
+                    "dy": s.dy,
+                    "overlap": s.overlap,
+                    "overlap0": s.overlap0,
+                })),
+            })
+        })
+        .collect()
+}
+
+/// [`judge_top10`] の結果を `POST /vein/verify-shot` の `detail` の形にする (氏名は載せない。画面が社員一覧から引く)。
+/// `is_self` は相手が名指しした本人か。
+fn top10_detail(
+    gallery: &Result<Gallery, &'static str>,
+    shot: &(ShotKind, Vec<u8>),
+    employee_id: Uuid,
+) -> Value {
+    let j = judge_top10(gallery, Some(shot), false);
+    let candidates: Vec<Value> = j
+        .candidates
+        .iter()
+        .map(|c| {
+            json!({
+                "rank": c.rank,
+                "employee_id": c.employee_id,
+                "is_self": c.employee_id == employee_id,
+                "scores": c.scores,
+                "coarse": c.coarse,
+                "rule": c.rule,
+                "matched": c.matched,
+            })
+        })
+        .collect();
+    json!({
+        "result": j.result,
+        "error": j.error,
+        "logic_version": j.logic_version,
+        "candidates": candidates,
+    })
 }
 
 /// 保存した撮影を今の計算で判定し直し、判定の表に行を足す (前の判定は消さない)。開発者だけ。
@@ -1184,16 +1281,16 @@ async fn rejudge(
         let top10_judgment = match snapshot {
             Some(snapshot) => {
                 let gallery = snapshot.and_then(|own| {
-                    let mut records = served_records(&gens, &s.device_id, true);
+                    let mut records = served_records(&gens, Some(&s.device_id), true);
                     replace_own(&mut records, s.employee_id, own);
                     build_gallery(&records)
                 });
                 judge_top10(&gallery, shot.as_ref(), false)
             }
             None => {
-                let gallery = galleries
-                    .entry(s.device_id.clone())
-                    .or_insert_with(|| build_gallery(&served_records(&gens, &s.device_id, true)));
+                let gallery = galleries.entry(s.device_id.clone()).or_insert_with(|| {
+                    build_gallery(&served_records(&gens, Some(&s.device_id), true))
+                });
                 let mut j = judge_top10(gallery, shot.as_ref(), false);
                 // 保存した記録が無い行は今の記録で判定したので、印を残す
                 j.logic_version.push_str(CURRENT_ENROLL_MARK);

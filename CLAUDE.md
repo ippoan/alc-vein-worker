@@ -5,6 +5,7 @@ backend (ippoan/rust-alc-api) から分けた repo (Refs ippoan/rust-alc-api#721
 
 - 直下 = Worker 本体 (workers-rs + tokio-postgres、wasm32-unknown-unknown。workspace の root)
 - `crates/alc-vein/` = 口 4 本 (+ 認証ログの `auth_shots` 3 本)・照合・trait・SQL の定数・repo の実装 `pg` (tokio-postgres。接続は持たない — 張るのは worker とテスト。テストの DB は process の中で起こす組み込みの PostgreSQL)
+- `POST /vein/verify-shot` の任意の欄 `detail: true` (Refs ippoan/alc-app-s3#390) は新しい口ではない: 本人の配る記録の枚ごとの点数 `entries`・認証ログと同じ `top10`・`logic_version` を足して返す (保存しない・鍵は取らない・氏名・撮影・記録は返さない)。省略 / false の応答は変えない
 - `container/` = staging の DB の image。SQL は ippoan/alc-migrations から取る
 
 ## コマンド
