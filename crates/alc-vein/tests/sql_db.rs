@@ -3748,10 +3748,14 @@ async fn mismatch_decision_counts_the_same_source_on_the_same_device_within_ten_
             Hit {
                 at: t0,
                 name: Some("山田".into()),
+                reason: None,
+                similarity: None,
             },
             Hit {
                 at: t0 + min(5),
                 name: None,
+                reason: None,
+                similarity: None,
             },
         ],
         emails: vec!["r@example.com".into()],
@@ -3809,11 +3813,15 @@ async fn mismatch_decision_counts_the_same_source_on_the_same_device_within_ten_
             hits: vec![
                 Hit {
                     at: t0,
-                    name: Some("山田".into())
+                    name: Some("山田".into()),
+                    reason: None,
+                    similarity: None,
                 },
                 Hit {
                     at: t0 + min(3),
-                    name: Some("山田".into())
+                    name: Some("山田".into()),
+                    reason: None,
+                    similarity: None,
                 },
             ],
             emails: vec!["r@example.com".into()]
@@ -5948,4 +5956,234 @@ async fn capture_mark_decision_sends_for_every_marked_event() {
     assert_eq!(r.capture_mark_decision(b).await.unwrap(), Decision::Quiet);
     repo.close().await;
     db.shutdown();
+}
+
+/// 顔認証 (alc-migrations 253、Refs ippoan/alc-app#975): 足した行が、不一致が続いたときの判定 (同じ端末・照合の不一致だけ。
+/// 理由と一致度つき)・認証の一覧 (method = face と写真の URL)・日報の材料に出て、ほかのテナントの社員の ID は口が 422 で止め、
+/// 90 日より古い行は定時の掃除で消える。
+#[tokio::test(flavor = "multi_thread")]
+async fn face_events_feed_the_alert_the_log_and_the_report_and_are_purged() {
+    use alc_vein::mismatch_alert::{Decision, Hit, Source};
+    use alc_vein::repo::NewFaceEvent;
+    let db = Embedded::start().await;
+    let mut prep = db.client(APP_ROLE).await;
+    let a = tenant(&mut prep.inner, "Face A").await;
+    let b = tenant(&mut prep.inner, "Face B").await;
+    let yamada = employee(&mut prep.inner, a, "山田").await;
+    let stranger = employee(&mut prep.inner, b, "他社").await;
+    prep.close().await;
+    let su = db.superuser().await;
+    add_report_recipient(&su.inner, a).await;
+    su.close().await;
+
+    let repo = db.repo(APP_ROLE).await;
+    let r = &repo.inner;
+    let t0: chrono::DateTime<chrono::Utc> = "2026-12-12T01:00:00Z".parse().unwrap();
+    let min = chrono::Duration::minutes;
+    let face = |device: Option<&str>,
+                employee: Option<Uuid>,
+                kind: &str,
+                result: &str,
+                reason: Option<&str>,
+                similarity: Option<f32>,
+                at| NewFaceEvent {
+        device_id: device.map(Into::into),
+        employee_id: employee,
+        kind: kind.into(),
+        result: result.into(),
+        reason: reason.map(Into::into),
+        best_similarity: similarity,
+        photo_url: Some("https://photos.example/face/1.jpg".into()),
+        screen: Some("kiosk".into()),
+        page_url: Some("/tenko".into()),
+        captured_at: at,
+    };
+    let first = r
+        .insert_face_event(
+            a,
+            &face(
+                Some("kiosk-1"),
+                Some(yamada),
+                "auth",
+                "nomatch",
+                Some("low_similarity"),
+                Some(0.412),
+                t0,
+            ),
+        )
+        .await
+        .unwrap();
+    // 通った回・別の端末・別のテナントの不一致は数えない
+    for (t, device, result, at) in [
+        (a, "kiosk-1", "match", 2),
+        (a, "kiosk-2", "nomatch", 3),
+        (b, "kiosk-1", "nomatch", 2),
+    ] {
+        r.insert_face_event(
+            t,
+            &face(Some(device), None, "auth", result, None, None, t0 + min(at)),
+        )
+        .await
+        .unwrap();
+    }
+    let decide = |anchor| async move {
+        r.mismatch_decision(a, Source::Face, "kiosk-1", anchor, chrono::Utc::now())
+            .await
+            .unwrap()
+    };
+    assert_eq!(decide(t0 + min(2)).await, Decision::Quiet);
+    r.insert_face_event(
+        a,
+        &face(
+            Some("kiosk-1"),
+            None,
+            "auth",
+            "nomatch",
+            Some("cancelled"),
+            None,
+            t0 + min(5),
+        ),
+    )
+    .await
+    .unwrap();
+    r.insert_face_event(
+        a,
+        &face(
+            None,
+            Some(yamada),
+            "enroll",
+            "failure",
+            Some("no_face"),
+            None,
+            t0 + min(6),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        decide(t0 + min(5)).await,
+        Decision::Send {
+            hits: vec![
+                Hit {
+                    at: t0,
+                    name: Some("山田".into()),
+                    reason: Some("low_similarity".into()),
+                    similarity: Some(41),
+                },
+                Hit {
+                    at: t0 + min(5),
+                    name: None,
+                    reason: Some("cancelled".into()),
+                    similarity: None,
+                },
+            ],
+            emails: vec!["r@example.com".into()],
+        }
+    );
+
+    // 認証の一覧: 顔の行は method = face、一致度と写真の URL つき (端末で絞れる)
+    let (from, to) = (t0 - min(60), t0 + min(60));
+    let log = r.list_auth_log(a, from, to, None, 100).await.unwrap();
+    assert_eq!(log.len(), 5);
+    assert!(log.iter().all(|e| e.method == "face"));
+    let e = &log[0];
+    assert_eq!(
+        (
+            e.kind.as_str(),
+            e.module_result.as_str(),
+            e.employee_name.as_deref(),
+            e.reason.as_deref(),
+            e.best_similarity,
+            e.photo_url.as_deref(),
+            e.screen.as_deref(),
+            e.page_url.as_deref()
+        ),
+        (
+            "auth",
+            "nomatch",
+            Some("山田"),
+            Some("low_similarity"),
+            Some(0.412),
+            Some("https://photos.example/face/1.jpg"),
+            Some("kiosk"),
+            Some("/tenko")
+        )
+    );
+    let enroll = log.iter().find(|e| e.kind == "enroll").unwrap();
+    assert_eq!(
+        (enroll.device_id.as_deref(), enroll.module_result.as_str()),
+        (None, "failure")
+    );
+    assert_eq!(
+        r.list_auth_log(a, from, to, Some("kiosk-2".into()), 100)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 日報の材料: 前日の顔認証 (古い順。一致度は百分率)
+    let facts = r.report_facts(a, from, to).await.unwrap();
+    let got: Vec<(&str, &str, Option<&str>, Option<i32>, Option<&str>)> = facts
+        .face_events
+        .iter()
+        .map(|f| {
+            (
+                f.kind.as_str(),
+                f.result.as_str(),
+                f.reason.as_deref(),
+                f.similarity,
+                f.name.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            (
+                "auth",
+                "nomatch",
+                Some("low_similarity"),
+                Some(41),
+                Some("山田")
+            ),
+            ("auth", "match", None, None, None),
+            ("auth", "nomatch", None, None, None),
+            ("auth", "nomatch", Some("cancelled"), None, None),
+            ("enroll", "failure", Some("no_face"), None, Some("山田")),
+        ]
+    );
+    assert_eq!(facts.face_events[0].device_id.as_deref(), Some("kiosk-1"));
+    assert_eq!(facts.face_events[0].employee_id, Some(yamada));
+
+    // 口: ほかのテナントの社員の ID は 422、そのテナントの社員なら 201
+    let body = |employee: Uuid| json!({ "kind": "auth", "result": "nomatch", "employee_id": employee, "captured_at": t0 });
+    let (status, v) = send_post(r, a, Some("kiosk-1"), "/vein/face-events", body(stranger)).await;
+    assert_eq!(
+        (status, &v["error"]),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            &json!("employee_not_found")
+        )
+    );
+    let (status, v) = send_post(r, a, Some("kiosk-1"), "/vein/face-events", body(yamada)).await;
+    assert_eq!(status, StatusCode::CREATED, "{v}");
+
+    // 掃除: 何も古くなければ 0。1 行を 91 日前にすると、その行だけが消える
+    assert_eq!(r.purge_match_events().await.unwrap(), 0);
+    repo.close().await;
+    let su = db.superuser().await;
+    let n = su
+        .inner
+        .execute(
+            "UPDATE alc_api.face_auth_events SET created_at = now() - interval '91 days' WHERE id = $1",
+            &[&first],
+        )
+        .await
+        .unwrap();
+    assert_eq!(n, 1);
+    su.close().await;
+    let repo = db.repo(APP_ROLE).await;
+    assert_eq!(repo.inner.purge_match_events().await.unwrap(), 1);
+    repo.close().await;
 }

@@ -1,7 +1,9 @@
 //! 同じ端末で指静脈の不一致が続いたら、日報を待たずにすぐメールで知らせる (Refs ippoan/alc-app#813)。
 //!
 //! 不一致 = 認証ログ `vein_auth_shots` の `module_result = 'NOMATCH'`、照合の記録 `vein_match_events` の
-//! `result = 'NOMATCH'`。新しい不一致を受けた時点で、同じテナント・同じ端末の直近 [`WINDOW_MINUTES`] 分
+//! `result = 'NOMATCH'`。顔認証 (Refs ippoan/alc-app#975) も同じ数え方で、`face_auth_events` の照合の
+//! `result = 'nomatch'` を数える ([`Source::Face`]。件名・本文は「顔認証」で、理由と一致度も書く)。
+//! 新しい不一致を受けた時点で、同じテナント・同じ端末の直近 [`WINDOW_MINUTES`] 分
 //! (その不一致の `captured_at` から遡る。この 1 件を含む) の不一致が [`MIN_COUNT`] 回以上なら 1 通送る
 //! (間引きはしない。送った記録の表も作らない)。
 //!
@@ -32,6 +34,18 @@ pub enum Source {
     MatchEvents,
     /// `POST /vein/auth-shots` (`vein_auth_shots`)
     AuthShots,
+    /// `POST /vein/face-events` (`face_auth_events` の照合の不一致。顔認証は 1:1 だけ。[`crate::face_events`])
+    Face,
+}
+
+impl Source {
+    /// 件名・本文の認証の名前
+    pub fn word(self) -> &'static str {
+        match self {
+            Source::Face => "顔認証",
+            Source::MatchEvents | Source::AuthShots => "指静脈",
+        }
+    }
 }
 
 /// 窓の中の不一致 1 回
@@ -41,6 +55,10 @@ pub struct Hit {
     pub at: DateTime<Utc>,
     /// その回の本人として照合しようとした乗務員の氏名 (1:N などで分からなければ `None`)
     pub name: Option<String>,
+    /// 顔認証の通らなかった理由 (指静脈は `None`)
+    pub reason: Option<String>,
+    /// 顔認証の一致度 (百分率に丸めたもの。指静脈は `None`)
+    pub similarity: Option<i32>,
 }
 
 /// 送るかどうかの判定
@@ -55,8 +73,9 @@ pub enum Decision {
 /// SQL (placeholder は `$n`)
 pub mod sql {
     /// 窓の中の照合の記録の不一致 (新しい順、20 件まで)。
-    /// $1 tenant_id / $2 device_id / $3 起点の時刻 → captured_at, 氏名 (`expected_employee_id` の乗務員。無ければ NULL)。
-    pub const MATCH_EVENT_HITS: &str = "SELECT m.captured_at, e.name FROM vein_match_events m \
+    /// $1 tenant_id / $2 device_id / $3 起点の時刻 → captured_at, 氏名 (`expected_employee_id` の乗務員。無ければ NULL),
+    /// 理由・一致度 (顔認証の [`FACE_HITS`] と列を揃えるための NULL)。
+    pub const MATCH_EVENT_HITS: &str = "SELECT m.captured_at, e.name, NULL::text, NULL::int FROM vein_match_events m \
          LEFT JOIN employees e ON e.tenant_id = m.tenant_id AND e.id = m.expected_employee_id AND e.deleted_at IS NULL \
          WHERE m.tenant_id = $1 AND m.device_id = $2 AND m.result = 'NOMATCH' \
          AND m.captured_at BETWEEN $3 - interval '10 minutes' AND $3 \
@@ -64,11 +83,20 @@ pub mod sql {
 
     /// 窓の中の認証ログの不一致 (新しい順、20 件まで)。引数と戻り値は [`MATCH_EVENT_HITS`] と同じ
     /// (氏名は `employee_id` の乗務員)。
-    pub const AUTH_SHOT_HITS: &str = "SELECT s.captured_at, e.name FROM vein_auth_shots s \
+    pub const AUTH_SHOT_HITS: &str = "SELECT s.captured_at, e.name, NULL::text, NULL::int FROM vein_auth_shots s \
          LEFT JOIN employees e ON e.tenant_id = s.tenant_id AND e.id = s.employee_id AND e.deleted_at IS NULL \
          WHERE s.tenant_id = $1 AND s.device_id = $2 AND s.module_result = 'NOMATCH' \
          AND s.captured_at BETWEEN $3 - interval '10 minutes' AND $3 \
          ORDER BY s.captured_at DESC, s.id LIMIT 20";
+
+    /// 窓の中の顔認証の照合の不一致 (新しい順、20 件まで)。引数は [`MATCH_EVENT_HITS`] と同じ
+    /// → captured_at, 氏名 (`employee_id` の乗務員), 理由, 一致度 (百分率に丸めた整数)。
+    pub const FACE_HITS: &str = "SELECT f.captured_at, e.name, f.reason, round(f.best_similarity * 100)::int \
+         FROM face_auth_events f \
+         LEFT JOIN employees e ON e.tenant_id = f.tenant_id AND e.id = f.employee_id AND e.deleted_at IS NULL \
+         WHERE f.tenant_id = $1 AND f.device_id = $2 AND f.kind = 'auth' AND f.result = 'nomatch' \
+         AND f.captured_at BETWEEN $3 - interval '10 minutes' AND $3 \
+         ORDER BY f.captured_at DESC, f.id LIMIT 20";
 
     /// その端末から、この時刻以降に照合の記録が届いているか (`created_at` = サーバーが受けた時刻)。
     /// $1 tenant_id / $2 device_id / $3 この時刻 → bool。
@@ -89,6 +117,7 @@ pub async fn lookup(
     let query = match source {
         Source::MatchEvents => sql::MATCH_EVENT_HITS,
         Source::AuthShots => sql::AUTH_SHOT_HITS,
+        Source::Face => sql::FACE_HITS,
     };
     let rows = tx
         .query_typed(
@@ -129,38 +158,52 @@ pub async fn lookup(
         .map(|r| Hit {
             at: r.get(0),
             name: r.get(1),
+            reason: r.get(2),
+            similarity: r.get(3),
         })
         .collect();
     Ok(Decision::Send { hits, emails })
 }
 
 /// 件名
-pub fn subject(device_name: &str) -> String {
+pub fn subject(source: Source, device_name: &str) -> String {
     format!(
-        "指静脈の不一致が続いています ({})",
+        "{}の不一致が続いています ({})",
+        source.word(),
         single_line(device_name)
     )
 }
 
-/// 件名と本文 (text)。時刻は JST の HH:MM:SS
-pub fn compose(device_name: &str, hits: &[Hit]) -> (String, String) {
+/// 件名と本文 (text)。時刻は JST の HH:MM:SS。顔認証は理由と一致度も書く
+pub fn compose(source: Source, device_name: &str, hits: &[Hit]) -> (String, String) {
     let name = single_line(device_name);
     let mut body = format!(
-        "端末 {name} で、指静脈の不一致が {WINDOW_MINUTES} 分以内に {} 回ありました。\n\n",
+        "端末 {name} で、{}の不一致が {WINDOW_MINUTES} 分以内に {} 回ありました。\n\n",
+        source.word(),
         hits.len()
     );
     for hit in hits {
-        let who = match &hit.name {
-            Some(n) => format!("{} さん", single_line(n)),
-            None => "誰か分からない (1:N)".to_owned(),
+        let who = match (&hit.name, source) {
+            (Some(n), _) => format!("{} さん", single_line(n)),
+            (None, Source::Face) => "誰として始めたか分からない".to_owned(),
+            (None, _) => "誰か分からない (1:N)".to_owned(),
+        };
+        let detail = if source == Source::Face {
+            format!(
+                " ({}・一致度 {})",
+                crate::face_events::reason_text(hit.reason.as_deref()),
+                crate::face_events::similarity_text(hit.similarity)
+            )
+        } else {
+            String::new()
         };
         body.push_str(&format!(
-            "・{} {who}\n",
+            "・{} {who}{detail}\n",
             hit.at.with_timezone(&jst()).format("%H:%M:%S")
         ));
     }
     body.push_str("\n詳しくは翌朝の日報に載ります。\n");
-    (subject(&name), body)
+    (subject(source, &name), body)
 }
 
 /// 保存の後に呼ぶ。送り手が無ければ DB も引かない。判定の失敗・送信の失敗はログ 1 行だけで、受け口の応答に出さない
@@ -193,7 +236,7 @@ pub async fn notify(
         None => None,
     };
     let name = device_name(device_id, names.as_ref());
-    let (subject, body) = compose(&name, &hits);
+    let (subject, body) = compose(source, &name, &hits);
     let log = |m: &str| tracing::error!("{m}");
     deliver(&mailer, emails, &subject, &body, &log).await;
 }

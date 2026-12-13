@@ -27,7 +27,7 @@ use crate::mismatch_alert::{Decision, Hit, Source};
 use crate::repo::{
     ApprovalItem, ApproveByEmployee, Approver, BaseTrimInfo, BiometricConsentItem, CollisionNotice,
     ConsentExclusionItem, CreatedGeneration, DeviceExclusionItem, GenApproval, GenSelector,
-    GenerationNote, GenerationRow, GenerationTrim, NewGeneration, NewMatchEvent,
+    GenerationNote, GenerationRow, GenerationTrim, NewFaceEvent, NewGeneration, NewMatchEvent,
     NewStudyCheckEvent, NewSyncReport, NoteCount, NoteSearch, PendingModuleItem, RecordTrimItem,
     RevokeOutcome, SyncReportRow, VeinTemplateRow, VeinTemplatesRepository, APPROVAL_ADMIN,
     APPROVAL_MANAGER, FORMAT_MODULE, GEN_APPROVED, GEN_PENDING, GEN_REVOKED, ORIGIN_REGISTER,
@@ -116,6 +116,8 @@ struct FakeRepo {
     consent_exclusions: Mutex<Vec<(Uuid, Uuid)>>,
     /// 登録の失敗の跡の置き場 (R2 の偽物。無ければ置かない)
     trail: Mutex<Option<crate::enroll_trail::SharedTrailStore>>,
+    /// 保存した顔認証 (テナント・行の id・中身)
+    face_events: Mutex<Vec<(Uuid, Uuid, NewFaceEvent)>>,
 }
 
 /// 保存した登録の結果の行 (テナント, 端末, 報告, 保存時刻)
@@ -452,6 +454,9 @@ impl VeinTemplatesRepository for FakeRepo {
                     kept: None,
                     page_url: m.page_url.clone(),
                     screen: m.screen.clone(),
+                    method: "vein".into(),
+                    best_similarity: None,
+                    photo_url: None,
                 }
             })
             .collect::<Vec<_>>();
@@ -479,9 +484,41 @@ impl VeinTemplatesRepository for FakeRepo {
                 kept: r.kept,
                 page_url: None,
                 screen: None,
+                method: "vein".into(),
+                best_similarity: None,
+                photo_url: None,
             })
             .collect::<Vec<_>>();
-        let mut all = [auth, enroll].concat();
+        let face = self
+            .face_events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(t, _, f)| *t == tenant_id && in_range(f.captured_at, f.device_id.as_ref()))
+            .map(|(_, _, f)| AuthLogEntry {
+                at: f.captured_at,
+                device_id: f.device_id.clone(),
+                device_name: String::new(),
+                employee_id: f.employee_id,
+                employee_name: name(f.employee_id),
+                module_result: f.result.clone(),
+                kind: f.kind.clone(),
+                mode: None,
+                via: None,
+                hit_employee_id: None,
+                hit_employee_name: None,
+                reason: f.reason.clone(),
+                outcome: None,
+                shots: None,
+                kept: None,
+                page_url: f.page_url.clone(),
+                screen: f.screen.clone(),
+                method: "face".into(),
+                best_similarity: f.best_similarity,
+                photo_url: f.photo_url.clone(),
+            })
+            .collect::<Vec<_>>();
+        let mut all = [auth, enroll, face].concat();
         all.sort_by_key(|e| e.at);
         all.truncate(limit as usize);
         Ok(all)
@@ -517,13 +554,14 @@ impl VeinTemplatesRepository for FakeRepo {
         // 本物は SQL (tests/sql_db.rs)。fake は保存した記録から同じ窓で数える (fake に 24 時間は過ぎない)
         let from = anchor - chrono::Duration::minutes(10);
         let events = self.match_events.lock().unwrap();
-        let mut found: Vec<(DateTime<Utc>, Option<Uuid>)> = match source {
+        type Found = (DateTime<Utc>, Option<Uuid>, Option<String>, Option<i32>);
+        let mut found: Vec<Found> = match source {
             Source::MatchEvents => events
                 .iter()
                 .filter(|(t, e)| {
                     *t == tenant_id && e.device_id == device_id && e.result == "NOMATCH"
                 })
-                .map(|(_, e)| (e.captured_at, e.expected_employee_id))
+                .map(|(_, e)| (e.captured_at, e.expected_employee_id, None, None))
                 .collect(),
             Source::AuthShots => self
                 .shots
@@ -531,10 +569,26 @@ impl VeinTemplatesRepository for FakeRepo {
                 .unwrap()
                 .iter()
                 .filter(|(s, _)| s.device_id == device_id && s.module_result == "NOMATCH")
-                .map(|(s, _)| (s.captured_at, Some(s.employee_id)))
+                .map(|(s, _)| (s.captured_at, Some(s.employee_id), None, None))
+                .collect(),
+            Source::Face => self
+                .face_events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(t, _, f)| {
+                    *t == tenant_id
+                        && f.device_id.as_deref() == Some(device_id)
+                        && f.kind == "auth"
+                        && f.result == "nomatch"
+                })
+                .map(|(_, _, f)| {
+                    let pct = f.best_similarity.map(|s| (s * 100.0).round() as i32);
+                    (f.captured_at, f.employee_id, f.reason.clone(), pct)
+                })
                 .collect(),
         };
-        found.retain(|(at, _)| *at >= from && *at <= anchor);
+        found.retain(|(at, ..)| *at >= from && *at <= anchor);
         found.sort();
         let sends_events = events.iter().any(|(_, e)| e.device_id == device_id);
         let emails = self.recipients.lock().unwrap().clone();
@@ -543,9 +597,11 @@ impl VeinTemplatesRepository for FakeRepo {
         }
         let hits = found
             .into_iter()
-            .map(|(at, id)| Hit {
+            .map(|(at, id, reason, similarity)| Hit {
                 at,
                 name: id.map(|id| self.name_of(id)).filter(|n| !n.is_empty()),
+                reason,
+                similarity,
             })
             .collect();
         Ok(Decision::Send { hits, emails })
@@ -615,6 +671,20 @@ impl VeinTemplatesRepository for FakeRepo {
     async fn purge_match_events(&self) -> Result<i64, DbError> {
         self.check_shots("purge_match_events")?;
         Ok(0)
+    }
+
+    async fn insert_face_event(
+        &self,
+        tenant_id: Uuid,
+        event: &NewFaceEvent,
+    ) -> Result<Uuid, DbError> {
+        self.check_shots("insert_face_event")?;
+        let id = Uuid::new_v4();
+        self.face_events
+            .lock()
+            .unwrap()
+            .push((tenant_id, id, event.clone()));
+        Ok(id)
     }
 
     async fn report_tenants(&self) -> Result<Vec<Uuid>, DbError> {
@@ -10890,5 +10960,327 @@ async fn replace_run_without_an_approved_record_of_ones_own_waits_and_its_db_err
     assert_eq!(
         (s, &v["error"]),
         (StatusCode::NOT_FOUND, &json!("employee_not_found"))
+    );
+}
+
+// ---- 顔認証の結果 (`POST /vein/face-events`。Refs ippoan/alc-app#975) ----
+
+/// `POST /vein/face-events` (`device` があれば端末の鍵、`role` があればブラウザのログイン)
+async fn post_face(
+    repo: &Arc<FakeRepo>,
+    role: Option<&str>,
+    device: Option<&[u8]>,
+    body: Value,
+) -> (StatusCode, Value) {
+    let headers: Vec<(&str, &[u8])> = device.map(|d| ("x-device-id", d)).into_iter().collect();
+    call_full(repo, role, &headers, "POST", "/vein/face-events", body).await
+}
+
+fn face_body(kind: &str, result: &str, employee_id: Option<Uuid>, at: &str) -> Value {
+    json!({ "kind": kind, "result": result, "employee_id": employee_id, "captured_at": at })
+}
+
+#[tokio::test]
+async fn face_event_is_saved_from_registered_devices_admins_and_managers_only() {
+    let repo = Arc::new(FakeRepo::default());
+    let yamada = repo.add_employee("山田");
+    let at = "2026-12-12T00:30:00Z";
+    // 端末でもなく、管理者・運行管理者でもないブラウザは 403
+    for role in [None, Some("driver")] {
+        let (s, v) = post_face(
+            &repo,
+            role,
+            None,
+            face_body("auth", "match", Some(yamada), at),
+        )
+        .await;
+        assert_eq!(
+            (s, &v["error"]),
+            (StatusCode::FORBIDDEN, &json!("forbidden"))
+        );
+    }
+    // 端末 (未知の項目は無視。画面の名前と URL は合わなければ捨てる)
+    let mut body = face_body("auth", "nomatch", Some(yamada), at);
+    body["reason"] = json!("low_similarity");
+    body["best_similarity"] = json!(0.414);
+    body["screen"] = json!("kiosk");
+    body["page_url"] = json!("/tenko?x=1");
+    body["photo_url"] = json!("https://photos.example/face/1.jpg");
+    body["unknown"] = json!({ "a": 1 });
+    let (s, v) = post_face(&repo, None, Some(b"kiosk-1"), body).await;
+    assert_eq!(s, StatusCode::CREATED, "{v}");
+    // 管理者・運行管理者のブラウザ (端末なし)。画面の名前が形に合わなければ捨てる
+    let mut body = face_body("enroll", "success", Some(yamada), at);
+    body["screen"] = json!("Bad Screen");
+    body["page_url"] = json!("no-slash");
+    for role in ["admin", "manager"] {
+        let (s, _) = post_face(&repo, Some(role), None, body.clone()).await;
+        assert_eq!(s, StatusCode::CREATED);
+    }
+    // 本人の無い照合も受ける (誰として始めたか分からないまま終わった回)
+    let (s, _) = post_face(
+        &repo,
+        None,
+        Some(b"kiosk-1"),
+        face_body("auth", "nomatch", None, at),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let saved = repo.face_events.lock().unwrap();
+    assert_eq!(saved.len(), 4);
+    let first = &saved[0];
+    assert_eq!(first.0, Uuid::nil());
+    assert_eq!(
+        first.2,
+        NewFaceEvent {
+            device_id: Some("kiosk-1".into()),
+            employee_id: Some(yamada),
+            kind: "auth".into(),
+            result: "nomatch".into(),
+            reason: Some("low_similarity".into()),
+            best_similarity: Some(0.414),
+            photo_url: Some("https://photos.example/face/1.jpg".into()),
+            screen: Some("kiosk".into()),
+            page_url: Some("/tenko?x=1".into()),
+            captured_at: at.parse().unwrap(),
+        }
+    );
+    assert_eq!(
+        (
+            saved[1].2.device_id.as_deref(),
+            saved[1].2.screen.as_deref(),
+            saved[1].2.page_url.as_deref()
+        ),
+        (None, None, None)
+    );
+}
+
+#[tokio::test]
+async fn face_event_rejects_bad_shapes_unknown_employees_and_db_errors() {
+    let repo = Arc::new(FakeRepo::default());
+    let yamada = repo.add_employee("山田");
+    let at = "2026-12-12T00:30:00Z";
+    let device = Some(b"kiosk-1".as_slice());
+    let mut bad_reason = face_body("auth", "nomatch", Some(yamada), at);
+    bad_reason["reason"] = json!("sleepy");
+    let mut bad_similarity = face_body("auth", "nomatch", Some(yamada), at);
+    bad_similarity["best_similarity"] = json!(1.5);
+    for body in [
+        face_body("auth", "success", Some(yamada), at),
+        face_body("enroll", "match", Some(yamada), at),
+        face_body("login", "match", Some(yamada), at),
+        face_body("enroll", "failure", None, at),
+        bad_reason,
+        bad_similarity,
+    ] {
+        let (s, v) = post_face(&repo, None, device, body.clone()).await;
+        assert_eq!(
+            (s, &v["error"]),
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                &json!("invalid_face_event")
+            ),
+            "{body}"
+        );
+    }
+    // 他のテナント・居ない社員の ID は 422
+    let (s, v) = post_face(
+        &repo,
+        None,
+        device,
+        face_body("auth", "nomatch", Some(Uuid::new_v4()), at),
+    )
+    .await;
+    assert_eq!(
+        (s, &v["error"]),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            &json!("employee_not_found")
+        )
+    );
+    assert!(repo.face_events.lock().unwrap().is_empty());
+    // 社員の確かめ・保存が DB エラーなら 500
+    repo.fail_shot_methods
+        .lock()
+        .unwrap()
+        .push("enroll_report_context");
+    let (s, _) = post_face(
+        &repo,
+        None,
+        device,
+        face_body("auth", "match", Some(yamada), at),
+    )
+    .await;
+    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
+    repo.fail_shot_methods.lock().unwrap().clear();
+    repo.fail_shot_methods
+        .lock()
+        .unwrap()
+        .push("insert_face_event");
+    let (s, _) = post_face(
+        &repo,
+        None,
+        device,
+        face_body("auth", "match", Some(yamada), at),
+    )
+    .await;
+    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(repo.face_events.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn face_mismatch_alert_mails_from_the_second_nomatch_on_the_same_device() {
+    let (repo, mailer) = alert_repo();
+    let yamada = repo.add_employee("山田 太郎");
+    let device = Some(b"kiosk-1".as_slice());
+    let nomatch = |employee: Option<Uuid>, reason: &str, similarity: Value, at: &str| {
+        let mut b = face_body("auth", "nomatch", employee, at);
+        b["reason"] = json!(reason);
+        b["best_similarity"] = similarity;
+        b
+    };
+    // 1 回目は送らない。通った回・別の端末・ブラウザの不一致は数えない
+    post_face(
+        &repo,
+        None,
+        device,
+        nomatch(
+            Some(yamada),
+            "low_similarity",
+            json!(0.412),
+            "2026-12-12T01:00:00Z",
+        ),
+    )
+    .await;
+    post_face(
+        &repo,
+        None,
+        device,
+        face_body("auth", "match", Some(yamada), "2026-12-12T01:01:00Z"),
+    )
+    .await;
+    post_face(
+        &repo,
+        None,
+        Some(b"kiosk-2"),
+        nomatch(None, "no_face", Value::Null, "2026-12-12T01:02:00Z"),
+    )
+    .await;
+    post_face(
+        &repo,
+        Some("admin"),
+        None,
+        nomatch(None, "no_face", Value::Null, "2026-12-12T01:02:00Z"),
+    )
+    .await;
+    assert!(mailer.sent.lock().unwrap().is_empty());
+    // 10 分以内の 2 回目で 1 通。理由と一致度を書く。本人の無い回は「誰として始めたか分からない」
+    let (s, _) = post_face(
+        &repo,
+        None,
+        device,
+        nomatch(None, "cancelled", Value::Null, "2026-12-12T01:05:00Z"),
+    )
+    .await;
+    assert_eq!(s, StatusCode::CREATED);
+    let sent = mailer.sent.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].subject, "顔認証の不一致が続いています (kiosk-1)");
+    assert_eq!(
+        sent[0].body,
+        "端末 kiosk-1 で、顔認証の不一致が 10 分以内に 2 回ありました。\n\n\
+         ・10:00:00 山田 太郎 さん (顔が合わない・一致度 41%)\n\
+         ・10:05:00 誰として始めたか分からない (× で中止・一致度 -)\n\n\
+         詳しくは翌朝の日報に載ります。\n"
+    );
+}
+
+#[tokio::test]
+async fn face_enroll_mails_the_result_to_the_report_recipients() {
+    let (repo, mailer) = alert_repo();
+    let yamada = repo.add_employee("山田");
+    let at = "2026-12-12T00:30:00Z";
+    // 端末から (端末名を引く) の成功・端末名の引き手が無い端末からの成功・管理画面からの失敗
+    let labels: SharedDeviceLabels = Arc::new(FakeLabels {
+        names: Some(vec![("kiosk-1", "事務所")]),
+        ..Default::default()
+    });
+    *repo.labels.lock().unwrap() = Some(labels);
+    post_face(
+        &repo,
+        None,
+        Some(b"kiosk-1"),
+        face_body("enroll", "success", Some(yamada), at),
+    )
+    .await;
+    *repo.labels.lock().unwrap() = None;
+    post_face(
+        &repo,
+        None,
+        Some(b"kiosk-2"),
+        face_body("enroll", "success", Some(yamada), at),
+    )
+    .await;
+    let mut failed = face_body("enroll", "failure", Some(yamada), at);
+    failed["reason"] = json!("liveness_timeout");
+    post_face(&repo, Some("admin"), None, failed.clone()).await;
+    {
+        let sent = mailer.sent.lock().unwrap();
+        let subjects: Vec<&str> = sent.iter().map(|m| m.subject.as_str()).collect();
+        assert_eq!(
+            subjects,
+            [
+                "顔の登録: 山田 さん 成功 (端末 事務所)",
+                "顔の登録: 山田 さん 成功 (端末 kiosk-2)",
+                "顔の登録: 山田 さん 失敗 (管理画面)",
+            ]
+        );
+        assert!(sent[2]
+            .body
+            .ends_with("結果: 失敗\n理由: まばたきの確認が時間切れ\n"));
+    }
+    // 宛先が無い・送り手が無いときは送らずに保存だけ
+    repo.recipients.lock().unwrap().clear();
+    let (s, _) = post_face(&repo, Some("admin"), None, failed.clone()).await;
+    assert_eq!(s, StatusCode::CREATED);
+    *repo.mailer.lock().unwrap() = None;
+    let (s, _) = post_face(&repo, Some("admin"), None, failed).await;
+    assert_eq!(s, StatusCode::CREATED);
+    assert_eq!(mailer.sent.lock().unwrap().len(), 3);
+    assert_eq!(repo.face_events.lock().unwrap().len(), 5);
+}
+
+#[tokio::test]
+async fn auth_log_lists_face_events_with_method_similarity_and_photo_url() {
+    let repo = Arc::new(FakeRepo::default());
+    let yamada = repo.add_employee("山田");
+    let now = Utc::now().to_rfc3339();
+    let mut body = face_body("auth", "nomatch", Some(yamada), &now);
+    body["reason"] = json!("low_similarity");
+    body["best_similarity"] = json!(0.5);
+    body["photo_url"] = json!("https://photos.example/face/2.jpg");
+    post_face(&repo, None, Some(b"kiosk-1"), body).await;
+    let (s, v) = call_as(&repo, Some("admin"), "GET", "/vein/auth-log", json!(null)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let e = &v["entries"][0];
+    assert_eq!(
+        (
+            &e["method"],
+            &e["kind"],
+            &e["module_result"],
+            &e["reason"],
+            &e["best_similarity"],
+            &e["photo_url"],
+            &e["employee_name"],
+        ),
+        (
+            &json!("face"),
+            &json!("auth"),
+            &json!("nomatch"),
+            &json!("low_similarity"),
+            &json!(0.5),
+            &json!("https://photos.example/face/2.jpg"),
+            &json!("山田"),
+        )
     );
 }

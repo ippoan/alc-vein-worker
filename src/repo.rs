@@ -36,9 +36,9 @@ use alc_vein::pg::PgVeinTemplates;
 use alc_vein::repo::{
     ApprovalItem, ApproveByEmployee, Approver, BiometricConsentItem, CollisionNotice,
     ConsentExclusionItem, CreatedGeneration, DeviceExclusionItem, GenSelector, GenerationNote,
-    GenerationRow, GenerationTrim, NewGeneration, NewMatchEvent, NewStudyCheckEvent, NewSyncReport,
-    NoteCount, NoteSearch, PendingModuleItem, RecordTrimItem, RevokeOutcome, SyncReportRow,
-    VeinTemplateRow, VeinTemplatesRepository,
+    GenerationRow, GenerationTrim, NewFaceEvent, NewGeneration, NewMatchEvent, NewStudyCheckEvent,
+    NewSyncReport, NoteCount, NoteSearch, PendingModuleItem, RecordTrimItem, RevokeOutcome,
+    SyncReportRow, VeinTemplateRow, VeinTemplatesRepository,
 };
 use alc_vein::report::Facts;
 use alc_worker_db::PgClient;
@@ -289,6 +289,15 @@ impl VeinTemplatesRepository for WorkerVeinTemplatesRepository {
 
     async fn purge_match_events(&self) -> Result<i64, DbError> {
         self.timed(self.inner.purge_match_events()).await
+    }
+
+    async fn insert_face_event(
+        &self,
+        tenant_id: Uuid,
+        event: &NewFaceEvent,
+    ) -> Result<Uuid, DbError> {
+        self.timed(self.inner.insert_face_event(tenant_id, event))
+            .await
     }
 
     async fn report_tenants(&self) -> Result<Vec<Uuid>, DbError> {

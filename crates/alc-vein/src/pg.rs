@@ -26,13 +26,14 @@ use crate::auth_log::AuthLogEntry;
 use crate::auth_shots::{
     AuthShotStatus, Candidate, Judgment, NewAuthShot, StoredJudgment, StoredShot,
 };
+use crate::face_events::{self, FaceReportEvent};
 use crate::repo::{
     sql, ApprovalItem, ApproveByEmployee, Approver, BaseTrimInfo, BiometricConsentItem,
     CollisionNotice, ConsentExclusionItem, CreatedGeneration, DeviceExclusionItem, GenApproval,
-    GenSelector, GenerationNote, GenerationRow, GenerationTrim, NewGeneration, NewMatchEvent,
-    NewStudyCheckEvent, NewSyncReport, NoteCount, NoteSearch, PendingModuleItem, RecordTrimItem,
-    RevokeOutcome, SyncReportRow, VeinTemplateRow, VeinTemplatesRepository, APPROVAL_ADMIN,
-    APPROVAL_MANAGER, GEN_APPROVED, GEN_PENDING, GEN_REVOKED, ORIGIN_REGISTER,
+    GenSelector, GenerationNote, GenerationRow, GenerationTrim, NewFaceEvent, NewGeneration,
+    NewMatchEvent, NewStudyCheckEvent, NewSyncReport, NoteCount, NoteSearch, PendingModuleItem,
+    RecordTrimItem, RevokeOutcome, SyncReportRow, VeinTemplateRow, VeinTemplatesRepository,
+    APPROVAL_ADMIN, APPROVAL_MANAGER, GEN_APPROVED, GEN_PENDING, GEN_REVOKED, ORIGIN_REGISTER,
 };
 use crate::report::{self, Enrolled, Facts, Mismatch, Other, Owner, REPORT_GROUP};
 use crate::report_events::{self, MatchEvent, ShotLog, StudyEvent};
@@ -426,6 +427,9 @@ pub async fn list_auth_log(
             kept: r.get(13),
             page_url: r.get(14),
             screen: r.get(15),
+            method: r.get(16),
+            best_similarity: r.get(17),
+            photo_url: r.get(18),
         })
         .collect())
 }
@@ -530,9 +534,36 @@ pub async fn insert_study_check_event(
     Ok(())
 }
 
-/// [`sql::PURGE_MATCH_EVENTS`]。消した行数 (3 表の合計)。
+/// [`sql::PURGE_MATCH_EVENTS`]。消した行数 (4 表の合計。顔認証は alc-migrations 253)。
 pub async fn purge_match_events(tx: &TenantTx<'_>) -> Result<i64, tokio_postgres::Error> {
     let row = tx.query_typed_one(sql::PURGE_MATCH_EVENTS, &[]).await?;
+    Ok(row.get(0))
+}
+
+/// [`face_events::sql::INSERT`]。足した行の id。
+pub async fn insert_face_event(
+    tx: &TenantTx<'_>,
+    tenant_id: Uuid,
+    e: &NewFaceEvent,
+) -> Result<Uuid, tokio_postgres::Error> {
+    let row = tx
+        .query_typed_one(
+            face_events::sql::INSERT,
+            &[
+                (&tenant_id, Type::UUID),
+                (&e.device_id, Type::TEXT),
+                (&e.employee_id, Type::UUID),
+                (&e.kind, Type::TEXT),
+                (&e.result, Type::TEXT),
+                (&e.reason, Type::TEXT),
+                (&e.best_similarity, Type::FLOAT4),
+                (&e.photo_url, Type::TEXT),
+                (&e.screen, Type::TEXT),
+                (&e.page_url, Type::TEXT),
+                (&e.captured_at, Type::TIMESTAMPTZ),
+            ],
+        )
+        .await?;
     Ok(row.get(0))
 }
 
@@ -1684,6 +1715,21 @@ pub async fn report_facts(
             kept: r.get(8),
         })
         .collect();
+    let face_events = tx
+        .query_typed(face_events::sql::REPORT_EVENTS, &window)
+        .await?
+        .iter()
+        .map(|r| FaceReportEvent {
+            at: r.get(0),
+            device_id: r.get(1),
+            kind: r.get(2),
+            result: r.get(3),
+            reason: r.get(4),
+            similarity: r.get(5),
+            employee_id: r.get(6),
+            name: r.get(7),
+        })
+        .collect();
     Ok(Facts {
         emails,
         enrolled,
@@ -1693,6 +1739,7 @@ pub async fn report_facts(
         mismatches,
         match_events,
         study_events,
+        face_events,
     })
 }
 
@@ -2033,6 +2080,21 @@ impl VeinTemplatesRepository for PgVeinTemplates {
     }
 
     /// テナントの一覧は nil のテナントで読む (`tenants` は RLS が無い)
+    async fn insert_face_event(
+        &self,
+        tenant_id: Uuid,
+        event: &NewFaceEvent,
+    ) -> Result<Uuid, DbError> {
+        let event = event.clone();
+        let mut client = self.client.lock().await;
+        client
+            .tenant_tx(tenant_id, move |tx| {
+                Box::pin(async move { insert_face_event(tx, tenant_id, &event).await })
+            })
+            .await
+            .map_err(db_err)
+    }
+
     async fn report_tenants(&self) -> Result<Vec<Uuid>, DbError> {
         let mut client = self.client.lock().await;
         client

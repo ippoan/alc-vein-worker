@@ -54,6 +54,26 @@ pub struct NewMatchEvent {
     pub screen: Option<String>,
 }
 
+/// 顔認証の照合 1 回・登録 1 回 (`POST /vein/face-events`。表は alc-migrations 253 の `face_auth_events`)。
+/// 写真は既存の顔写真の置き場の URL だけ ([`crate::face_events::photo_url_of`])
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewFaceEvent {
+    /// 登録済みの端末 (ブラウザの管理者・運行管理者から来た回は None)
+    pub device_id: Option<String>,
+    /// 誰として始めたか
+    pub employee_id: Option<Uuid>,
+    /// `auth` / `enroll`
+    pub kind: String,
+    /// `match` / `nomatch` / `success` / `failure`
+    pub result: String,
+    pub reason: Option<String>,
+    pub best_similarity: Option<f32>,
+    pub photo_url: Option<String>,
+    pub screen: Option<String>,
+    pub page_url: Option<String>,
+    pub captured_at: DateTime<Utc>,
+}
+
 /// 覚えの確かめ 1 回 (表は alc-migrations 239 の `vein_study_check_events`。各件の中身は持たない)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewStudyCheckEvent {
@@ -571,28 +591,42 @@ pub mod sql {
     LIMIT $2"#;
 
     /// 端末ごとの認証の一覧 (タイムカードの形。古い順)。照合 1 回ごとの記録 (`vein_match_events`。日付と時刻は
-    /// `captured_at`) と登録の結果 (`vein_enroll_reports`。`created_at`) を 1 本にする。
+    /// `captured_at`) と登録の結果 (`vein_enroll_reports`。`created_at`) と顔認証 (`face_auth_events`。照合・登録とも
+    /// `captured_at`。alc-migrations 253) を 1 本にする。
     /// $1 tenant_id / $2 始め (以上) / $3 終わり (未満) / $4 端末 (NULL なら全端末。端末の無い登録の結果は出ない) / $5 limit
     /// → at, device_id, employee_id, 名前, module_result, kind (`auth` / `enroll`), mode, via, hit_employee_id, hit の名前,
-    /// reason, outcome, shots, kept, page_url, screen (page_url・screen は照合だけ)。名前は生きている社員だけ (`mismatch_alert::sql::MATCH_EVENT_HITS` と同じ引き方)。
+    /// reason, outcome, shots, kept, page_url, screen (page_url・screen は照合だけ), method (`vein` / `face`),
+    /// best_similarity, photo_url (この 2 つは顔の行だけ。指静脈の行は NULL)。
+    /// 名前は生きている社員だけ (`mismatch_alert::sql::MATCH_EVENT_HITS` と同じ引き方)。
     pub const LIST_AUTH_LOG: &str = r#"SELECT l.at, l.device_id, l.employee_id, e.name, l.module_result, l.kind, l.mode, l.via,
-        l.hit_employee_id, h.name, l.reason, l.outcome, l.shots, l.kept, l.page_url, l.screen
+        l.hit_employee_id, h.name, l.reason, l.outcome, l.shots, l.kept, l.page_url, l.screen,
+        l.method, l.best_similarity, l.photo_url
     FROM (
         SELECT m.tenant_id, m.id, m.captured_at AS at, m.device_id,
             COALESCE(m.expected_employee_id, m.slot_employee_id) AS employee_id, m.result AS module_result,
             'auth'::text AS kind, m.mode, m.via, m.slot_employee_id AS hit_employee_id,
             NULL::text AS reason, NULL::text AS outcome, NULL::bigint AS shots, NULL::bigint AS kept,
-            m.page_url, m.screen
+            m.page_url, m.screen,
+            'vein'::text AS method, NULL::real AS best_similarity, NULL::text AS photo_url
         FROM vein_match_events m
         WHERE m.tenant_id = $1 AND m.captured_at >= $2 AND m.captured_at < $3
           AND ($4::text IS NULL OR m.device_id = $4)
         UNION ALL
         SELECT r.tenant_id, r.id, r.created_at, r.device_id, r.employee_id, r.result,
             'enroll'::text, NULL::text, NULL::text, NULL::uuid,
-            r.reason, r.outcome, r.shots::bigint, r.kept::bigint, NULL::text, NULL::text
+            r.reason, r.outcome, r.shots::bigint, r.kept::bigint, NULL::text, NULL::text,
+            'vein'::text, NULL::real, NULL::text
         FROM vein_enroll_reports r
         WHERE r.tenant_id = $1 AND r.created_at >= $2 AND r.created_at < $3
           AND ($4::text IS NULL OR r.device_id = $4)
+        UNION ALL
+        SELECT f.tenant_id, f.id, f.captured_at, f.device_id, f.employee_id, f.result,
+            f.kind, NULL::text, NULL::text, NULL::uuid,
+            f.reason, NULL::text, NULL::bigint, NULL::bigint, f.page_url, f.screen,
+            'face'::text, f.best_similarity, f.photo_url
+        FROM face_auth_events f
+        WHERE f.tenant_id = $1 AND f.captured_at >= $2 AND f.captured_at < $3
+          AND ($4::text IS NULL OR f.device_id = $4)
     ) l
     LEFT JOIN employees e ON e.tenant_id = l.tenant_id AND e.id = l.employee_id AND e.deleted_at IS NULL
     LEFT JOIN employees h ON h.tenant_id = l.tenant_id AND h.id = l.hit_employee_id AND h.deleted_at IS NULL
@@ -628,7 +662,7 @@ pub mod sql {
         (tenant_id, device_id, slot, employee_id, keep, learned, passed, owner_failed, others_matched, kept)
     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)"#;
 
-    /// 90 日より古い照合・覚えの確かめ・登録の結果の行を消す (テナントをまたぐ。SECURITY DEFINER の関数)。消した行数 (3 表の合計) を返す。
+    /// 90 日より古い照合・覚えの確かめ・登録の結果・顔認証の行を消す (テナントをまたぐ。SECURITY DEFINER の関数)。消した行数 (4 表の合計) を返す。
     pub const PURGE_MATCH_EVENTS: &str = "SELECT alc_api.vein_match_events_purge()";
 
     /// 生きている社員の氏名 ($2 の id のうち、そのテナントに居る人だけ)。$1 tenant_id / $2 UUID[] → id, name。
@@ -1140,8 +1174,15 @@ pub trait VeinTemplatesRepository: Send + Sync {
         event: &NewStudyCheckEvent,
     ) -> Result<(), DbError>;
 
-    /// 90 日より古い照合・覚えの確かめ・登録の結果の行を、テナントをまたいで消す (定時実行)。消した行数を返す。
+    /// 90 日より古い照合・覚えの確かめ・登録の結果・顔認証の行を、テナントをまたいで消す (定時実行)。消した行数を返す。
     async fn purge_match_events(&self) -> Result<i64, DbError>;
+
+    /// 顔認証 1 件を足し、行の id を返す。乗務員の存在は口が先に確かめる (外部キー無し)。
+    async fn insert_face_event(
+        &self,
+        tenant_id: Uuid,
+        event: &NewFaceEvent,
+    ) -> Result<Uuid, DbError>;
 
     /// 日報の対象のテナントの一覧 (`tenants`。RLS が無い)。
     async fn report_tenants(&self) -> Result<Vec<Uuid>, DbError>;

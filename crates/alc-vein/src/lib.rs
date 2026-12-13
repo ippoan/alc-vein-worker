@@ -18,6 +18,7 @@
 //! - 登録の失敗の跡 ([`enroll_trail`]): 失敗の報告を撮影 (暗号化) ごと R2 に 24 時間置き、`GET /vein/enroll-reports` で読む
 //! - 診断の結果 ([`diagnosis_trail`]): 端末の診断画面が送る結果と撮影 (どちらも暗号化) を R2 に 1 日置き、`GET /vein/diagnosis-reports` で管理者・開発者が読む
 //! - 記録の弱い 1 枚の置き換え ([`record_replace`]): 診断の撮影で、配っている記録のどの回とも合わない 1 枚を置き換える提案と、押されたときの新しい世代
+//! - 顔認証の結果 ([`face_events`]): 画面が送る照合・登録の結果 (`POST /vein/face-events`) を `face_auth_events` に残し、認証の一覧・不一致が続いたときのメール・登録の結果のメール・日報の節に使う
 //! - 日報の照合・覚えの確かめの節 ([`report_events`]): 端末が送る照合 1 回ごとの記録 (`POST /vein/match-events`) の集計と文面
 
 pub mod auth_log;
@@ -26,6 +27,7 @@ pub mod capture_mark_alert;
 pub mod diagnosis_trail;
 pub mod enroll_report;
 pub mod enroll_trail;
+pub mod face_events;
 pub mod generations;
 pub mod matcher;
 pub mod mismatch_alert;
