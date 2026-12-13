@@ -4108,6 +4108,7 @@ async fn auth_log_lists_match_events_and_enroll_reports_per_device_for_admins_an
             "hit_employee_id": id, "hit_employee_name": "山田",
             "reason": null, "outcome": null, "shots": null, "kept": null,
             "page_url": "/tenko/start?step=2", "screen": "tenko-start",
+            "method": "vein", "best_similarity": null, "photo_url": null,
         })
     );
     // 1:N は当たった人を本人とし、FP の回も出す
@@ -4145,6 +4146,7 @@ async fn auth_log_lists_match_events_and_enroll_reports_per_device_for_admins_an
             "hit_employee_id": null, "hit_employee_name": null,
             "reason": "not_enough", "outcome": null, "shots": 10, "kept": 4,
             "page_url": null, "screen": null,
+            "method": "vein", "best_similarity": null, "photo_url": null,
         })
     );
     assert_eq!(
