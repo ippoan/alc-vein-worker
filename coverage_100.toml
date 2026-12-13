@@ -61,3 +61,7 @@ path = "crates/alc-vein/src/diagnosis_trail.rs"
 # 記録の弱い 1 枚を診断の撮影で置き換える口 (弱い枚・入れてよい撮影・入れる撮影の選び方・登録と同じ判定の新しい世代。Refs ippoan/alc-app-s3#390)
 [[files]]
 path = "crates/alc-vein/src/record_replace.rs"
+
+# 顔認証の結果の口 (入口の認可・形の検査・社員の確かめ・写真の URL・不一致と登録のメール・日報の節。Refs ippoan/alc-app#975)
+[[files]]
+path = "crates/alc-vein/src/face_events.rs"

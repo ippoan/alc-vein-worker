@@ -239,6 +239,8 @@ pub struct Facts {
     pub match_events: Vec<MatchEvent>,
     /// 前日の覚えの確かめ
     pub study_events: Vec<StudyEvent>,
+    /// 前日の顔認証 (照合・登録。[`crate::face_events`]。警告には数えない)
+    pub face_events: Vec<crate::face_events::FaceReportEvent>,
 }
 
 impl TxOutput for Facts {}
@@ -483,6 +485,7 @@ pub fn compose(
     }
 
     body.push_str(&crate::report_events::sections(facts, labels));
+    body.push_str(&crate::face_events::report_section(&facts.face_events));
 
     let matched = !facts.match_events.is_empty() || !facts.shot_log.is_empty();
     if analysis.compared > 0 || matched {

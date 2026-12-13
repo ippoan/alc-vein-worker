@@ -114,6 +114,7 @@ pub fn tenant_router() -> Router<VeinState> {
         .merge(crate::generations::router())
         .merge(crate::auth_shots::router())
         .merge(crate::auth_log::router())
+        .merge(crate::face_events::router())
         .merge(crate::report::router())
 }
 
@@ -515,7 +516,7 @@ const MATCH_EVENT_SCREEN_MAX: usize = 32;
 
 /// 照合した画面の URL。前後の空白を除き、`/` で始まらなければ None、[`MATCH_EVENT_PAGE_URL_MAX`] 文字を超えたら切る
 /// (合わない値で照合の記録を落とさないため 4xx にしない)
-fn match_event_page_url(v: Option<String>) -> Option<String> {
+pub(crate) fn match_event_page_url(v: Option<String>) -> Option<String> {
     let s = v?;
     let s = s.trim();
     s.starts_with('/')
@@ -523,7 +524,7 @@ fn match_event_page_url(v: Option<String>) -> Option<String> {
 }
 
 /// 照合した画面の名前。`[a-z0-9-]` の 1〜[`MATCH_EVENT_SCREEN_MAX`] 文字だけ採り、それ以外は None (4xx にしない)
-fn match_event_screen(v: Option<String>) -> Option<String> {
+pub(crate) fn match_event_screen(v: Option<String>) -> Option<String> {
     v.filter(|s| {
         (1..=MATCH_EVENT_SCREEN_MAX).contains(&s.len())
             && s.bytes()

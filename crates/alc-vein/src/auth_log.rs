@@ -1,15 +1,19 @@
 //! 端末ごとの「何時に誰が指静脈で認証・登録したか」の一覧 (タイムカードの形)。
 //!
 //! 新しく記録は取らない。端末が照合 1 回ごとに送る記録 (`vein_match_events`。撮影の無い回・指紋互換の層で通した回も
-//! 届く) と、登録が終わった端末が送る登録の結果 (`vein_enroll_reports`) を 1 本にし、日本時間の 1 日ぶん古い順に、
+//! 届く) と、登録が終わった端末が送る登録の結果 (`vein_enroll_reports`) と、顔認証の照合・登録の結果
+//! (`face_auth_events`。[`crate::face_events`]) を 1 本にし、日本時間の 1 日ぶん古い順に、
 //! 乗務員の名前と端末の名前を添えて返す (どちらも 90 日で消える)。撮影そのもの・判定の中身は返さない。
 //!
 //! - `GET /vein/auth-log?day=YYYY-MM-DD&device_id=` — 管理者 (`AuthUser` の role = admin。alc-app の管理画面) か
 //!   開発者 (`X-User-Developer: 1`。MCP)。`day` を省くと今日 (日本時間)。今日より後と読めない日付は 400 `bad_day`。
 //!   `device_id` を省くと全端末 (端末の無い登録の結果も出る)。形の違う `device_id` は 400 `bad_device_id`。
 //!   200 `{"day", "device_id", "entries": [{at, device_id, device_name, employee_id, employee_name, module_result,
-//!   kind, mode, via, hit_employee_id, hit_employee_name, reason, outcome, shots, kept, page_url, screen}], "more"}`。
+//!   kind, mode, via, hit_employee_id, hit_employee_name, reason, outcome, shots, kept, page_url, screen,
+//!   method, best_similarity, photo_url}], "more"}`。
 //!   `kind` = `auth` (照合。mode / via / hit_* / page_url / screen が入る) / `enroll` (登録の結果。reason / outcome / shots / kept が入る)。
+//!   `method` = `vein` (指静脈) / `face` (顔認証。module_result は `match` / `nomatch` / `success` / `failure`、
+//!   reason・best_similarity・page_url・screen と、画面が上げた顔の写真の URL `photo_url` が入る)。
 //!   無い欄は null。1 日 [`AUTH_LOG_MAX`] 件を超えたら先頭から [`AUTH_LOG_MAX`] 件と `more: true`。
 
 use alc_core_wasm::api_error::{internal_error, ApiError};
@@ -34,7 +38,7 @@ use crate::VeinState;
 pub const AUTH_LOG_MAX: usize = 1000;
 
 /// 照合 1 回か登録の結果 1 件。`at` は照合なら端末で結果を受けた時刻 (`captured_at`)、登録の結果ならサーバーが受け取った時刻
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AuthLogEntry {
     pub at: DateTime<Utc>,
     /// 端末 (登録の結果を管理者の token で送ったときは None)
@@ -67,6 +71,12 @@ pub struct AuthLogEntry {
     pub page_url: Option<String>,
     /// 照合した画面の名前 (照合だけ。端末が送らなければ None)
     pub screen: Option<String>,
+    /// `vein` (指静脈) / `face` (顔認証)
+    pub method: String,
+    /// 顔認証のその回でいちばん高かった一致度 (指静脈は None)
+    pub best_similarity: Option<f32>,
+    /// 顔認証の終わった時点の顔の写真の URL (既存の顔写真の置き場。指静脈は None)
+    pub photo_url: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
