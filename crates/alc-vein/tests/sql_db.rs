@@ -3154,6 +3154,7 @@ async fn auth_log_merges_match_events_and_enroll_reports() {
         captured_at: now + chrono::Duration::minutes(minutes),
         page_url: None,
         screen: None,
+        photo_url: None,
     };
     // 1:1 を FV で通した回 (本人 = 山田)
     r.insert_match_event(
@@ -3164,6 +3165,7 @@ async fn auth_log_merges_match_events_and_enroll_reports() {
             via: Some("FV".into()),
             page_url: Some("/tenko/start?step=2".into()),
             screen: Some("tenko-start".into()),
+            photo_url: Some("https://photos.example/vein/1.jpg".into()),
             ..event("kiosk-1", "verify", "IDENTIFIED", -30)
         },
     )
@@ -3301,6 +3303,16 @@ async fn auth_log_merges_match_events_and_enroll_reports() {
     assert!(log[1..]
         .iter()
         .all(|e| e.page_url.is_none() && e.screen.is_none()));
+    // 照合のときに撮った顔写真 (alc-migrations 263)。撮らなかった回と登録の結果は NULL
+    assert_eq!(
+        log[0].photo_url.as_deref(),
+        Some("https://photos.example/vein/1.jpg")
+    );
+    assert!(log[1..].iter().all(|e| e.photo_url.is_none()));
+    // 行の id は各表の id (指静脈の照合・登録の結果とも重ならない)
+    let ids: std::collections::HashSet<Uuid> = log.iter().map(|e| e.id).collect();
+    assert_eq!(ids.len(), log.len());
+    assert!(!ids.contains(&Uuid::nil()));
     // 登録の結果の欄
     assert_eq!(
         (
@@ -3456,6 +3468,7 @@ async fn match_events_feed_the_report_and_are_purged_after_90_days() {
         captured_at: at.parse().unwrap(),
         page_url: None,
         screen: None,
+        photo_url: None,
     };
     let study = |employee_id: Uuid| NewStudyCheckEvent {
         device_id: "kiosk-1".into(),
@@ -3709,6 +3722,7 @@ async fn mismatch_decision_counts_the_same_source_on_the_same_device_within_ten_
         captured_at: at,
         page_url: None,
         screen: None,
+        photo_url: None,
     };
     let repo = db.repo(APP_ROLE).await;
     let r = &repo.inner;
@@ -5933,6 +5947,7 @@ async fn capture_mark_decision_sends_for_every_marked_event() {
         captured_at: at.parse().unwrap(),
         page_url: None,
         screen: None,
+        photo_url: None,
     };
     let repo = db.repo(APP_ROLE).await;
     let r = &repo.inner;
@@ -6087,6 +6102,8 @@ async fn face_events_feed_the_alert_the_log_and_the_report_and_are_purged() {
     assert_eq!(log.len(), 5);
     assert!(log.iter().all(|e| e.method == "face"));
     let e = &log[0];
+    // 行の id は face_auth_events.id (写真を引く口の鍵)
+    assert_eq!(e.id, first);
     assert_eq!(
         (
             e.kind.as_str(),

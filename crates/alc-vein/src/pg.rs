@@ -410,6 +410,7 @@ pub async fn list_auth_log(
     Ok(rows
         .into_iter()
         .map(|r| AuthLogEntry {
+            id: r.get(19),
             at: r.get(0),
             device_id: r.get(1),
             device_name: String::new(),
@@ -503,6 +504,7 @@ pub async fn insert_match_event(
             (&e.bl, Type::INT4),
             (&e.page_url, Type::TEXT),
             (&e.screen, Type::TEXT),
+            (&e.photo_url, Type::TEXT),
         ],
     )
     .await?;

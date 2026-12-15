@@ -52,6 +52,8 @@ pub struct NewMatchEvent {
     pub page_url: Option<String>,
     /// 照合した画面の名前 (`[a-z0-9-]` の 1〜32 文字。alc-migrations 249)
     pub screen: Option<String>,
+    /// 照合のときに撮った顔写真の URL (顔と同じ置き場・同じ検査 [`crate::face_events::photo_url_of`]。alc-migrations 263)
+    pub photo_url: Option<String>,
 }
 
 /// 顔認証の照合 1 回・登録 1 回 (`POST /vein/face-events`。表は alc-migrations 253 の `face_auth_events`)。
@@ -596,18 +598,19 @@ pub mod sql {
     /// $1 tenant_id / $2 始め (以上) / $3 終わり (未満) / $4 端末 (NULL なら全端末。端末の無い登録の結果は出ない) / $5 limit
     /// → at, device_id, employee_id, 名前, module_result, kind (`auth` / `enroll`), mode, via, hit_employee_id, hit の名前,
     /// reason, outcome, shots, kept, page_url, screen (page_url・screen は照合だけ), method (`vein` / `face`),
-    /// best_similarity, photo_url (この 2 つは顔の行だけ。指静脈の行は NULL)。
+    /// best_similarity (顔の行だけ), photo_url (顔の行と指静脈の照合の行。alc-migrations 263。登録の結果の行は NULL),
+    /// id (行の id。各表の id)。
     /// 名前は生きている社員だけ (`mismatch_alert::sql::MATCH_EVENT_HITS` と同じ引き方)。
     pub const LIST_AUTH_LOG: &str = r#"SELECT l.at, l.device_id, l.employee_id, e.name, l.module_result, l.kind, l.mode, l.via,
         l.hit_employee_id, h.name, l.reason, l.outcome, l.shots, l.kept, l.page_url, l.screen,
-        l.method, l.best_similarity, l.photo_url
+        l.method, l.best_similarity, l.photo_url, l.id
     FROM (
         SELECT m.tenant_id, m.id, m.captured_at AS at, m.device_id,
             COALESCE(m.expected_employee_id, m.slot_employee_id) AS employee_id, m.result AS module_result,
             'auth'::text AS kind, m.mode, m.via, m.slot_employee_id AS hit_employee_id,
             NULL::text AS reason, NULL::text AS outcome, NULL::bigint AS shots, NULL::bigint AS kept,
             m.page_url, m.screen,
-            'vein'::text AS method, NULL::real AS best_similarity, NULL::text AS photo_url
+            'vein'::text AS method, NULL::real AS best_similarity, m.photo_url
         FROM vein_match_events m
         WHERE m.tenant_id = $1 AND m.captured_at >= $2 AND m.captured_at < $3
           AND ($4::text IS NULL OR m.device_id = $4)
@@ -647,13 +650,13 @@ pub mod sql {
     /// $1 tenant_id / $2 device_id / $3 firmware / $4 mode / $5 expected_employee_id / $6 result / $7 slot /
     /// $8 slot_employee_id / $9 via / $10 rule / $11 score / $12 threshold / $13 thresholds / $14 fv_slot /
     /// $15 fp_slot / $16 fv_score / $17 learned_slot / $18 gray / $19 ir / $20 frames / $21 xg / $22 ident_ms /
-    /// $23 error / $24 captured_at / $25 bh / $26 bl / $27 page_url / $28 screen。
+    /// $23 error / $24 captured_at / $25 bh / $26 bl / $27 page_url / $28 screen / $29 photo_url。
     pub const INSERT_MATCH_EVENT: &str = r#"INSERT INTO alc_api.vein_match_events
         (tenant_id, device_id, firmware, mode, expected_employee_id, result, slot, slot_employee_id, via, rule,
          score, threshold, thresholds, fv_slot, fp_slot, fv_score, learned_slot, gray, ir, frames, xg, ident_ms,
-         error, captured_at, bh, bl, page_url, screen)
+         error, captured_at, bh, bl, page_url, screen, photo_url)
     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22,
-            $23, $24, $25, $26, $27, $28)"#;
+            $23, $24, $25, $26, $27, $28, $29)"#;
 
     /// 覚えの確かめ 1 回を 1 行足す (study-check が判定したたびに)。
     /// $1 tenant_id / $2 device_id / $3 slot / $4 employee_id / $5 keep / $6 learned / $7 passed / $8 owner_failed /
