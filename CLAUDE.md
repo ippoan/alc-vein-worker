@@ -9,6 +9,7 @@ backend (ippoan/rust-alc-api) から分けた repo (Refs ippoan/rust-alc-api#721
 - `POST /vein/verify-shot` の任意の欄 `detail: true` (Refs ippoan/alc-app-s3#390) は新しい口ではない: 本人の配る記録の枚ごとの点数 `entries`・認証ログと同じ `top10`・`logic_version` を足して返す (保存しない・鍵は取らない・氏名・撮影・記録は返さない)。省略 / false の応答は変えない
 - `POST /vein/diagnosis-reports` / `GET /vein/diagnosis-reports?employee_id=&limit=` = 端末の診断画面が「結果を送信」で送る診断の結果と撮影を、どちらも暗号化して R2 に 1 日置き、管理者・開発者が `results` を復号して読む (`crates/alc-vein/src/diagnosis_trail.rs`。撮影は返さない。Refs ippoan/alc-app-s3#390)
 - `POST /vein/diagnosis-reports/replace` 本文 `{employee_id, run_id, dry_run}` = 診断の撮影 (R2 の 1 回。復号は worker の中だけ) で、診断を送った端末に配っている記録の「どの回とも合わない 1 枚」を、残す枚と合う撮影のうち一番よく効く 1 本で置き換える提案 (`dry_run: true`。点数だけ返し撮影・記録は返さない) と、押されたときの新しい世代 (origin `replace`、登録と同じ判定。配るときの `record_kind` = `replaced`) (`crates/alc-vein/src/record_replace.rs`。Refs ippoan/alc-app-s3#390)
+- `GET /vein/auth-log` (認証の履歴。`crates/alc-vein/src/auth_log.rs`) は管理者・開発者に加えて端末の鍵でも読める (運行管理者の画面)。この worker は鍵の種類を見分けられず、**絞り込みは auth-worker の `TENKO_MANAGER_ROUTES` だけ** — キオスク・血圧台の表に足さない。行に `id` と `photo_url` (指静脈の照合も。alc-migrations 263) (Refs yhonda-ohishi-alc/alc-app#676)
 - `container/` = staging の DB の image。SQL は ippoan/alc-migrations から取る
 
 ## コマンド

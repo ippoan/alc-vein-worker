@@ -476,6 +476,8 @@ struct MatchEventBody {
     captured_at: DateTime<Utc>,
     page_url: Option<String>,
     screen: Option<String>,
+    /// 照合のときに撮った顔写真の URL (顔と同じ検査。空・長すぎは捨てる)
+    photo_url: Option<String>,
 }
 
 /// 照合の記録の整数の上限 (0〜この値)
@@ -595,6 +597,7 @@ async fn post_match_event(
         captured_at: body.captured_at,
         page_url: match_event_page_url(body.page_url),
         screen: match_event_screen(body.screen),
+        photo_url: crate::face_events::photo_url_of(body.photo_url),
     };
     state
         .templates

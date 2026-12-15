@@ -6,14 +6,16 @@
 //! 乗務員の名前と端末の名前を添えて返す (どちらも 90 日で消える)。撮影そのもの・判定の中身は返さない。
 //!
 //! - `GET /vein/auth-log?day=YYYY-MM-DD&device_id=` — 管理者 (`AuthUser` の role = admin。alc-app の管理画面) か
-//!   開発者 (`X-User-Developer: 1`。MCP)。`day` を省くと今日 (日本時間)。今日より後と読めない日付は 400 `bad_day`。
+//!   開発者 (`X-User-Developer: 1`。MCP) か端末の鍵 (`AuthUser` 無し・`X-Device-Id` 在り。運行管理者の画面。
+//!   [`list_auth_log`] の doc)。`day` を省くと今日 (日本時間)。今日より後と読めない日付は 400 `bad_day`。
 //!   `device_id` を省くと全端末 (端末の無い登録の結果も出る)。形の違う `device_id` は 400 `bad_device_id`。
-//!   200 `{"day", "device_id", "entries": [{at, device_id, device_name, employee_id, employee_name, module_result,
+//!   200 `{"day", "device_id", "entries": [{id, at, device_id, device_name, employee_id, employee_name, module_result,
 //!   kind, mode, via, hit_employee_id, hit_employee_name, reason, outcome, shots, kept, page_url, screen,
 //!   method, best_similarity, photo_url}], "more"}`。
 //!   `kind` = `auth` (照合。mode / via / hit_* / page_url / screen が入る) / `enroll` (登録の結果。reason / outcome / shots / kept が入る)。
 //!   `method` = `vein` (指静脈) / `face` (顔認証。module_result は `match` / `nomatch` / `success` / `failure`、
 //!   reason・best_similarity・page_url・screen と、画面が上げた顔の写真の URL `photo_url` が入る)。
+//!   指静脈の照合の行にも、照合のときに画面が撮った顔の写真の URL `photo_url` が入る (alc-migrations 263。古い行・撮れなかった回は null)。
 //!   無い欄は null。1 日 [`AUTH_LOG_MAX`] 件を超えたら先頭から [`AUTH_LOG_MAX`] 件と `more: true`。
 
 use alc_core_wasm::api_error::{internal_error, ApiError};
@@ -29,9 +31,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
-use crate::auth_shots::require_developer;
+use crate::enroll_trail::authorize;
 use crate::report::{day_range, device_name, today};
-use crate::routes::{normalize_device_id, require_admin, valid_device_id};
+use crate::routes::{normalize_device_id, valid_device_id};
 use crate::VeinState;
 
 /// 1 回に返す件数の上限 (1 日の全端末ぶん)
@@ -40,6 +42,9 @@ pub const AUTH_LOG_MAX: usize = 1000;
 /// 照合 1 回か登録の結果 1 件。`at` は照合なら端末で結果を受けた時刻 (`captured_at`)、登録の結果ならサーバーが受け取った時刻
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AuthLogEntry {
+    /// 行の id (指静脈の照合は `vein_match_events.id`、登録の結果は `vein_enroll_reports.id`、顔は `face_auth_events.id`)。
+    /// 写真を行の id から引く口 (alc-measurements-worker の `GET /api/auth-log/{vein|face}/{id}/photo`) の鍵
+    pub id: Uuid,
     pub at: DateTime<Utc>,
     /// 端末 (登録の結果を管理者の token で送ったときは None)
     pub device_id: Option<String>,
@@ -75,7 +80,8 @@ pub struct AuthLogEntry {
     pub method: String,
     /// 顔認証のその回でいちばん高かった一致度 (指静脈は None)
     pub best_similarity: Option<f32>,
-    /// 顔認証の終わった時点の顔の写真の URL (既存の顔写真の置き場。指静脈は None)
+    /// 顔の写真の URL (既存の顔写真の置き場)。顔認証は終わった時点の写真、指静脈の照合は照合のときの写真
+    /// (alc-migrations 263。古い行・撮れなかった回・登録の結果は None)
     pub photo_url: Option<String>,
 }
 
@@ -115,6 +121,11 @@ fn error(word: &'static str) -> ApiError {
     (StatusCode::BAD_REQUEST, Json(json!({ "error": word })))
 }
 
+/// 認証の履歴の一覧。通すのは管理者・開発者・端末の鍵 ([`authorize`]: `AuthUser` 無しで `X-Device-Id` の在る要求)。
+///
+/// この worker は鍵の種類 (運行管理者の席・キオスク・血圧台など) を見分けられない (auth-worker が渡すのは
+/// `X-Device-Id` だけ)。**鍵の種類の絞り込みは auth-worker の運行管理者席の鍵の表 (`TENKO_MANAGER_ROUTES`) だけが担う。**
+/// キオスク・血圧台の鍵の表にこの口を足すと、それらの鍵でテナント全体の認証の履歴 (氏名・写真の URL) が読めてしまう。
 async fn list_auth_log(
     State(state): State<VeinState>,
     Extension(TenantId(tenant_id)): Extension<TenantId>,
@@ -122,9 +133,7 @@ async fn list_auth_log(
     user: Option<Extension<AuthUser>>,
     Query(query): Query<LogQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    if require_developer(&headers).is_err() {
-        require_admin(user)?;
-    }
+    authorize(user, &headers)?;
     let day = log_day(query.day.as_deref(), Utc::now())?;
     let device_id = log_device(query.device_id)?;
     let (from, to) = day_range(day);

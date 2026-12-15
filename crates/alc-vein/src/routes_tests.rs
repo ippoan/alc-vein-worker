@@ -36,6 +36,11 @@ use crate::VeinState;
 
 /// fake の repo。`employees` に居る乗務員だけ登録でき、`fail` で全メソッドが DB エラー、
 /// `conflict` で書き戻しが競合 (0 行) になる。登録は承認待ち (`pending`) で入り、`list` は承認済みだけを返す。
+/// 偽の DB が照合の記録 (`match_events` の `i` 番目) に付ける行の id
+fn fake_match_event_id(i: usize) -> Uuid {
+    Uuid::from_u128(i as u128 + 1)
+}
+
 #[derive(Default)]
 struct FakeRepo {
     employees: Mutex<Vec<(Uuid, String)>>,
@@ -433,10 +438,12 @@ impl VeinTemplatesRepository for FakeRepo {
             .lock()
             .unwrap()
             .iter()
-            .filter(|(t, m)| *t == tenant_id && in_range(m.captured_at, Some(&m.device_id)))
-            .map(|(_, m)| {
+            .enumerate()
+            .filter(|(_, (t, m))| *t == tenant_id && in_range(m.captured_at, Some(&m.device_id)))
+            .map(|(i, (_, m))| {
                 let employee_id = m.expected_employee_id.or(m.slot_employee_id);
                 AuthLogEntry {
+                    id: fake_match_event_id(i),
                     at: m.captured_at,
                     device_id: Some(m.device_id.clone()),
                     device_name: String::new(),
@@ -456,7 +463,7 @@ impl VeinTemplatesRepository for FakeRepo {
                     screen: m.screen.clone(),
                     method: "vein".into(),
                     best_similarity: None,
-                    photo_url: None,
+                    photo_url: m.photo_url.clone(),
                 }
             })
             .collect::<Vec<_>>();
@@ -465,8 +472,10 @@ impl VeinTemplatesRepository for FakeRepo {
             .lock()
             .unwrap()
             .iter()
-            .filter(|(t, d, _, at)| *t == tenant_id && in_range(*at, d.as_ref()))
-            .map(|(_, d, r, at)| AuthLogEntry {
+            .enumerate()
+            .filter(|(_, (t, d, _, at))| *t == tenant_id && in_range(*at, d.as_ref()))
+            .map(|(i, (_, d, r, at))| AuthLogEntry {
+                id: Uuid::from_u128((1 << 64) + i as u128),
                 at: *at,
                 device_id: d.clone(),
                 device_name: String::new(),
@@ -495,7 +504,8 @@ impl VeinTemplatesRepository for FakeRepo {
             .unwrap()
             .iter()
             .filter(|(t, _, f)| *t == tenant_id && in_range(f.captured_at, f.device_id.as_ref()))
-            .map(|(_, _, f)| AuthLogEntry {
+            .map(|(_, id, f)| AuthLogEntry {
+                id: *id,
                 at: f.captured_at,
                 device_id: f.device_id.clone(),
                 device_name: String::new(),
@@ -4011,6 +4021,7 @@ fn log_event(device: &str, mode: &str, result: &str, ms: i64) -> NewMatchEvent {
         captured_at: Utc::now() - chrono::Duration::seconds(5) + chrono::Duration::milliseconds(ms),
         page_url: None,
         screen: None,
+        photo_url: None,
     }
 }
 
@@ -4102,7 +4113,7 @@ async fn auth_log_lists_match_events_and_enroll_reports_per_device_for_admins_an
     assert_eq!(
         entries[0],
         json!({
-            "at": entries[0]["at"], "device_id": "kiosk-1", "device_name": "kiosk-1",
+            "id": entries[0]["id"], "at": entries[0]["at"], "device_id": "kiosk-1", "device_name": "kiosk-1",
             "employee_id": id, "employee_name": "山田", "module_result": "IDENTIFIED",
             "kind": "auth", "mode": "verify", "via": "FV",
             "hit_employee_id": id, "hit_employee_name": "山田",
@@ -4140,7 +4151,7 @@ async fn auth_log_lists_match_events_and_enroll_reports_per_device_for_admins_an
     assert_eq!(
         entries[4],
         json!({
-            "at": entries[4]["at"], "device_id": "kiosk-1", "device_name": "kiosk-1",
+            "id": entries[4]["id"], "at": entries[4]["at"], "device_id": "kiosk-1", "device_name": "kiosk-1",
             "employee_id": id, "employee_name": "山田", "module_result": "failure",
             "kind": "enroll", "mode": null, "via": null,
             "hit_employee_id": null, "hit_employee_name": null,
@@ -6477,6 +6488,7 @@ async fn match_event_is_saved_with_every_field() {
         "captured_at": "2026-11-09T01:02:03Z",
         "page_url": "  /tenko/start?step=2  ",
         "screen": "tenko-start",
+        "photo_url": "  https://photos.example/vein/1.jpg  ",
         "unknown_field": "無視する",
     });
     let (status, v) = post_match_event(&repo, Some(b"kiosk-1"), body).await;
@@ -6514,8 +6526,96 @@ async fn match_event_is_saved_with_every_field() {
             captured_at: "2026-11-09T01:02:03Z".parse().unwrap(),
             page_url: Some("/tenko/start?step=2".into()),
             screen: Some("tenko-start".into()),
+            photo_url: Some("https://photos.example/vein/1.jpg".into()),
         }
     );
+}
+
+#[tokio::test]
+async fn match_event_drops_a_blank_or_too_long_photo_url_and_still_saves() {
+    let repo = Arc::new(FakeRepo::default());
+    let too_long = "a".repeat(crate::face_events::PHOTO_URL_MAX + 1);
+    for (i, photo_url) in [json!("   "), json!(too_long), json!(null)]
+        .into_iter()
+        .enumerate()
+    {
+        let body = json!({
+            "mode": "identify", "result": "NOMATCH", "captured_at": "2026-11-09T01:02:03Z",
+            "photo_url": photo_url,
+        });
+        let (status, v) = post_match_event(&repo, Some(b"kiosk-1"), body).await;
+        assert_eq!((status, v), (StatusCode::CREATED, json!({})), "case {i}");
+        let saved = repo.match_events.lock().unwrap();
+        assert_eq!(saved.last().unwrap().1.photo_url, None, "case {i}");
+    }
+}
+
+#[tokio::test]
+async fn auth_log_shows_the_photo_of_a_vein_match_and_is_readable_by_a_device_key() {
+    let repo = Arc::new(FakeRepo::default());
+    let yamada = repo.add_employee("山田");
+    // 本人の回も不一致の回も写真が載る
+    for (result, url) in [
+        ("IDENTIFIED", "https://photos.example/vein/ok.jpg"),
+        ("NOMATCH", "https://photos.example/vein/ng.jpg"),
+    ] {
+        let body = json!({
+            "mode": "verify", "result": result, "expected_employee_id": yamada,
+            "captured_at": Utc::now().to_rfc3339(), "photo_url": url,
+        });
+        let (status, _) = post_match_event(&repo, Some(b"kiosk-1"), body).await;
+        assert_eq!(status, StatusCode::CREATED);
+    }
+    // 端末の鍵 (ログイン無し + X-Device-Id。運行管理者の席) は読める
+    let (status, v) = call_full(&repo, None, &[KIOSK], "GET", "/vein/auth-log", Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    // 行の id (写真を引く口の鍵) が返る
+    let ids: Vec<&Value> = v["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| &e["id"])
+        .collect();
+    assert_eq!(
+        ids,
+        [
+            &json!(fake_match_event_id(0)),
+            &json!(fake_match_event_id(1))
+        ]
+    );
+    let got: Vec<(&Value, &Value, &Value)> = v["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| (&e["method"], &e["module_result"], &e["photo_url"]))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (
+                &json!("vein"),
+                &json!("IDENTIFIED"),
+                &json!("https://photos.example/vein/ok.jpg")
+            ),
+            (
+                &json!("vein"),
+                &json!("NOMATCH"),
+                &json!("https://photos.example/vein/ng.jpg")
+            ),
+        ]
+    );
+    // 管理者でも開発者でも端末の鍵でもなければ 403 (ログインした管理者でない人は X-Device-Id を付けても通らない)
+    type Case<'a> = (Option<&'a str>, &'a [(&'a str, &'a [u8])]);
+    let cases: [Case; 3] = [
+        (None, &[]),
+        (Some("viewer"), &[]),
+        (Some("viewer"), &[KIOSK]),
+    ];
+    for (role, headers) in cases {
+        let (status, _) =
+            call_full(&repo, role, headers, "GET", "/vein/auth-log", Value::Null).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{role:?}");
+    }
 }
 
 #[tokio::test]
@@ -11261,10 +11361,11 @@ async fn auth_log_lists_face_events_with_method_similarity_and_photo_url() {
     body["reason"] = json!("low_similarity");
     body["best_similarity"] = json!(0.5);
     body["photo_url"] = json!("https://photos.example/face/2.jpg");
-    post_face(&repo, None, Some(b"kiosk-1"), body).await;
+    let (_, posted) = post_face(&repo, None, Some(b"kiosk-1"), body).await;
     let (s, v) = call_as(&repo, Some("admin"), "GET", "/vein/auth-log", json!(null)).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     let e = &v["entries"][0];
+    assert_eq!(e["id"], posted["id"]);
     assert_eq!(
         (
             &e["method"],
