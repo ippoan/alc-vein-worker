@@ -21,6 +21,7 @@ REPO_URL="${VEIN_DB_SYNC_REPO:-https://github.com/ippoan/alc-vein-worker}"
 BRANCH="${VEIN_DB_SYNC_BRANCH:-main}"
 IMAGE="vein-db-695"
 UNIT="vein-db-695.service"
+DOCKER_UNIT="docker.service" # rootless docker (systemd --user)
 STATE="${VEIN_DB_SYNC_STATE:-${XDG_CACHE_HOME:-$HOME/.cache}/vein-db-695-sync}"
 LABEL_INPUTS="org.ippoan.vein-db.inputs"
 LABEL_REV="org.ippoan.vein-db.alc-migrations-rev"
@@ -65,6 +66,19 @@ commit="$(git -C "$STATE/repo" rev-parse FETCH_HEAD)"
 # どれかが変われば鍵が変わる。commit の SHA を鍵にしないのは、関係の無い merge で DB を作り直さないため
 inputs="$(git -C "$STATE/repo" rev-parse "FETCH_HEAD:container" "FETCH_HEAD:tests/seed.sql" | sha256sum | cut -c1-16)"
 rev="$(git -C "$STATE/repo" show "FETCH_HEAD:container/ALC_MIGRATIONS_REV" | tr -d '[:space:]')"
+
+# docker が落ちたまま (systemd の再起動回数の上限 start-limit-hit 等で unit が failed) なら起こす。DB は下の restart で戻る。
+# failed のときだけ: 人が `systemctl --user stop` で止めた (inactive) ものは起こさない。--check は見るだけ
+if [ "$mode" = sync ] && systemctl --user is-failed -q "$DOCKER_UNIT"; then
+  log "${DOCKER_UNIT} が failed なので起こす"
+  systemctl --user reset-failed "$DOCKER_UNIT"
+  systemctl --user start "$DOCKER_UNIT"
+fi
+# docker に届かないまま進むと「image が無い」と読み違えて build に入るので、ここで止める
+if ! docker info >/dev/null 2>&1; then
+  log "docker に繋がらない (${DOCKER_UNIT}: $(systemctl --user is-active "$DOCKER_UNIT" || true))"
+  exit 1
+fi
 
 image_inputs="$(docker image inspect "$IMAGE" --format "{{index .Config.Labels \"$LABEL_INPUTS\"}}" 2>/dev/null || true)"
 image_id="$(docker image inspect "$IMAGE" --format '{{.Id}}' 2>/dev/null || true)"
