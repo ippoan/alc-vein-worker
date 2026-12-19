@@ -170,6 +170,8 @@ staging は Hyperdrive を通さない (本番だけ。ippoan/rust-alc-api#680 /
   (Refs ippoan/ci-dashboard#520)。**`ALC_MIGRATIONS_REV` を上げた PR を merge すれば、最長 10 分 + 起動の時間で追従する。**
   restart で DB は空から作り直され、この DB を共有する staging の worker (vein / lineworks / trouble / measurements 等) の
   データも消えるので、入力が変わらない限り作り直さない。build が落ちたら restart せず前の image のまま動かす。
+  rootless docker の `docker.service` が failed で止まっていれば、同じ timer が起こしてから DB を戻す
+  (手で `systemctl --user stop` したものは起こさない)。
   unit 3 つ (`container/systemd/`) の置き方と見方:
 
   ```bash
