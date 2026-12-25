@@ -1,0 +1,29 @@
+{
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/rust-check.sh",
+            "timeout": 140,
+            "statusMessage": "cargo check (編集した crate)"
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/rust-check-stop.sh",
+            "timeout": 500,
+            "statusMessage": "cargo check (workspace と wasm32)"
+          }
+        ]
+      }
+    ]
+  }
+}
